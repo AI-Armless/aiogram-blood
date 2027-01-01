@@ -97,18 +97,20 @@ pub fn default_message(kind: aiogram.ApiErrorKind) -> str {
 // -- matching
 
 /// What a call has to be like beyond the fields that equal something.
+///
+/// It is data, so that the rules can be shared between the tasks of a bot: a stored function can't.
 pub enum Condition {
-    /// A test of your own on the call, which can't capture anything, with the name failure
-    /// messages use for it.
-    Test { name: str, passes: fn(aiogram.client.Request) -> bool },
+    /// A test of your own, by the name whoever asks the registry runs it by; see
+    /// [[OverrideRegistry.take]].
+    Named(str),
     /// A text field holds this.
     Contains { field: str, text: str },
     /// A field is one of these.
     OneOf { field: str, values: Vec<std.json.Value> },
 }
-priv fn Condition.holds(c: Condition, call: aiogram.client.Request) -> bool {
+priv fn Condition.holds(c: Condition, call: aiogram.client.Request, passes: (str, aiogram.client.Request) -> bool) -> bool {
     match c {
-        .Test { passes, .. } => passes(call),
+        .Named(name) => passes(name, call),
         .Contains { field, text } => (call_field(call, field).as_str() ?? "").contains(text),
         .OneOf { field, values } => {
             let actual = call_field(call, field)
@@ -119,7 +121,7 @@ priv fn Condition.holds(c: Condition, call: aiogram.client.Request) -> bool {
 }
 priv fn Condition.describe(c: Condition) -> str {
     match c {
-        .Test { name, .. } => name.clone(),
+        .Named(name) => name.clone(),
         .Contains { field, text } => "$field contains ${quoted(text)}",
         .OneOf { field, values } => "$field in ${listed([aiogram.utils.pyrepr.json(v) for v in values])}",
     }
@@ -136,8 +138,10 @@ pub struct MethodMatcher {
     pub conditions: Vec<Condition> = [],
 }
 /// Whether this answers `call`. `resolve` canonicalizes what [[ADDRESSING_FIELDS]] hold, see
-/// [[World.resolve_addressing]]; an exact match never asks it.
-pub fn MethodMatcher.matches(m: MethodMatcher, call: aiogram.client.Request, resolve: (std.json.Value) -> std.json.Value) -> bool {
+/// [[World.resolve_addressing]]; an exact match never asks it. `passes` runs the named conditions.
+pub fn MethodMatcher.matches(
+    m: MethodMatcher, call: aiogram.client.Request, resolve: (std.json.Value) -> std.json.Value, passes: (str, aiogram.client.Request) -> bool,
+) -> bool {
     if class_name(call.method) != m.method { return false }
     for f in m.fields {
         let actual = call_field(call, f.0)
@@ -146,7 +150,7 @@ pub fn MethodMatcher.matches(m: MethodMatcher, call: aiogram.client.Request, res
         for name in ADDRESSING_FIELDS { if name == f.0 { addressing = true } }
         if !addressing || !same_json(resolve(actual), resolve(f.1)) { return false }
     }
-    for c in m.conditions { if !c.holds(call) { return false } }
+    for c in m.conditions { if !c.holds(call, passes) { return false } }
     true
 }
 /// How a failure message names the calls this answers.
@@ -225,10 +229,36 @@ pub fn OverrideRegistry.standing(r: OverrideRegistry) -> [OverrideRule] { r.rule
 pub fn OverrideRegistry.clear(mut r: OverrideRegistry) { r.rules.clear() }
 
 /// The declared answer to `call`, if there is one, used up by one call.
-pub fn OverrideRegistry.take(mut r: OverrideRegistry, call: aiogram.client.Request, resolve: (std.json.Value) -> std.json.Value) -> Option<Outcome> {
-    r.rules.retain { rule => !rule.outcome.exhausted() }
-    for i in 0..r.rules.len() {
-        if !r.rules[i].matcher.matches(call, resolve) { continue }
+///
+/// `resolve` canonicalizes chat addresses, see [[World.resolve_addressing]], and `passes` answers
+/// the conditions declared with [[OverrideBuilder.when]] by their names. When they read the value
+/// the registry is a part of, use [[OverrideRegistry.find]] and [[OverrideRegistry.answer]].
+pub fn OverrideRegistry.take(
+    mut r: OverrideRegistry, call: aiogram.client.Request, resolve: (std.json.Value) -> std.json.Value, passes: (str, aiogram.client.Request) -> bool,
+) -> Option<Outcome> {
+    let found = r.find(call, resolve, passes)
+    r.answer(found)
+}
+/// The id of the rule that answers `call`, if there is one, without using it up.
+pub fn OverrideRegistry.find(
+    r: OverrideRegistry, call: aiogram.client.Request, resolve: (std.json.Value) -> std.json.Value, passes: (str, aiogram.client.Request) -> bool,
+) -> Option<u64> {
+    for rule in r.rules { if !rule.outcome.exhausted() && rule.matcher.matches(call, resolve, passes) { return .Some(rule.id) } }
+    .None
+}
+/// The answer of the rule [[OverrideRegistry.find]] found, used up by one call. Rules that were
+/// passed on the way and had no calls left go.
+pub fn OverrideRegistry.answer(mut r: OverrideRegistry, found: Option<u64>) -> Option<Outcome> {
+    let i: u64 = 0
+    while i < r.rules.len() {
+        if r.rules[i].outcome.exhausted() {
+            let _ = try r.rules.remove(i)
+            continue
+        }
+        if found != .Some(r.rules[i].id) {
+            i += 1
+            continue
+        }
         r.rules[i].fired += 1
         if r.rules[i].outcome.remaining is .Some(n) { r.rules[i].outcome.remaining = .Some(n - 1) }
         let outcome = r.rules[i].outcome.clone()
@@ -292,11 +322,13 @@ priv fn check_field(method: str, name: str) fails { DeclarationError } {
     let known: Vec<str> = match type_named(method) { .Some(t) => t.names(), .None => [] }
     if known.contains(name) { return }
     known.sort()
-    fail DeclarationError { message: "$method has no field(s) $name, so an override filtering on them would silently never match.\n  known fields: ${std.text.join(known, ", ")}\nUse `.when(name, test)` for anything that is not a field equality." }
+    fail DeclarationError { message: "$method has no field(s) $name, so an override filtering on them would silently never match.\n  known fields: ${std.text.join(known, ", ")}\nUse `.when(name)` for anything that is not a field equality." }
 }
-/// Only calls `passes` accepts. It can't capture anything; `name` is how failure messages call it.
-pub fn OverrideBuilder.when(move b: OverrideBuilder, name: str, passes: fn(aiogram.client.Request) -> bool) -> OverrideBuilder {
-    b.matcher.conditions.push(.Test { name: name.clone(), passes })
+/// Only calls that pass the test of your own called `name`, for what the conditions below can't
+/// say. Python's `where` takes the function itself; here whoever calls [[OverrideRegistry.take]]
+/// runs it by name, as an `App` runs handlers.
+pub fn OverrideBuilder.when(move b: OverrideBuilder, name: str) -> OverrideBuilder {
+    b.matcher.conditions.push(.Named(name.clone()))
     move b
 }
 /// Only calls whose text field `field` holds `text`.

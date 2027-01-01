@@ -499,7 +499,87 @@ def world_cases():
         want = json.loads(json.dumps({"log": log, **({"state": state} if state else {})}))
         yield {"op": "world", "text": json.dumps({"start": start * 1000, "declare": declared, "steps": steps})}, want
 
-PARTS = {"world": world_cases, "rich": rich_cases, "synth": synth_cases, "passed": passed_cases, "modes": mode_cases, "markup": markup_cases, "commands": command_cases}
+# --- tables, rejections, floods, overrides ----------------------------------------------------------------------
+from aiogram.test import rejections as RJ, flood as FL, overrides as OV, errors as ER
+import aiogram.exceptions as EX
+def table_cases():
+    rs = [[n, r.description, r.source or "", int(r.error_code)] for n, r in RJ.ALL.items()]
+    phrases = [ER.ApiRejection("x", error_code=c, retry_after=1 if c == 429 else None).prefix for c in range(100, 600)]
+    limited = sorted(m.__api_method__ for m in FL.RATE_LIMITED_METHODS)
+    yield {"op": "tables"}, {"rejections": rs, "delivery": [m.__name__ for m in OV.DELIVERY_METHODS], "blocked": [m.__name__ for m in OV.BLOCKED_METHODS], "limited": limited,
+        "methods": [[m, getattr(M, m[0].upper() + m[1:]).__name__] for m in limited], "phrases": phrases,
+        "constants": [OV.BLOCKED_BY_USER, RJ.PERTURBED_MARKER, RJ.SOURCES_CHECKED, str(int(W.BASE_DATE.timestamp())), str(W.GROUP_ANONYMOUS_BOT_ID), str(W.DEFAULT_TOPIC_ICON_COLOR)],
+        "defaults": {"ordinary": dump(W.administrator_rights()), "none": dump(W.no_administrator_rights()), "permissions": dump(W.default_chat_permissions())}}
+def named_cases():
+    words = ["x", "", "polls", "{noun}", "a 'b' in set 'c'", "Ж", "\n", "1", "not", "Forbidden: "]
+    for _ in range(N):
+        r = R.choice(list(RJ.ALL.values())); text = r.format(**{f: R.choice(words) for f in ("noun", "seconds", "detail", "kind", "kinds", "file_id", "name", "charge", "user_id", "period", "shortest", "longest", "wrong", "count", "message_id", "chat_id", "url")})
+        if R.random() < .2: text = mutate(text)
+        text = R.choice(["Bad Request: ", "Forbidden: ", "Too Many Requests: ", "Bad Request: Unauthorized: ", "", "Flood\nOriginal description: Too Many Requests: ", "a\nOriginal description: b\nOriginal description: "]) + text
+        e = EX.TelegramBadRequest(method=M.GetMe(), message=text); found = RJ.rejection_of(e)
+        yield {"op": "named", "text": text}, [next((n for n, r in RJ.ALL.items() if r is found), ""), [list(x) for x in RJ.rejection_fields(e).items()], RJ.perturb(text)]
+def flood_cases():
+    for _ in range(N):
+        one = lambda: R.choice([None, (1, 1.0), (20, 60.0), (R.randrange(1, 5), R.choice([0.5, 3.0, 10.0]))]); a, b = one(), one()
+        control = FL.FloodControl(FL.RateLimits(per_chat=a and FL.RateLimit(*a), per_group=b and FL.RateLimit(*b))); now = R.choice([0.0, R.random() * 1000]); steps, want = [], []
+        for _ in range(R.randrange(1, 30)):
+            now += R.choice([0.0, 0.1, 1.0, R.random() * 5, 9.0, 60.0]); chat = R.choice([1, -1]); kind = "private" if chat == 1 else R.choice(["group", "supergroup", "channel"]); n = R.choice([0, 0, 1, 1, 3, 10])
+            if n: control.record(chat, kind, now, n); want.append(len(control.sent[chat]))
+            else: want.append(control.retry_after(chat, kind, now) or 0)
+            steps.append([chat, kind, now, n])
+        yield {"op": "floods", "text": json.dumps({"per_chat": a, "per_group": b, "steps": steps})}, want
+def rule_cases():
+    w = W.World(bot_user=W.UserState(id=42, is_bot=True)); w.users[1] = W.UserState(id=1, username="alice"); w.users[2] = W.UserState(id=2, username="bob"); w.chats[-5] = W.ChatState(id=-5, type="supergroup", username="team")
+    resolve = lambda v: BotTestEnvironment.resolve_addressing(pytypes.SimpleNamespace(world=w), v)
+    classes = ["TelegramBadRequest", "TelegramForbiddenError", "TelegramNotFound", "TelegramConflictError", "TelegramUnauthorizedError", "TelegramServerError", "RestartingTelegram", "TelegramEntityTooLarge", "TelegramNetworkError", "TelegramAPIError", "TelegramRetryAfter", "TelegramMigrateToChat"]
+    who = [1, 2, -5, "@alice", "alice", "@bob", "@team", "@nobody"]; texts = ["hi", "night falls", "it's"]
+    need = {"SendMessage": ["chat_id", "text"], "SendPhoto": ["chat_id", "photo"], "ForwardMessage": ["chat_id", "from_chat_id", "message_id"], "SendGift": ["gift_id"], "GetMe": []}
+    def field(n): return R.choice(who) if n in ("chat_id", "from_chat_id") else R.choice(texts) if n in ("text", "photo", "caption") else "g" if n == "gift_id" else R.choice([1, 2])
+    for _ in range(N):
+        reg, handles, ops, want = OV.OverrideRegistry(), [], [], []
+        for _ in range(R.randrange(1, 25)):
+            k = R.choice(["on", "on", "call", "call", "call", "block", "cancel"]) if R.random() < .5 else "call"; name = R.choice(["SendMessage"] * 3 + list(need))
+            if k == "on":
+                optional = {"SendMessage": ["message_thread_id"], "SendPhoto": ["caption"], "SendGift": ["chat_id", "user_id"]}.get(name, [])
+                keys = R.sample(need[name] + optional + ["chat_di"] * (R.random() < .05), R.randrange(0, min(3, len(need[name])) + 1)) if need[name] else []
+                fs = [[n, R.choice([None, field(n)]) if n in optional else field(n)] for n in keys]; op = {"op": "on", "method": name, "fields": fs, "times": R.choice([None, None, 0, 1, 2])}
+                if "text" in need[name] and R.random() < .2: op["contains"] = ["text", "night"]
+                if "chat_id" in need[name] and R.random() < .2: op["one_of"] = ["chat_id", R.sample(who, 2)]
+                kind = R.choice(["", *classes]); op["kind"] = kind; op["message"] = R.choice([None, "Forbidden: mine"]); op["value"] = None if kind else R.choice(["canned", True, {"a": [1]}])
+                try:
+                    b = OV.OverrideBuilder(reg, getattr(M, name), **dict(map(tuple, fs)))
+                    if "contains" in op: b.where(named_test("text contains 'night'", lambda c: "night" in (c.text or "")))
+                    if "one_of" in op: b.where(named_test("chat_id in [" + ", ".join(map(repr, op["one_of"][1])) + "]", lambda c, v=op["one_of"][1]: c.chat_id in v))
+                    shown = b.matcher().describe()
+                    if not kind: b.returns(op["value"], times=op["times"])
+                    elif kind in ("TelegramRetryAfter", "TelegramMigrateToChat"):  # Python wants these whole; their wording then names the instance's own method
+                        b.raises(Late(getattr(EX, kind), op["message"] or "Bad Request: test error", {"retry_after": 7} if kind.endswith("After") else {"migrate_to_chat_id": -100}), times=op["times"])
+                    else: b.raises(getattr(EX, kind), op["message"], times=op["times"])
+                    handles.append(b); want.append(shown)
+                except TypeError as e: want.append("#" + str(e).replace("`.where(lambda call: ...)`", "`.when(name)`"))
+            elif k == "block":
+                op = {"op": "block", "n": R.choice([1, 2, -5]), "message": R.choice([None, "Forbidden: gone"])}; handles.append(OV.block_chat(reg, op["n"], op["message"])); want.append(len(reg.rules))
+            elif k == "cancel":
+                op = {"op": "cancel", "n": R.randrange(4)}
+                if op["n"] < len(handles): handles[op["n"]].cancel()
+                want.append(len(reg.rules))
+            else:
+                extra = {"SendMessage": ["message_thread_id"], "SendPhoto": ["caption"], "SendGift": ["chat_id", "user_id"]}.get(name, []); fs = [[n, field(n)] for n in need[name] + [n for n in extra if R.random() < .5]]
+                op = {"op": "call", "method": name, "fields": fs}; call = getattr(M, name)(**dict(map(tuple, fs))); out = reg.take(call, resolve)
+                try:
+                    if out is None: want.append("-")
+                    elif isinstance(out.error, Late): raise out.error.build(call)
+                    else: want.append(out.apply(call))
+                except EX.TelegramAPIError as e: want.append(f"!{type(e).__name__} {e.message}")
+            ops.append(op)
+        want.append(reg.describe_unfired())
+        yield {"op": "rules", "text": json.dumps(ops)}, want
+def named_test(name, f): f.__qualname__ = name; return f
+class Late(EX.TelegramAPIError):
+    def __init__(self, cls, message, extra): super().__init__(M.GetMe(), message); self.cls, self.text, self.extra = cls, message, extra
+    def build(self, call): return self.cls(method=call, message=self.text, **self.extra)
+
+PARTS = {"tables": table_cases, "named": named_cases, "floods": flood_cases, "rules": rule_cases, "world": world_cases, "rich": rich_cases, "synth": synth_cases, "passed": passed_cases, "modes": mode_cases, "markup": markup_cases, "commands": command_cases}
 def first_difference(w, g, job):
     """Where two lives of a world part: the step, or the piece of the state."""
     for i, (a, b) in enumerate(zip(w["log"], g["log"])):
@@ -534,6 +614,7 @@ def main():
     bad.sort(key=lambda b: len(json.dumps(b[0])))
     for j, w, g in bad[:int(os.environ.get("SHOW", 5))]:
         if PART == "world" and isinstance(g, dict): w, g = first_difference(num(w), num(g), json.loads(j["text"]))
+        if PART == "tables" and isinstance(g, dict): w, g = {k: w[k] for k in w if num(w[k]) != num(g.get(k))}, {k: g[k] for k in g if num(w.get(k)) != num(g[k])}
         print("-- in  ", json.dumps(j, ensure_ascii=False)[:1500]); print("   want", json.dumps(w, ensure_ascii=False)[:1500]); print("   got ", json.dumps(g, ensure_ascii=False)[:1500])
     sys.exit(1 if bad or len(lines) != len(jobs) else 0)
 main()

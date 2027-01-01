@@ -4,9 +4,13 @@ priv fn message_to(chat_id: i64, text: str) -> aiogram.client.Request {
     aiogram.client.Request { method: "sendMessage", fields: [("chat_id", std.json.Value.from_i64(chat_id)), ("text", .Str(text.clone()))] }
 }
 priv fn exactly(v: std.json.Value) -> std.json.Value { v.clone() }
+/// The tests of these tests, by name.
+priv fn passes(name: str, call: aiogram.client.Request) -> bool {
+    match name { "is_night" => (call_field(call, "text").as_str() ?? "").contains("night"), _ => false }
+}
 /// What the registry answers: a text result, `!message` for an error, `-` for nothing.
 priv fn answered(mut r: OverrideRegistry, call: aiogram.client.Request) -> str {
-    let .Some(outcome) = r.take(call, { v => exactly(v) }) else { return "-" }
+    let .Some(outcome) = r.take(call, { v => exactly(v) }, { name, c => passes(name, c) }) else { return "-" }
     match (try outcome.apply(call)) {
         .Ok(value) => value.as_str() ?? std.json.encode(value),
         .Err(e) => match e { .Api(api) => "!${api.kind.class_name()} ${api.message}", other => "!$other" },
@@ -66,7 +70,7 @@ test "a rule for one chat leaves the others alone and isn't used up by them" {
 test "filters and conditions all have to hold" {
     let r = OverrideRegistry.new()
     r.declare(on<aiogram.methods.SendMessage>().field("chat_id", 1i64)?.field("text", "secret")?.returns("caught"))
-    r.declare(on<aiogram.methods.SendMessage>().when("is_night", { call => (call_field(call, "text").as_str() ?? "").contains("night") }).field("chat_id", 2i64)?.returns("night"))
+    r.declare(on<aiogram.methods.SendMessage>().when("is_night").field("chat_id", 2i64)?.returns("night"))
     r.declare(on<aiogram.methods.SendMessage>().where_contains("text", "dawn")?.returns("dawn"))
     r.declare(on<aiogram.methods.SendMessage>().where_one_of("chat_id", [8i64, 9])?.returns("either"))
     assert answered(mut r, message_to(1, "secret")) == "caught"
@@ -109,7 +113,7 @@ test "a filter on an unknown field is refused with the known ones" {
 
 test "a matcher describes itself" {
     assert on<aiogram.methods.SendMessage>().matcher().describe() == "SendMessage"
-    let narrowed = on<aiogram.methods.SendMessage>().field("chat_id", 5i64)?.field("text", "it's")?.when("_is_night", { _ => true }).matcher()
+    let narrowed = on<aiogram.methods.SendMessage>().field("chat_id", 5i64)?.field("text", "it's")?.when("_is_night").matcher()
     assert narrowed.describe() == "SendMessage(chat_id=5, text=\"it's\", where(_is_night))"
 }
 
@@ -151,7 +155,7 @@ test "a perturbed block is still the same rejection" {
     let r = OverrideRegistry.new()
     r.block_chat(1, .None, true)
     let call = message_to(1, "x")
-    let outcome = r.take(call, { v => exactly(v) })
+    let outcome = r.take(call, { v => exactly(v) }, { name, c => passes(name, c) })
     let named = match outcome {
         .Some(o) => match (try o.apply(call)).err() { .Some(.Api(e)) => !e.message.contains("blocked") && rejections.rejection_of(e) == .Some(rejections.BOT_BLOCKED), _ => false },
         .None => false,
@@ -178,12 +182,12 @@ test "a username and an id name the same chat" {
     let r = OverrideRegistry.new()
     r.declare(on<aiogram.methods.SendMessage>().field("chat_id", 1i64)?.returns("alice"))
     r.declare(on<aiogram.methods.SendMessage>().field("chat_id", "@team")?.returns("team"))
-    assert r.take(message_to_name("@alice"), { v => world.resolve_addressing(v) }) is .Some(_)
-    assert r.take(message_to_name("alice"), { v => world.resolve_addressing(v) }) is .Some(_)
-    assert r.take(message_to(-5, "x"), { v => world.resolve_addressing(v) }) is .Some(_)
-    assert r.take(message_to_name("@bob"), { v => world.resolve_addressing(v) }) is .None
-    assert r.take(message_to_name("@nobody"), { v => world.resolve_addressing(v) }) is .None
-    assert r.take(message_to_name("@alice"), { v => exactly(v) }) is .None
+    assert r.take(message_to_name("@alice"), { v => world.resolve_addressing(v) }, { name, c => passes(name, c) }) is .Some(_)
+    assert r.take(message_to_name("alice"), { v => world.resolve_addressing(v) }, { name, c => passes(name, c) }) is .Some(_)
+    assert r.take(message_to(-5, "x"), { v => world.resolve_addressing(v) }, { name, c => passes(name, c) }) is .Some(_)
+    assert r.take(message_to_name("@bob"), { v => world.resolve_addressing(v) }, { name, c => passes(name, c) }) is .None
+    assert r.take(message_to_name("@nobody"), { v => world.resolve_addressing(v) }, { name, c => passes(name, c) }) is .None
+    assert r.take(message_to_name("@alice"), { v => exactly(v) }, { name, c => passes(name, c) }) is .None
 }
 
 test "rules that never matched are named" {
@@ -202,7 +206,7 @@ test "a declared result goes through the production decoder" {
     let r = OverrideRegistry.new()
     r.declare(on<aiogram.methods.SendMessage>().returns(canned))
     let call = message_to(1, "ignored")
-    let outcome = r.take(call, { v => exactly(v) })
+    let outcome = r.take(call, { v => exactly(v) }, { name, c => passes(name, c) })
     assert outcome is .Some(_)
     if outcome is .Some(o) {
         let value = o.apply(call)?
