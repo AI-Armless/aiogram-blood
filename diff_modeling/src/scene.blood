@@ -91,6 +91,18 @@ priv fn act(mut e: aiogram.testing.Environment, s: Step) -> std.json.Value
             e.world.polls[p].votes.insert(s.user, move chosen)
             return to_value(true)
         },
+        "block" => {
+            let _ = e.overrides.block_chat(s.chat, s.word, e.perturb_rejection_descriptions)
+            return to_value(true)
+        },
+        "rule" => {
+            let _ = e.overrides.add(aiogram.testing.MethodMatcher { method: s.name.clone() }, aiogram.testing.Outcome { answer: .Refusal { kind: .BadRequest, message: "Bad Request: declared" }, remaining: .Some(1) })
+            return to_value(true)
+        },
+        "unblock" => {
+            e.overrides.clear()
+            return to_value(true)
+        },
         "privacy" => {
             e.world.bot_group_privacy = s.flag
             return to_value(true)

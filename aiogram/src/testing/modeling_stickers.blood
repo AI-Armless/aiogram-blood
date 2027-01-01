@@ -17,7 +17,7 @@ priv fn sticker_from_input(mut w: World, call: aiogram.client.Request, sticker: 
 }
 priv fn next_sticker_file_id(mut w: World) -> str { "sticker-${w.next_query_id()}" }
 
-priv fn handle_create_sticker_set(mut w: World, call: aiogram.client.Request, m: aiogram.methods.CreateNewStickerSet) -> bool fails { ApiRejection, WorldLookupError } {
+priv fn handle_create_sticker_set(mut w: World, call: aiogram.client.Request, m: aiogram.methods.CreateNewStickerSet) -> bool fails { ApiRejection } {
     for set in w.sticker_sets { if set.name == m.name { fail rejections.STICKER_SET_OCCUPIED.reject() } }
     let sticker_type = match m.sticker_type { .Some(t) if t.len() > 0 => t.clone(), _ => "regular" }
     let stickers: Vec<aiogram.types.Sticker> = []
