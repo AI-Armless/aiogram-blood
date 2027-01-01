@@ -70,6 +70,7 @@ pub struct ExceptionMessageFilter {
 pub fn ExceptionMessageFilter.new(pattern: str, flags: aiogram.magic.RegexFlags = aiogram.magic.RegexFlags {}) -> ExceptionMessageFilter {
     ExceptionMessageFilter { pattern: pattern.clone(), matcher: compiled(pattern, flags) }
 }
+pub fn ExceptionMessageFilter.problem(f: ExceptionMessageFilter) -> Option<str> { match f.matcher { .Ok(_) => .None, .Err(why) => .Some(why.clone()) } }
 priv fn compiled(pattern: str, flags: aiogram.magic.RegexFlags) -> Result<aiogram.magic.Matcher, str> {
     try { .Ok(aiogram.magic.Matcher.new(aiogram.magic.Pattern.compile(pattern, flags)?, .Match)?) } catch { aiogram.magic.PatternError { message, at } => .Err("bad pattern `$pattern`: $message at position $at") }
 }

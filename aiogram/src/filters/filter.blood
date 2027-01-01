@@ -71,3 +71,21 @@ pub fn Filter.check(f: Filter, mut ctx: Context) -> bool needs { App, client.Ses
 pub fn Filter.update_handler_flags(f: Filter, mut flags: Map<str, std.json.Value>) {
     if f is .Command(c) { c.update_handler_flags(mut flags) }
 }
+/// A mistake made while building the filter, such as a bad regular expression or an empty list, where
+/// Python raises at once. A filter with one fails every check; ask before starting to find it early.
+pub fn Filter.problem(f: Filter) -> Option<str> {
+    match f {
+        .Command(c) => c.problem(),
+        .State(s) => if s.states.is_empty() { .Some("At least one state is required") } else { .None },
+        .Magic(m) | .MagicData(m) => m.problem(),
+        .CallbackData(c) => match c.rule { .Some(m) => m.problem(), .None => .None },
+        .ExceptionType(e) => if e.exceptions.is_empty() { .Some("At least one exception type is required") } else { .None },
+        .ExceptionMessage(e) => e.problem(),
+        .And(all) | .Or(all) => {
+            for one in all { if one.problem() is .Some(why) { return .Some(why) } }
+            .None
+        },
+        .Not(inner) => inner.view().problem(),
+        .ChatMemberUpdated(_) | .Custom(_) => .None,
+    }
+}

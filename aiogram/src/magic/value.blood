@@ -284,7 +284,7 @@ priv fn attr_of(p: Place, name: str) -> Found from { p } {
             if k < FIRST_TYPE { return if is_builtin_method(load(v, kind), name) { .Method } else { .Missing } }
             object_attr(v, k, name)
         },
-        .Own(v) => own_attr(v, name),
+        .Own(v) => match place_of(v) { .Json(x, k) => object_attr(x, k, name), .Own(w) => own_attr(w, name) },
     }
 }
 priv fn own_attr(v: Py, name: str) -> Found from { v } {

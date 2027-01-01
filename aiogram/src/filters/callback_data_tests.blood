@@ -1,11 +1,115 @@
 /// Ported from tests/test_filters/test_callback_data.py.
 namespace aiogram.filters.callback_data_tests
 
-@derive(std.Json, Eq, Show, aiogram.filters.CallbackData)
+@derive(Eq, Show, aiogram.filters.CallbackData)
 @aiogram.filters.CallbackData(prefix: "test")
 pub struct MyCallback { pub foo: str, pub bar: i64 }
 
-test "pack and unpack" {
+@derive(Eq, Show, aiogram.filters.CallbackField)
+pub enum MyIntEnum {
+    @aiogram.filters.CallbackField(value: "1")
+    FOO,
+}
+@derive(Eq, Show, aiogram.filters.CallbackField)
+pub enum MyStringEnum { FOO }
+
+priv fn encoded<T: aiogram.filters.CallbackField>(x: T) -> str { T.encode(x) }
+priv fn error_of<T>(r: Result<T, aiogram.Error>) -> str { match r { .Err(.Raised { class, message, .. }) => "$class: $message", .Err(e) => e.to_text(), .Ok(_) => "" } }
+
+test "prefix and separator" {
+    assert aiogram.filters.CallbackData.prefix<MyCallback>() == "test" && aiogram.filters.CallbackData.separator<MyCallback>() == ":"
+    assert aiogram.filters.CallbackData.separator<Note>() == "--"
+}
+test "encode value" {
+    assert encoded<Option<i64>>(.None) == "" && encoded(true) == "1" && encoded(false) == "0" && encoded(42i64) == "42" && encoded("test") == "test" && encoded(9.99f64) == "9.99"
+    assert encoded(decimal.Decimal.parse("9.99")?) == "9.99"
+    assert encoded(std.Uuid.parse("123e4567-e89b-12d3-a456-426655440000")?) == "123e4567e89b12d3a456426655440000"
+    assert encoded(MyIntEnum.FOO) == "1" && encoded(MyStringEnum.FOO) == "FOO"
+}
+test "pack" {
+    assert error_of(try aiogram.filters.pack(MyCallback { foo: "te:st", bar: 42 })) == "ValueError: Separator symbol ':' can not be used in value foo='te:st'"
+    assert error_of(try aiogram.filters.pack(MyCallback { foo: "test".repeat(32), bar: 42 })).contains("is too long")
     assert aiogram.filters.pack(MyCallback { foo: "test", bar: 42 })? == "test:test:42"
+}
+
+@derive(Eq, Show, aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "withdraw", sep: "--")
+pub struct Note { pub note: str, pub amount: str }
+@derive(Eq, Show, aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "withdraw", sep: "--")
+pub struct Withdraw { pub note: str, pub amount: i64 }
+
+test "a separator can't appear across values" {
+    assert error_of(try aiogram.filters.pack(Note { note: "rent-", amount: "50" })) == "ValueError: Separator symbol '--' can not be formed across the values in 'withdraw--rent---50'"
+    let packed = aiogram.filters.pack(Withdraw { note: "a-b", amount: -5 })?
+    assert packed == "withdraw--a-b---5"
+    assert aiogram.filters.unpack<Withdraw>(packed)? == Withdraw { note: "a-b", amount: -5 }
+}
+
+@derive(Eq, Show, aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "test1")
+pub struct MyCallback1 { pub foo: str, pub bar: Option<i64> = .None }
+@derive(Eq, Show, aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "test2")
+pub struct MyCallback2 { pub foo: Option<str> = .None, pub bar: i64 }
+@derive(Eq, Show, aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "test3")
+pub struct MyCallback3 { pub foo: Option<str> = .Some("experiment"), pub bar: i64 }
+@derive(Eq, Show, aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "test4")
+pub struct MyCallback4 { pub foo: Option<str> = .Some(""), pub bar: Option<str> = .None }
+@derive(Eq, Show, aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "tg")
+pub struct TgData { pub chat_id: i64, pub thread_id: Option<i64> }
+@derive(Eq, Show, aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "test")
+pub struct WithDefaults { pub a: Option<i64> = .Some(1), pub b: Option<bool> = .Some(true), pub c: Option<MyStringEnum> = .Some(.FOO), pub d: i64 = 1 }
+
+test "optional values" {
+    assert aiogram.filters.pack(MyCallback1 { foo: "spam" })? == "test1:spam:" && aiogram.filters.pack(MyCallback1 { foo: "spam", bar: .Some(42) })? == "test1:spam:42"
+    assert aiogram.filters.pack(MyCallback2 { bar: 42 })? == "test2::42" && aiogram.filters.pack(MyCallback3 { bar: 42 })? == "test3:experiment:42"
+    assert aiogram.filters.unpack<MyCallback1>("test1:spam:")? == MyCallback1 { foo: "spam" }
+    assert aiogram.filters.unpack<MyCallback2>("test2::42")? == MyCallback2 { bar: 42 }
+    assert aiogram.filters.unpack<MyCallback3>("test3:spam:42")? == MyCallback3 { foo: .Some("spam"), bar: 42 }
+    assert aiogram.filters.unpack<MyCallback4>("test4::")? == MyCallback4 {}
+    assert aiogram.filters.unpack<TgData>("tg:123:")? == TgData { chat_id: 123, thread_id: .None }
+}
+test "an explicit none survives, and an empty part of a required field is its default" {
+    let none = WithDefaults { a: .None, b: .None, c: .None }
+    assert aiogram.filters.pack(none)? == "test::::1"
+    assert aiogram.filters.unpack<WithDefaults>("test::::")? == none
+    assert aiogram.filters.unpack<WithDefaults>(aiogram.filters.pack(WithDefaults {})?)? == WithDefaults {}
+}
+test "unpack" {
+    assert error_of(try aiogram.filters.unpack<MyCallback>("test:test:test:test")) == "TypeError: Callback data 'MyCallback' takes 2 arguments but 3 were given"
+    assert error_of(try aiogram.filters.unpack<MyCallback>("spam:test:test")) == "ValueError: Bad prefix ('spam' != 'test')"
+    assert error_of(try aiogram.filters.unpack<MyCallback>("test:test:")).starts_with("ValidationError: ")
     assert aiogram.filters.unpack<MyCallback>("test:test:42")? == MyCallback { foo: "test", bar: 42 }
+}
+
+layer App.Nothing: aiogram.App {
+    fn routes(mut _dp: aiogram.Router) {}
+    fn handle(_name: str, mut _ctx: aiogram.Context) -> aiogram.Outcome { .Unhandled }
+}
+priv fn query(data: str) -> aiogram.Context fails { aiogram.Error, std.json.Bad } {
+    let raw = "{\"update_id\":1,\"callback_query\":{\"id\":\"1\",\"from\":{\"id\":42,\"is_bot\":false,\"first_name\":\"t\"},\"chat_instance\":\"t\",\"data\":\"$data\"}}"
+    aiogram.Context { bot: aiogram.Bot.new("42:TEST")?, update: std.json.decode(raw)?, raw: std.json.Value.parse(raw)?, event_type: "callback_query" }
+}
+priv fn is_test() -> Option<aiogram.magic.F> { .Some(aiogram.magic.F.path("foo").eq("test")) }
+
+test "the filter reads and checks the data" {
+    provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Nothing } {
+        for data in ["test", "test:spam:42", "spam:test:777", "test:test:", ""] {
+            let ctx = query(data)?
+            assert !aiogram.filters.callback_data<MyCallback>(is_test()).check(mut ctx)? && !ctx.data.contains("callback_data")
+        }
+        let ctx = query("test:test:42")?
+        assert aiogram.filters.callback_data<MyCallback>(is_test()).check(mut ctx)?
+        assert aiogram.filters.unpacked<MyCallback>(ctx)? == MyCallback { foo: "test", bar: 42 }
+        assert aiogram.Filter.check(.MagicData(aiogram.magic.F.path("callback_data.bar").eq(42i64)), mut ctx)?
+        ctx = query("test:test:777")?
+        assert aiogram.filters.callback_data<MyCallback>().check(mut ctx)?
+        ctx.event_type = "message"
+        assert !aiogram.filters.callback_data<MyCallback>().check(mut ctx)?
+    }
 }

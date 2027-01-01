@@ -1,0 +1,35 @@
+/// Ported from tests/test_flags.
+namespace aiogram.flags.tests
+
+priv fn context(move flags: Map<str, std.json.Value>) -> aiogram.Context fails { aiogram.Error, std.json.Bad } {
+    let raw = "{\"update_id\":0}"
+    aiogram.Context {
+        bot: aiogram.Bot.new("42:TEST")?, update: std.json.decode(raw)?, raw: std.json.Value.parse(raw)?, event_type: "message",
+        handler: .Some(aiogram.HandlerInfo { name: "h", flags: move flags }),
+    }
+}
+priv fn shown(flags: Map<str, std.json.Value>, name: str) -> str { match flags.get_view(name) { .Some(v) => std.json.encode(v), .None => "-" } }
+
+test "flags are values, marks are true" {
+    assert shown(aiogram.flags.flag("test", "hello"), "test") == "\"hello\"" && shown(aiogram.flags.mark("test"), "test") == "true"
+    let both = aiogram.flags.merge([aiogram.flags.mark("a"), aiogram.flags.flag("b", 1i64), aiogram.flags.flag("a", 2i64)])
+    assert shown(both, "a") == "2" && shown(both, "b") == "1"
+}
+test "chat action and callback answer" {
+    assert shown(aiogram.flags.chat_action("upload_photo"), "chat_action") == "{\"action\":\"upload_photo\"}"
+    assert shown(aiogram.flags.chat_action("typing", interval: .Some(2.5)), "chat_action") == "{\"action\":\"typing\",\"interval\":2.5}"
+    assert shown(aiogram.flags.callback_answer(text: .Some("ok"), cache_time: .Some(3)), "callback_answer") == "{\"text\":\"ok\",\"cache_time\":3}"
+}
+test "get flag" {
+    let ctx = context(aiogram.flags.mark("test"))?
+    assert aiogram.flags.get_flag(ctx, "test", false) && aiogram.flags.get_flag(ctx, "test2", 42i64) == 42
+    assert aiogram.flags.extract_flags(ctx).len() == 1
+    ctx.handler = .None
+    assert !aiogram.flags.get_flag(ctx, "test", false) && aiogram.flags.extract_flags(ctx).len() == 0
+}
+test "check flags" {
+    assert aiogram.flags.check_flags(context(Map.new())?, aiogram.magic.F.path("test"))? is .None
+    assert aiogram.flags.check_flags(context(aiogram.flags.mark("test"))?, aiogram.magic.F.path("test"))?.equals(.Bool(true))
+    assert aiogram.flags.check_flags(context(aiogram.flags.mark("test"))?, aiogram.magic.F.path("spam"))? is .None
+    assert aiogram.flags.check_flags(context(aiogram.flags.chat_action("typing"))?, aiogram.magic.F.path("chat_action.action"))?.equals(.Str("typing"))
+}

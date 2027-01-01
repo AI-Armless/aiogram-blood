@@ -6,6 +6,7 @@ priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null 
 priv fn message(text: str) -> aiogram.magic.Py {
     aiogram.magic.Py.from_object("Message", json("{\"message_id\":1,\"date\":1700000000,\"chat\":{\"id\":-1001234567890,\"type\":\"supergroup\",\"title\":\"T\"},\"from\":{\"id\":42,\"is_bot\":false,\"first_name\":\"Ann\",\"last_name\":\"Lee\"},\"text\":\"$text\"}")) ?? .None
 }
+priv fn at(m: aiogram.magic.Py, path: str) -> str fails { aiogram.Error } { shown(aiogram.magic.F.path(path).resolve_value(m)?) }
 priv fn shown(p: aiogram.magic.Py) -> str { std.json.encode(p.to_json()) }
 
 test "as_ keeps a match" {
@@ -29,11 +30,10 @@ test "a function can turn false into none" {
 
 test "names and types are those of Python" {
     let m = message("hi")
-    let F = { (path: str) -> str fails { aiogram.Error } => shown(aiogram.magic.F.path(path).resolve_value(m)?) }
-    assert F("from_user.id")? == "42" && F("from_user.full_name")? == "\"Ann Lee\"" && F("from_user.url")? == "\"tg://user?id=42\""
-    assert F("chat.full_name")? == "\"T\"" && F("chat.shifted_id")? == "1234567890" && F("content_type")? == "\"text\""
+    assert at(m, "from_user.id")? == "42" && at(m, "from_user.full_name")? == "\"Ann Lee\"" && at(m, "from_user.url")? == "\"tg://user?id=42\""
+    assert at(m, "chat.full_name")? == "\"T\"" && at(m, "chat.shifted_id")? == "1234567890" && at(m, "content_type")? == "\"text\""
     // `from` is only the JSON name.
-    assert F("from")? == "null" && F("date.year")? == "2023"
+    assert at(m, "from")? == "null" && at(m, "date.year")? == "2023"
 }
 test "a missing field is none and a missing name rejects" {
     let m = message("hi")
@@ -62,15 +62,15 @@ test "membership takes lists, sets and texts" {
 test "a mistake in a pattern is reported by every run" {
     let f = aiogram.magic.F.path("text").regexp("(")
     assert f.problem() == .Some("bad pattern `(`: missing ), unterminated subpattern at position 0")
-    assert try f.resolve_value(message("hi")) is .Err(.Raised { class, .. }) && class == "ValueError"
+    assert (try f.resolve_value(message("hi"))) is .Err(.Raised { class, .. }) && class == "ValueError"
     assert aiogram.magic.F.path("text").and(move f).problem() is .Some(_)
 }
 test "what python can do and this port can't is an error" {
     let m = message("hi")
-    assert try aiogram.magic.F.path("text").call("encode").resolve_value(m) is .Err(.Raised { class, .. }) && class == "NotImplementedError"
-    assert try aiogram.magic.F.path("answer").resolve_value(m) is .Err(_)
-    assert try aiogram.magic.F.path("from_user.id").pow(30i64).resolve_value(m) is .Err(.Raised { class, .. }) && class == "OverflowError"
-    assert try aiogram.magic.F.path("from_user").cast(.Str).resolve_value(m) is .Err(_)
+    assert (try aiogram.magic.F.path("text").call("encode").resolve_value(m)) is .Err(.Raised { class, .. }) && class == "NotImplementedError"
+    assert (try aiogram.magic.F.path("answer").resolve_value(m)) is .Err(_)
+    assert (try aiogram.magic.F.path("from_user.id").pow(30i64).resolve_value(m)) is .Err(.Raised { class, .. }) && class == "OverflowError"
+    assert (try aiogram.magic.F.path("from_user").cast(.Str).resolve_value(m)) is .Err(_)
 }
 test "double negation is nothing" {
     assert aiogram.magic.F.path("text").not().not().resolve_value(message("hi"))?.equals(.Str("hi"))
@@ -98,9 +98,9 @@ test "named functions run in the program's layer" {
         assert aiogram.Filter.check(.Magic(aiogram.magic.F.path("text").func_named("double").as_("twice")), mut ctx)?
         assert ctx.get<str>("twice") == .Some("abab")
         assert !aiogram.Filter.check(.Magic(aiogram.magic.F.path("text").func_named("picky")), mut ctx)?
-        assert try aiogram.Filter.check(.Magic(aiogram.magic.F.path("text").func_named("other")), mut ctx) is .Err(.Misuse { message }) && message == "boom"
+        assert (try aiogram.Filter.check(.Magic(aiogram.magic.F.path("text").func_named("other")), mut ctx)) is .Err(.Misuse { message }) && message == "boom"
     }
-    assert try aiogram.magic.F.new().func_named("double").resolve(json("1")) is .Err(.Misuse { .. })
+    assert (try aiogram.magic.F.new().func_named("double").resolve(json("1"))) is .Err(.Misuse { .. })
 }
 test "a dictionary result goes into the data" {
     provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Magic } {
@@ -123,7 +123,10 @@ test "magic data sees the event and the data" {
         for path in ["spam", "event.text", "event_from_user.full_name", "event_update.message.chat.id", "bot.id", "event_context.user_id", "event_router"] {
             assert aiogram.Filter.check(.MagicData(aiogram.magic.F.path(path)), mut ctx)?
         }
-        for path in ["ham", "event_chat", "raw_state", "event.caption"] { assert !aiogram.Filter.check(.MagicData(aiogram.magic.F.path(path)), mut ctx)? }
+        for path in ["ham", "event_chat", "raw_state", "event.caption"] {
+            let passed = aiogram.Filter.check(.MagicData(aiogram.magic.F.path(path)), mut ctx)?
+            assert "$path $passed" == "$path false"
+        }
         assert aiogram.Filter.check(.MagicData(aiogram.magic.F.path("event.from_user.id").eq(aiogram.magic.F.path("event_context.user_id")).as_("same")), mut ctx)?
         assert ctx.get<bool>("same") == .Some(true)
     }
