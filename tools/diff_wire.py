@@ -94,7 +94,7 @@ async def main():
     with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as f: f.write(os.urandom(300_000) + b"\r\n--x")
     LOG.clear(); a = await python(f"http://127.0.0.1:{n}", f.name); want = list(LOG)
     LOG.clear(); code, b = await port(f"http://127.0.0.1:{n}", f.name); got = list(LOG)
-    if os.environ.get("BREAK"): b[-1] += "!"
+    if os.environ.get("BREAK"): b = ["!" + x for x in b]; got[0][1] += "!"
     print("python:", a); print("blood: ", b, "exit", code)
     # Behind these words Python shows objects of aiohttp, and the port the reason.
     cut = lambda x: re.sub(r"(Can not write request body for \S+?/sendDocument|into the underlying connection).*", r"\1", x)
