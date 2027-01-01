@@ -1,0 +1,21 @@
+namespace aiogram.testing
+
+/// [[BASE_DATE]] as a clock's time.
+pub const BASE_TIME: std.time.Timestamp = std.time.Timestamp { ns: 1767268800000000000 }
+
+/// A date of the Bot API as a moment of the clock.
+pub fn moment(date: aiogram.types.DateTime) -> std.time.Timestamp { std.time.Timestamp { ns: date.unix * 1_000_000_000 } }
+
+/// The Bot API's date for a moment: whole seconds, rounded the way aiogram writes a `datetime`.
+pub fn date_of(t: std.time.Timestamp) -> aiogram.types.DateTime {
+    let second = std.i64.div_floor(t.ns, 1_000_000_000)
+    let rest = std.i64.rem_floor(t.ns, 1_000_000_000)
+    let up = rest > 500_000_000 || (rest == 500_000_000 && second % 2 != 0)
+    aiogram.types.DateTime { unix: if up { second + 1 } else { second } }
+}
+
+/// The real time, to the second: where a clock starts unless a test says otherwise.
+pub fn wall_clock() -> std.time.Timestamp needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    std.time.Timestamp { ns: ns - std.i64.rem_floor(ns, 1_000_000_000) }
+}

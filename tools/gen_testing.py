@@ -12,8 +12,9 @@ PRIM = {"bool": "b", "i64": "i", "f64": "f", "str": "s", "datetime": "d", "timed
 
 def s(v): return json.dumps(v, ensure_ascii=False).replace("$", "$$")
 def ty(t):
-    """One-line spelling of a type: `?` optional, `!` with a bot default, `[` list, `@` union, then a name or a letter."""
+    """One-line spelling of a type: `?` optional, `!` with a bot default, `[` list, `=` literal, `@` union, then a name or a letter."""
     k = t["k"]
+    if "lit" in t: return "=" + PRIM[k]
     if k in PRIM: return PRIM[k]
     if k == "obj": return t["n"]
     if k == "union": return "@" + ("MessageOrBoolUnion" if t["n"].startswith("?") else t["n"])
@@ -37,10 +38,12 @@ def value(m, f):
         return json.dumps(enumerated(m["name"], f["name"]) or f["name"], ensure_ascii=False) if t["k"] == "str" else ""
     return "" if "default" in d or d["v"] is None else json.dumps(d["v"], ensure_ascii=False)
 
+# api.json names a union by its set of members; the order matters here, as the first member is synthesized.
+RETURNS = {"GetChatMenuButton": "@ResultMenuButtonUnion"}
 fields, types = [], []
 def add(m, kind):
     bases = " ".join(b for b in m["bases"] if b in TY)
-    types.append((m["name"], kind, len(fields), len(m["fields"]), bases, ty(m["returns"]) if "returns" in m else ""))
+    types.append((m["name"], kind, len(fields), len(m["fields"]), bases, RETURNS.get(m["name"]) or ty(m["returns"]) if "returns" in m else ""))
     for f in m["fields"]: fields.append((f["name"], f["wire"], ty(f["t"]), f["d"] is None, value(m, f)))
 for m in D["types"]: add(m, "Object")
 for m in D["methods"]: add(m, "Method")

@@ -1,0 +1,259 @@
+/// The parts of a world that aren't users or chats: connections, sticker sets, stars, gifts, invite
+/// links, polls, communities and the bot's own profile.
+namespace aiogram.testing
+
+/// A business account connection the bot acts on behalf of.
+@derive(Eq)
+pub struct BusinessConnectionState {
+    pub id: str,
+    pub user_id: i64,
+    pub user_chat_id: i64,
+    pub is_enabled: bool = true,
+    pub can_reply: bool = true,
+    pub rights: Option<aiogram.types.BusinessBotRights> = .None,
+    pub date: aiogram.types.DateTime = BASE_DATE,
+    /// The account numbers messages in all its private chats from one sequence, so its business
+    /// messages never share an id.
+    pub last_message_id: i64 = 0,
+}
+pub fn BusinessConnectionState.as_business_connection(c: BusinessConnectionState, user: aiogram.types.User) -> aiogram.types.BusinessConnection {
+    aiogram.types.BusinessConnection {
+        id: c.id.clone(), user: user.clone(), user_chat_id: c.user_chat_id, date: c.date, is_enabled: c.is_enabled,
+        can_reply: .Some(c.can_reply),
+        rights: match c.rights { .Some(r) => .Some(aiogram.types.Ref.new(r.clone())), .None => .None },
+    }
+}
+
+/// A sticker set, known by its name.
+@derive(Eq)
+pub struct StickerSetState {
+    pub name: str,
+    pub title: str,
+    pub sticker_type: str = "regular",
+    pub stickers: Vec<aiogram.types.Sticker> = [],
+}
+/// The place of a sticker in the set; a sticker that isn't in it is refused as Telegram does.
+pub fn StickerSetState.index_of(s: StickerSetState, file_id: str) -> u64 fails { ApiRejection } {
+    for i in 0..s.stickers.len() { if s.stickers[i].file_id == file_id { return i } }
+    fail rejections.STICKER_NOT_IN_SET.with([("file_id", file_id.clone()), ("name", s.name.clone())])
+}
+pub fn StickerSetState.as_sticker_set(s: StickerSetState) -> aiogram.types.StickerSet {
+    aiogram.types.StickerSet { name: s.name.clone(), title: s.title.clone(), sticker_type: s.sticker_type.clone(), stickers: s.stickers.clone() }
+}
+
+/// A star payment the environment recorded.
+@derive(Eq)
+pub struct ChargeState {
+    /// `telegram_payment_charge_id`.
+    pub id: str,
+    pub user_id: i64,
+    pub amount: i64,
+    pub is_subscription: bool = false,
+    pub is_refunded: bool = false,
+    pub is_subscription_canceled: bool = false,
+    /// The invoice the charge paid, which tells a subscription's first payment from its renewals.
+    pub invoice_payload: Option<str> = .None,
+}
+
+/// One movement of stars. Positive credits the bot, negative debits it.
+@derive(Eq)
+pub struct StarTransactionState {
+    pub id: str,
+    pub amount: i64,
+    pub date: aiogram.types.DateTime,
+    pub charge_id: Option<str> = .None,
+    /// The user on the other side, for a payment or its refund.
+    pub partner_id: Option<i64> = .None,
+}
+/// The transaction as the Bot API reports it: a payment's id is its charge id, and a refund's is
+/// the payment's. The amount is always positive; `partner` is the source of an incoming
+/// transaction and the receiver of an outgoing one.
+pub fn StarTransactionState.as_star_transaction(t: StarTransactionState, partner: Option<aiogram.types.User> = .None) -> aiogram.types.StarTransaction {
+    let other_side: Option<aiogram.types.Ref<aiogram.types.TransactionPartnerUnion>> = match partner {
+        .Some(user) => .Some(aiogram.types.Ref.new(aiogram.types.TransactionPartnerUnion.User(aiogram.types.TransactionPartnerUser {
+            transaction_type: aiogram.enums.TransactionPartnerUserTransactionTypeEnum.INVOICE_PAYMENT, user: user.clone(),
+        }))),
+        .None => .None,
+    }
+    let out = aiogram.types.StarTransaction {
+        id: match t.charge_id { .Some(id) if id.len() > 0 => id.clone(), _ => t.id.clone() },
+        amount: if t.amount < 0 { -t.amount } else { t.amount }, date: t.date,
+    }
+    if t.amount > 0 { out.source = move other_side } else { out.receiver = move other_side }
+    move out
+}
+
+/// The bot's stars. The balance is derived from the transactions and never stored beside them.
+@derive(Eq)
+pub struct StarLedger {
+    pub opening_balance: i64 = 0,
+    pub transactions: Vec<StarTransactionState> = [],
+    pub charges: Vec<ChargeState> = [],
+}
+pub fn StarLedger.balance(l: StarLedger) -> i64 {
+    let sum = l.opening_balance
+    for t in l.transactions { sum += t.amount }
+    sum
+}
+pub fn StarLedger.record(mut l: StarLedger, id: str, amount: i64, date: aiogram.types.DateTime, charge_id: Option<str> = .None, partner_id: Option<i64> = .None) {
+    l.transactions.push(StarTransactionState { id: id.clone(), amount, date, charge_id: charge_id.clone(), partner_id })
+}
+/// The place of a charge in `charges`.
+pub fn StarLedger.charge_at(l: StarLedger, charge_id: str) -> u64 fails { WorldLookupError } {
+    for i in 0..l.charges.len() { if l.charges[i].id == charge_id { return i } }
+    fail WorldLookupError { message: "No star payment with charge id ${quoted(charge_id)} was recorded" }
+}
+
+/// A gift somebody owns. The owner is a field, so transferring is a write.
+@derive(Eq)
+pub struct OwnedGiftState {
+    pub owned_gift_id: str,
+    pub gift_id: str,
+    pub owner_id: i64,
+    pub star_count: i64,
+    pub send_date: aiogram.types.DateTime = BASE_DATE,
+    pub is_unique: bool = false,
+}
+
+/// One invite link of a chat.
+@derive(Eq)
+pub struct InviteLinkState {
+    pub invite_link: str,
+    pub creator_id: i64,
+    pub name: Option<str> = .None,
+    pub expire_date: Option<aiogram.types.DateTime> = .None,
+    pub member_limit: Option<i64> = .None,
+    pub creates_join_request: bool = false,
+    pub subscription_period: Option<i64> = .None,
+    pub subscription_price: Option<i64> = .None,
+    pub is_primary: bool = false,
+    pub is_revoked: bool = false,
+}
+pub fn InviteLinkState.as_chat_invite_link(l: InviteLinkState, creator: aiogram.types.User) -> aiogram.types.ChatInviteLink {
+    aiogram.types.ChatInviteLink {
+        invite_link: l.invite_link.clone(), creator: creator.clone(), creates_join_request: l.creates_join_request,
+        is_primary: l.is_primary, is_revoked: l.is_revoked, name: l.name.clone(), expire_date: l.expire_date,
+        member_limit: l.member_limit, subscription_period: l.subscription_period, subscription_price: l.subscription_price,
+    }
+}
+
+/// A poll and the votes cast in it. Counts are computed from the votes on conversion.
+@derive(Eq)
+pub struct PollState {
+    pub id: str,
+    pub question: str,
+    pub options: Vec<str>,
+    pub is_anonymous: bool = true,
+    pub r#type: str = aiogram.enums.PollType.REGULAR,
+    pub allows_multiple_answers: bool = false,
+    pub allows_revoting: bool = false,
+    pub members_only: bool = false,
+    pub correct_option_ids: Option<Vec<i64>> = .None,
+    pub explanation: Option<str> = .None,
+    pub is_closed: bool = false,
+    /// Who chose what: user id to the numbers of the options.
+    pub votes: Map<i64, Vec<i64>> = Map.new(),
+    /// When the poll closes by itself, if it was sent with a schedule.
+    pub open_period: Option<i64> = .None,
+    pub close_date: Option<aiogram.types.DateTime> = .None,
+    /// The chat the poll was sent to, if known. A vote cast as a chat must be in its own poll.
+    pub chat_id: Option<i64> = .None,
+}
+pub fn PollState.vote_count(p: PollState, option_id: i64) -> i64 {
+    let n: i64 = 0
+    for chosen in p.votes.values_view() { if chosen.contains(option_id) { n += 1 } }
+    n
+}
+pub fn PollState.as_poll(p: PollState) -> aiogram.types.Poll {
+    let options: Vec<aiogram.types.PollOption> = []
+    for i in 0..p.options.len() {
+        options.push(aiogram.types.PollOption { persistent_id: "$i", text: p.options[i].clone(), voter_count: p.vote_count(i.to_i64()) })
+    }
+    aiogram.types.Poll {
+        id: p.id.clone(), question: p.question.clone(), options: move options, total_voter_count: p.votes.len().to_i64(),
+        is_closed: p.is_closed, is_anonymous: p.is_anonymous, r#type: p.r#type.clone(),
+        allows_multiple_answers: p.allows_multiple_answers, allows_revoting: p.allows_revoting, members_only: p.members_only,
+        // The deprecated single id can only say a lone answer.
+        correct_option_id: match p.correct_option_ids { .Some(ids) if ids.len() == 1 => .Some(ids[0]), _ => .None },
+        correct_option_ids: p.correct_option_ids.clone(), explanation: p.explanation.clone(), open_period: p.open_period, close_date: p.close_date,
+    }
+}
+
+/// The refusal for a poll's invalid correct option ids, if any.
+pub fn quiz_problem(poll_type: Option<str>, options: [str], correct_option_ids: Option<Vec<i64>>) -> Option<ApiRejection> {
+    let ids: Vec<i64> = match correct_option_ids { .Some(given) => given.clone(), .None => [] }
+    if poll_type == .Some(aiogram.enums.PollType.QUIZ) && ids.is_empty() { return .Some(rejections.QUIZ_NEEDS_ANSWERS.reject()) }
+    let wrong: Vec<str> = ["$i" for i in ids if i < 0 || i >= options.len().to_i64()]
+    if wrong.is_empty() { return .None }
+    .Some(rejections.QUIZ_ANSWER_RANGE.with([("wrong", listed(wrong)), ("count", "${options.len()}")]))
+}
+
+/// What a request says about a new poll; what it leaves out gets the defaults `sendPoll` documents.
+pub struct PollSettings {
+    pub poll_type: Option<str> = .None,
+    pub is_anonymous: Option<bool> = .None,
+    pub allows_multiple_answers: Option<bool> = .None,
+    pub allows_revoting: Option<bool> = .None,
+    pub correct_option_ids: Option<Vec<i64>> = .None,
+    pub members_only: bool = false,
+    pub explanation: Option<str> = .None,
+    pub open_period: Option<i64> = .None,
+    pub close_date: Option<aiogram.types.DateTime> = .None,
+    pub chat_id: Option<i64> = .None,
+}
+/// A poll is regular and anonymous unless the request says otherwise, and allows revoting unless it
+/// is a quiz. A quiz needs its correct option ids, each one of its options.
+pub fn new_poll(poll_id: str, question: str, options: [str], settings: PollSettings = PollSettings {}) -> PollState fails { ApiRejection } {
+    let kind = match settings.poll_type { .Some(t) if t.len() > 0 => t.clone(), _ => aiogram.enums.PollType.REGULAR }
+    if quiz_problem(.Some(kind.clone()), options, settings.correct_option_ids) is .Some(problem) { fail problem.clone() }
+    PollState {
+        id: poll_id.clone(), question: question.clone(), options: options.to_vec(),
+        is_anonymous: settings.is_anonymous ?? true, allows_multiple_answers: settings.allows_multiple_answers ?? false,
+        allows_revoting: settings.allows_revoting ?? (kind != aiogram.enums.PollType.QUIZ), r#type: move kind,
+        correct_option_ids: settings.correct_option_ids.clone(), members_only: settings.members_only, explanation: settings.explanation.clone(),
+        open_period: settings.open_period, close_date: settings.close_date, chat_id: settings.chat_id,
+    }
+}
+
+/// A community and the chats attached to it.
+@derive(Eq)
+pub struct CommunityState { pub id: i64, pub name: str, pub chat_ids: Vec<i64> = [] }
+pub fn CommunityState.as_community(c: CommunityState) -> aiogram.types.Community { aiogram.types.Community { id: c.id, name: c.name.clone() } }
+
+/// What a stored command list is for: the scope's own fields plus the language.
+///
+/// An omitted scope is the same as `BotCommandScopeDefault`, as the Bot API treats them.
+pub fn scope_key(scope: Option<aiogram.types.BotCommandScopeUnion>, language_code: Option<str> = .None) -> str {
+    let fields: Vec<(str, std.json.Value)> = match scope { .Some(s) => pairs_of(to_value(s)), .None => [("type", .Str("default"))] }
+    fields.sort_by { a, b => a.0.cmp(b.0) }
+    let language = match language_code { .Some(code) => code.clone(), .None => "" }
+    "${std.json.encode(object_of(fields))}$language"
+}
+
+/// The bot's own configuration: what `setMy*` writes and `getMy*` reads back.
+///
+/// Commands are kept by [[scope_key]]; the localized texts by language, `""` for everyone without a
+/// text of their own.
+@derive(Eq)
+pub struct BotProfileState {
+    pub commands: Map<str, Vec<aiogram.types.BotCommand>> = Map.new(),
+    pub name: Map<str, str> = Map.new(),
+    pub description: Map<str, str> = Map.new(),
+    pub short_description: Map<str, str> = Map.new(),
+    /// For groups and for channels (`true`).
+    pub default_admin_rights: Map<bool, aiogram.types.ChatAdministratorRights> = Map.new(),
+    /// By private chat; `.None` is the button of everyone else.
+    pub menu_buttons: Map<Option<i64>, aiogram.types.MenuButtonUnion> = Map.new(),
+}
+/// A dedicated text for this language, else the one shown to everyone else.
+pub fn localized(texts: Map<str, str>, language_code: Option<str> = .None) -> Option<str> {
+    match texts.get_view(language_code ?? "") { .Some(own) => .Some(own.to_owned()), .None => texts.get_cloned("") }
+}
+/// Sets a localized text; an empty value removes the dedicated one, so the default applies again.
+pub fn set_localized(mut texts: Map<str, str>, language_code: Option<str>, value: Option<str>) {
+    let key = match language_code { .Some(code) => code.clone(), .None => "" }
+    match value {
+        .Some(text) if text.len() > 0 => texts.insert(move key, text.clone()),
+        _ => { let _ = texts.shift_remove(key) },
+    }
+}

@@ -1,0 +1,90 @@
+namespace aiogram.testing
+
+test "every method's result can be synthesized and read back" {
+    for t in SCHEMA_TYPES {
+        if t.kind != .Method { continue }
+        let ctx = SynthesisContext {}
+        let result = synthesize_result(t.name, mut ctx)?
+        assert !result.is_null()
+        if t.returns == "b" { assert result.as_bool() == .Some(true) }
+    }
+}
+
+test "scalars" {
+    let ctx = SynthesisContext {}
+    assert synthesize("b", mut ctx)?.as_bool() == .Some(false)
+    assert synthesize("f", mut ctx)?.as_f64() == .Some(1.0)
+    assert synthesize("t", mut ctx)?.as_i64() == .Some(0)
+    assert synthesize("[i", mut ctx)?.len() == 0
+    assert synthesize("i", mut ctx)?.as_i64() == .Some(2) && synthesize("?i", mut ctx)?.as_i64() == .Some(3)
+    assert synthesize("s", mut ctx, "chat_instance")?.as_str() == .Some("chat_instance")
+    let later = SynthesisContext { date: aiogram.types.DateTime { unix: 1904169600 } }
+    assert synthesize("d", mut later)?.as_i64() == .Some(1904169600)
+    assert BASE_DATE.unix == std.time.parse_rfc3339("2026-01-01T12:00:00Z")?.ns / 1_000_000_000
+}
+
+test "the first member of a union is built" {
+    let ctx = SynthesisContext {}
+    let member: aiogram.types.ChatMemberUnion = from_value(synthesize("@ChatMemberUnion", mut ctx)?)?
+    assert member is .Owner(_)
+    assert synthesize_result("GetChatMenuButton", mut ctx)?.get_view("type") is .Some(t) && t.as_str() == .Some("default")
+}
+
+test "required fields are filled" {
+    let ctx = SynthesisContext {}
+    let message: aiogram.types.Message = from_value(synthesize("Message", mut ctx)?)?
+    assert message.message_id == 1 && message.chat.id == 2 && message.date == BASE_DATE && message.text is .None
+}
+
+test "the chat and the user are the context's" {
+    let chat = aiogram.types.Chat { id: -1, r#type: "group", title: .Some("Team") }
+    let user = aiogram.types.User { id: 7, is_bot: false, first_name: "Alice" }
+    let ctx = SynthesisContext { chat: .Some(chat.clone()), user: .Some(user.clone()) }
+    let message: aiogram.types.Message = from_value(synthesize("Message", mut ctx)?)?
+    assert message.chat == chat
+    let connection: aiogram.types.BusinessConnection = from_value(synthesize("BusinessConnection", mut ctx)?)?
+    assert connection.user == user
+}
+
+test "a text takes the first value of its enum" {
+    let ctx = SynthesisContext {}
+    let chat: aiogram.types.ChatFullInfo = from_value(synthesize("ChatFullInfo", mut ctx)?)?
+    assert chat.r#type == aiogram.enums.ChatType.PRIVATE
+    // `PassportElementErrorType` holds error sources, not types.
+    let error = synthesize("PassportElementErrorDataField", mut ctx)?
+    assert match error.get_view("type") { .Some(t) => t.as_str() == .Some("type"), .None => false }
+}
+
+test "a type takes its subclasses" {
+    assert accepts("Chat", "Chat") && !accepts("i", "Chat")
+    assert accepts("?Chat", "Chat") && !accepts("?i", "Chat")
+    assert accepts("Chat", "ChatFullInfo") && !accepts("ChatFullInfo", "Chat")
+    assert accepts("@ChatMemberUnion", "ChatMemberLeft") && !accepts("@ChatMemberUnion", "Chat") && !accepts("Nope", "Chat")
+}
+
+test "what can't be synthesized says so" {
+    let ctx = SynthesisContext {}
+    let e = (try synthesize("object", mut ctx)).err()
+    assert match e { .Some(x) => x.message == "Cannot synthesize a value for 'result' of type 'object'. Register an explicit result for this method with `env.on(...).returns(...)`.", .None => false }
+    assert match (try build_object(type_named("Chat") ?? SCHEMA_TYPES[0].clone(), mut ctx, "x", ["Chat"])).err() {
+        .Some(x) => x.message.contains("recursive required field chain Chat -> Chat"), .None => false,
+    }
+}
+
+test "files are numbered, and a passed one keeps its id" {
+    let store = FileStore { last_number: 1 }
+    store.contents.insert("file-2", b"declared")
+    let ctx = SynthesisContext { files: .Some(move store) }
+    let photo = nonempty_field("Message", "photo", mut ctx)?
+    let sizes: Vec<aiogram.types.PhotoSize> = from_value(photo)?
+    assert sizes.len() == 1 && sizes[0].file_id == "file-3" && sizes[0].file_unique_id == "unique-3"
+    let call = aiogram.client.Request { method: "sendPhoto", files: [
+        aiogram.types.Attachment { name: "file0", file: .Buffered(aiogram.types.BufferedInputFile { data: b"bytes", filename: "p.jpg" }) },
+    ] }
+    let passed: Vec<aiogram.types.PhotoSize> = from_value(with_passed_file(photo, "abc", call, mut ctx))?
+    assert passed[0].file_id == "abc" && passed[0].file_unique_id == "abc-unique"
+    let uploaded: Vec<aiogram.types.PhotoSize> = from_value(with_passed_file(photo, "attach://file0", call, mut ctx))?
+    assert uploaded[0].file_id == "file-3"
+    assert match ctx.files { .Some(f) => (f.contents.get_cloned("file-3") ?? []) == b"bytes", .None => false }
+    assert passed_file_id("https://x.y/z.png") is .None && unique_file_id("file-9") == "unique-9"
+}

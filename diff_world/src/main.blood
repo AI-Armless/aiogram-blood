@@ -1,0 +1,66 @@
+/// Answers one JSON line per JSON line of jobs, for the differential tests.
+namespace diff_world
+
+@derive(std.Json)
+pub struct Job {
+    pub op: str,
+    pub mode: str = "",
+    pub text: str = "",
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        if line.is_empty() { continue }
+        let job = std.json.decode<Job>(line) catch {
+            e => {
+                out.push_str("!job ${e.format_in(line)}\n")
+                continue
+            }
+        }
+        out.push_str(answer(job))
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn answer(job: Job) -> str {
+    match job.op {
+        "markup" => markup(job),
+        "modes" => modes(job),
+        "synth" => synthesis(job),
+        "commands" => std.json.encode(aiogram.testing.bot_command_entities(job.text)),
+        _ => "!unknown op",
+    }
+}
+
+priv fn known_user(id: i64) -> Option<aiogram.types.User> {
+    if id >= 1 && id <= 3 { .Some(aiogram.types.User { id, is_bot: false, first_name: "U$id" }) } else { .None }
+}
+
+@derive(std.Json)
+pub struct Formatted { pub text: str, pub entities: Vec<aiogram.types.MessageEntity> }
+
+priv fn markup(job: Job) -> str {
+    let (text, entities) = aiogram.testing.parse_entities(job.text, job.mode, { id => known_user(id) }) catch {
+        e => return std.json.encode("!${e.error_code} ${e.description}")
+    }
+    std.json.encode(Formatted { text: move text, entities: move entities })
+}
+
+/// The fields of a request, as the JSON object `text`.
+priv fn request(method: str, text: str) -> aiogram.client.Request {
+    let call = aiogram.client.Request { method: method.clone() }
+    if (std.json.Value.parse(text) ?? .Null) is .Object { keys, values } {
+        for i in 0..keys.len() { call.fields.push((keys[i].clone(), values[i].clone())) }
+    }
+    move call
+}
+
+priv fn modes(job: Job) -> str {
+    let call = aiogram.testing.apply_parse_modes(request(job.mode, job.text), { id => known_user(id) }) catch {
+        e => return std.json.encode("!${e.error_code} ${e.description}")
+    }
+    std.json.encode(aiogram.testing.call_object(call))
+}

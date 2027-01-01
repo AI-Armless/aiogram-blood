@@ -1,0 +1,17 @@
+namespace aiogram.testing
+
+priv fn a_world() -> World { World { bot_user: UserState { id: 42, is_bot: true } } }
+priv fn text_message(chat: ChatState, id: i64, text: str) -> aiogram.types.Message {
+    aiogram.types.Message { message_id: id, date: BASE_DATE, chat: chat.as_chat(), text: .Some(text.clone()) }
+}
+
+test "synthesis inside a world numbers its files" {
+    let w = a_world()
+    let first = w.synthesize_with({ ctx => try synthesize("File", mut ctx) })?
+    let second = w.synthesize_with({ ctx => try synthesize("File", mut ctx) })?
+    assert match first.get_view("file_id") { .Some(v) => v.as_str() == .Some("file-1"), .None => false }
+    assert match second.get_view("file_id") { .Some(v) => v.as_str() == .Some("file-2"), .None => false }
+    assert w.files.last_number == 2
+    let failed = (try w.synthesize_with({ ctx => try synthesize("Nope", mut ctx) })) is .Err(_)
+    assert failed && w.files.last_number == 2
+}

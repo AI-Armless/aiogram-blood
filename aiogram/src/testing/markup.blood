@@ -1,0 +1,966 @@
+/// Telegram's text formatting, parsed the way the Bot API parses it.
+///
+/// The parsers are ports of TDLib's `parse_html`, `parse_markdown_v2` and `parse_markdown`, which
+/// the Bot API server calls; offsets are UTF-16 units, byte offsets in errors are into UTF-8. What
+/// happens after parsing is narrower than TDLib's `fix_formatted_text`: `\r` and the whitespace
+/// around the text go, and entities the Bot API forbids inside `code` and `pre` are dropped. URLs,
+/// mentions and commands are not detected.
+namespace aiogram.testing
+
+/// TDLib's entity types; their names are the ones its errors print.
+@derive(Copy, Eq, Show)
+priv enum Mark {
+    Bold, Italic, Underline, Strikethrough, Spoiler, Code, Pre, PreCode, TextUrl, MentionName,
+    CustomEmoji, BlockQuote, ExpandableBlockQuote, DateTime,
+}
+priv fn Mark.name(m: Mark) -> str {
+    match m {
+        .Bold => "Bold", .Italic => "Italic", .Underline => "Underline", .Strikethrough => "Strikethrough",
+        .Spoiler => "Spoiler", .Code => "Code", .Pre => "Pre", .PreCode => "PreCode", .TextUrl => "TextUrl",
+        .MentionName => "MentionName", .CustomEmoji => "CustomEmoji", .BlockQuote => "BlockQuote",
+        .ExpandableBlockQuote => "ExpandableBlockQuote", .DateTime => "DateTime",
+    }
+}
+priv fn Mark.entity_type(m: Mark) -> str {
+    match m {
+        .Bold => aiogram.enums.MessageEntityType.BOLD,
+        .Italic => aiogram.enums.MessageEntityType.ITALIC,
+        .Underline => aiogram.enums.MessageEntityType.UNDERLINE,
+        .Strikethrough => aiogram.enums.MessageEntityType.STRIKETHROUGH,
+        .Spoiler => aiogram.enums.MessageEntityType.SPOILER,
+        .Code => aiogram.enums.MessageEntityType.CODE,
+        .Pre | .PreCode => aiogram.enums.MessageEntityType.PRE,
+        .TextUrl => aiogram.enums.MessageEntityType.TEXT_LINK,
+        .MentionName => aiogram.enums.MessageEntityType.TEXT_MENTION,
+        .CustomEmoji => aiogram.enums.MessageEntityType.CUSTOM_EMOJI,
+        .BlockQuote => aiogram.enums.MessageEntityType.BLOCKQUOTE,
+        .ExpandableBlockQuote => aiogram.enums.MessageEntityType.EXPANDABLE_BLOCKQUOTE,
+        .DateTime => aiogram.enums.MessageEntityType.DATE_TIME,
+    }
+}
+/// TDLib's `get_type_priority`: entities at one offset and of one length are ordered by it.
+priv fn Mark.priority(m: Mark) -> i64 {
+    match m {
+        .BlockQuote | .ExpandableBlockQuote => 0,
+        .PreCode => 10, .Pre => 11, .Code => 20,
+        .TextUrl | .MentionName => 49,
+        .DateTime => 50, .Bold => 90, .Italic => 91, .Underline => 92, .Strikethrough => 93, .Spoiler => 94,
+        .CustomEmoji => 99,
+    }
+}
+priv fn Mark.is_code(m: Mark) -> bool { m is .Code | .Pre | .PreCode }
+
+/// An entity as TDLib's parsers build it, in UTF-16 units.
+priv struct Span {
+    mark: Mark,
+    offset: i64,
+    length: i64,
+    argument: str = "",
+    user_id: i64 = 0,
+    unix_time: i64 = 0,
+}
+
+priv struct Parsed { text: std.bytes.Bytes, offset: i64 = 0, spans: Vec<Span> = [] }
+
+/// The byte at `i`; the end of the text reads as `\0`, as TDLib's does.
+priv fn at(text: str, i: u64) -> u8 { if i < text.len() { text.byte(i) } else { 0 } }
+/// TDLib's `is_space`.
+priv fn space(c: u8) -> bool { c is ' ' | '\t' | '\r' | '\n' | 0 | 11 }
+/// UTF-16 units of the character that starts with `c`, 0 for a continuation byte.
+priv fn utf16_units(c: u8) -> i64 { if c & 0b1100_0000 == 0b1000_0000 { 0 } else if c >= 0b1111_0000 { 2 } else { 1 } }
+
+priv fn Parsed.take_byte(mut p: Parsed, c: u8) {
+    p.offset += utf16_units(c)
+    p.text.push_byte(c)
+}
+
+priv fn cant_parse(detail: str) -> ApiRejection { rejections.CANT_PARSE_ENTITIES.with([("detail", detail.clone())]) }
+/// A refusal of a date and time, whose words TDLib's sources don't give.
+priv fn bad_date_time(detail: str) -> ApiRejection { rejections.INVALID_DATE_TIME_ENTITY.with([("detail", detail.clone())]) }
+
+// -- links
+
+/// The `id` of `tg://user?id=N`.
+priv fn link_user_id(url: str) -> Option<i64> {
+    let rest = lower(url)
+    if !rest.starts_with("tg:") { return .None }
+    rest = strip_prefix(rest[3..], "//")
+    if !rest.starts_with("user") { return .None }
+    rest = strip_prefix(rest[4..], "/")
+    if !rest.starts_with("?") { return .None }
+    match query_value(rest[1..], "id") { .Some(v) => whole_number(v), .None => .None }
+}
+/// The first `key` of `a=1&b=2#fragment`.
+priv fn query_value(query: str, key: str) -> Option<str> {
+    for parameter in before(query, "#").split("&") {
+        if before(parameter, "=") == key { return .Some(after(parameter, "=")) }
+    }
+    .None
+}
+priv fn before(s: str, sep: str) -> str { s[..s.find(sep) ?? s.len()].clone() }
+priv fn after(s: str, sep: str) -> str {
+    let i = s.find(sep) ?? return ""
+    s[i + sep.len()..].clone()
+}
+
+/// TDLib's `to_integer_safe`: an integer that prints back as the same text and fits 64 bits.
+priv fn whole_number(s: str) -> Option<i64> {
+    let digits = if s.starts_with("-") { s[1..] } else { s[0..] }
+    if !is_ascii_digits(digits) { return .None }
+    let n = std.num.parse_i64(s) catch { _ => return .None }
+    if "$n" == s { .Some(n) } else { .None }
+}
+
+/// `LinkManager::check_link`: the URL Telegram stores, or `.None` for one whose entity it drops.
+priv fn check_link(url: str) -> Option<str> {
+    if url.is_empty() { return .None }
+    for c in url.chars() { if is_python_space(c) { return .None } }
+    let lowered = lower(url)
+    for scheme in ["tg", "ton"] {
+        if lowered.starts_with("$scheme:") {
+            let (host, tail) = split_host(strip_prefix(url[scheme.len() + 1..], "//"))
+            if host.is_empty() { return .None }
+            for i in 0..host.len() {
+                let c = host.byte(i)
+                if !(std.text.is_ascii_alnum(c) || c is '-' | '_') { return .None }
+            }
+            let path = if tail.starts_with("/?") { tail[1..] } else { tail[0..] }
+            return .Some("$scheme://${lower(host)}$path")
+        }
+    }
+    let has_scheme = url.contains("://")
+    let scheme = if has_scheme { lower(before(url, "://")) } else { "http" }
+    if scheme != "http" && scheme != "https" { return .None }
+    let (authority, tail) = split_host(if has_scheme { after(url, "://") } else { url.clone() })
+    if authority.contains("@") || !before(authority, ":").contains(".") { return .None }
+    if authority.contains(":") && !is_digits(after(authority, ":")) { return .None }
+    let slash = if tail.starts_with("/") { "" } else { "/" }
+    .Some("$scheme://${lower(authority)}$slash$tail")
+}
+/// `host/path?query` split after the host.
+priv fn split_host(rest: str) -> (str, str) {
+    for i in 0..rest.len() { if rest.byte(i) is '/' | '?' | '#' { return (rest[..i].clone(), rest[i..].clone()) } }
+    (rest.clone(), "")
+}
+/// Whether `rest` starts with `host` as a whole host.
+priv fn has_host(rest: str, host: str) -> bool {
+    rest.starts_with(host) && (rest.len() == host.len() || at(rest, host.len()) is '/' | '?' | '#')
+}
+
+/// `LinkManager::get_link_custom_emoji_id`, with its errors.
+priv fn custom_emoji_id(url: str) -> str fails { ApiRejection } {
+    let rest = lower(url)
+    if !rest.starts_with("tg:") { fail cant_parse("Custom emoji URL must have scheme tg") }
+    rest = strip_prefix(rest[3..], "//")
+    if !has_host(rest, "emoji") { fail cant_parse("Custom emoji URL must have host \"emoji\"") }
+    rest = strip_prefix(rest[5..], "/")
+    if rest.starts_with("?") && query_value(rest[1..], "id") is .Some(id) { return emoji_id(id)? }
+    fail cant_parse("Custom emoji URL must have an emoji identifier")
+}
+priv fn emoji_id(value: str) -> str fails { ApiRejection } {
+    match whole_number(value) {
+        .Some(n) if n != 0 => "$n",
+        _ => fail cant_parse("Invalid custom emoji identifier specified"),
+    }
+}
+
+priv fn date_time_span(offset: i64, length: i64, unix: Option<str>, format: Option<str>) -> Span fails { ApiRejection } {
+    let moment = match unix { .Some(text) => whole_number(text) ?? -1, .None => -1 }
+    if moment < 0 { fail bad_date_time("Invalid Unix time specified") }
+    let spelled = match format { .Some(text) => text.clone(), .None => "" }
+    if spelled.len() > 0 && !valid_date_format(spelled) { fail bad_date_time("Invalid date and time format specified") }
+    Span { mark: .DateTime, offset, length, argument: move spelled, unix_time: moment }
+}
+/// `r|w?[dD]?[tT]?`, the formats the Bot API documents.
+priv fn valid_date_format(value: str) -> bool {
+    if value == "r" { return true }
+    let i: u64 = 0
+    if at(value, i) == 'w' { i += 1 }
+    if at(value, i) is 'd' | 'D' { i += 1 }
+    if at(value, i) is 't' | 'T' { i += 1 }
+    i == value.len()
+}
+priv fn is_time_link(url: str) -> bool {
+    let rest = lower(url)
+    if !rest.starts_with("tg:") { return false }
+    let place = strip_prefix(rest[3..], "//")
+    has_host(place, "time")
+}
+/// `tg://time?unix=N&format=F`; a key given twice counts as its last value.
+priv fn time_link_span(offset: i64, length: i64, url: str) -> Span fails { ApiRejection } {
+    let unix: Option<str> = .None
+    let format: Option<str> = .None
+    for parameter in before(after(url, "?"), "#").split("&") {
+        match before(parameter, "=") {
+            "unix" => { unix = .Some(after(parameter, "=")) },
+            "format" => { format = .Some(after(parameter, "=")) },
+            _ => {},
+        }
+    }
+    date_time_span(offset, length, unix, format)?
+}
+
+/// A text link or a mention; nothing for a bad URL.
+priv fn link_span(offset: i64, length: i64, url: str) -> Option<Span> {
+    if link_user_id(url) is .Some(user_id) { return .Some(Span { mark: .MentionName, offset, length, user_id }) }
+    match check_link(url) { .Some(argument) => .Some(Span { mark: .TextUrl, offset, length, argument: argument.clone() }), .None => .None }
+}
+
+// -- HTML
+
+/// TDLib's `decode_html_entity`: the code point, 0 for a text that isn't one, and where it ends.
+priv fn decode_html_entity(text: str, pos: u64) -> (u32, u64) {
+    let end = pos + 1
+    let code: u32 = 0
+    if at(text, pos + 1) == '#' {
+        end += 1
+        let hex = at(text, pos + 2) == 'x'
+        if hex { end += 1 }
+        let base: u32 = if hex { 16 } else { 10 }
+        loop {
+            let c = at(text, end)
+            let digit: u32 = match std.enc.hex_nibble(c) { .Some(d) => d.to_u32(), .None => 16 }
+            if digit >= base { break }
+            code = code * base + digit
+            end += 1
+            if code >= 0x10ffff { return (0, pos) }
+        }
+        if code == 0 || end - pos >= 10 || (code >= 0xd800 && code < 0xe000) { return (0, pos) }
+    } else {
+        while std.text.is_ascii_alpha(at(text, end)) { end += 1 }
+        code = match text[pos + 1..end] { "lt" => '<', "gt" => '>', "amp" => '&', "quot" => '"', _ => 0 }
+        if code == 0 { return (0, pos) }
+    }
+    if at(text, end) == ';' { end += 1 }
+    (code, end)
+}
+
+priv struct OpenTag {
+    name: str,
+    offset: i64,
+    /// Where its text starts in the result.
+    begin: u64,
+    argument: str = "",
+    unix: Option<str> = .None,
+    format: Option<str> = .None,
+}
+
+priv fn parse_html(text: str) -> Parsed fails { ApiRejection } {
+    let p = Parsed { text: std.bytes.Bytes.new() }
+    let open: Vec<OpenTag> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '&' {
+            let (code, end) = decode_html_entity(text, i)
+            if code != 0 {
+                p.offset += if code > 0xffff { 2 } else { 1 }
+                push_scalar(mut p.text, code)
+                i = end
+                continue
+            }
+        }
+        if c != '<' {
+            p.take_byte(c)
+            i += 1
+            continue
+        }
+        let begin = i
+        i = if at(text, begin + 1) != '/' {
+            let (tag, close) = html_start_tag(text, begin, p.offset, p.text.len())?
+            open.push(move tag)
+            close
+        } else {
+            html_end_tag(text, begin, mut open, mut p)?
+        }
+        i += 1
+    }
+    if open.len() > 0 { fail cant_parse("Can't find end tag corresponding to start tag \"${open[open.len() - 1].name}\"") }
+    move p
+}
+
+priv fn push_scalar(mut out: std.bytes.Bytes, code: u32) {
+    let s = ""
+    std.text.push_scalar(mut s, code)
+    out.push_str(s)
+}
+
+priv fn skip_spaces(text: str, from: u64) -> u64 {
+    let i = from
+    while at(text, i) != 0 && space(at(text, i)) { i += 1 }
+    i
+}
+priv fn word_end(text: str, from: u64) -> u64 {
+    let i = from
+    while !space(at(text, i)) && at(text, i) != '>' { i += 1 }
+    i
+}
+priv fn html_mark(tag: str) -> Option<Mark> {
+    match tag {
+        "b" | "strong" => .Some(.Bold),
+        "i" | "em" => .Some(.Italic),
+        "s" | "strike" | "del" => .Some(.Strikethrough),
+        "u" | "ins" => .Some(.Underline),
+        "tg-spoiler" | "span" => .Some(.Spoiler),
+        _ => .None,
+    }
+}
+
+/// Reads a start tag from its `<` at `begin`; returns it and the position of its `>`.
+priv fn html_start_tag(text: str, begin: u64, offset: i64, result_size: u64) -> (OpenTag, u64) fails { ApiRejection } {
+    let i = word_end(text, begin + 1)
+    if at(text, i) == 0 { fail cant_parse("Unclosed start tag at byte offset $begin") }
+    let name = lower(text[begin + 1..i])
+    if html_mark(name) is .None && !(name is "a" | "tg-emoji" | "tg-time" | "pre" | "code" | "blockquote") {
+        fail cant_parse("Unsupported start tag \"$name\" at byte offset $begin")
+    }
+    let tag = OpenTag { name: name.clone(), offset, begin: result_size }
+    while at(text, i) != '>' {
+        i = skip_spaces(text, i)
+        if at(text, i) == '>' { break }
+        let attribute_begin = i
+        while !space(at(text, i)) && !(at(text, i) is '=' | '>') { i += 1 }
+        let attribute = text[attribute_begin..i].clone()
+        if attribute.is_empty() { fail cant_parse("Empty attribute name in the tag \"$name\" at byte offset $begin") }
+        i = skip_spaces(text, i)
+        if at(text, i) != '=' {
+            if name == "blockquote" && attribute == "expandable" {
+                tag.argument = "1"
+                continue
+            }
+            fail cant_parse("Expected equal sign in declaration of an attribute of the tag \"$name\" at byte offset $begin")
+        }
+        i = skip_spaces(text, i + 1)
+        if at(text, i) == 0 { fail cant_parse("Unclosed start tag \"$name\" at byte offset $begin") }
+        let (value, end) = html_attribute_value(text, i)?
+        i = end
+        if at(text, i) == 0 { fail cant_parse("Unclosed start tag at byte offset $begin") }
+        tag.keep_attribute(attribute, value)
+    }
+    if name == "span" && tag.argument != "spoiler" {
+        fail cant_parse("Tag \"span\" must have class \"tg-spoiler\" at byte offset $begin")
+    }
+    (move tag, i)
+}
+
+/// An attribute value, quoted or a name token, and its end.
+priv fn html_attribute_value(text: str, from: u64) -> (str, u64) fails { ApiRejection } {
+    let i = from
+    let quote = at(text, i)
+    if !(quote is '\'' | '"') {
+        while std.text.is_ascii_alnum(at(text, i)) || at(text, i) is '.' | '-' { i += 1 }
+        if !space(at(text, i)) && at(text, i) != '>' { fail cant_parse("Unexpected end of name token at byte offset $from") }
+        return (lower(text[from..i]), i)
+    }
+    i += 1
+    let value = std.bytes.Bytes.new()
+    while at(text, i) != quote && at(text, i) != 0 {
+        if at(text, i) == '&' {
+            let (code, end) = decode_html_entity(text, i)
+            if code != 0 {
+                push_scalar(mut value, code)
+                i = end
+                continue
+            }
+        }
+        value.push_byte(at(text, i))
+        i += 1
+    }
+    if at(text, i) == quote { i += 1 }
+    (std.text.from_utf8_lossy(value), i)
+}
+
+/// Keeps what an attribute means for its tag and ignores the rest.
+priv fn OpenTag.keep_attribute(mut tag: OpenTag, attribute: str, value: str) {
+    match tag.name {
+        "a" if attribute == "href" => { tag.argument = value.clone() },
+        "code" if attribute == "class" && value.starts_with("language-") => { tag.argument = value[9..].clone() },
+        "span" if attribute == "class" && value.starts_with("tg-") => { tag.argument = value[3..].clone() },
+        "tg-emoji" if attribute == "emoji-id" => { tag.argument = value.clone() },
+        "tg-time" if attribute == "unix" => { tag.unix = .Some(value.clone()) },
+        "tg-time" if attribute == "format" => { tag.format = .Some(value.clone()) },
+        _ => {},
+    }
+}
+
+/// Reads an end tag from its `<` at `begin`; returns the position of its `>`.
+priv fn html_end_tag(text: str, begin: u64, mut open: Vec<OpenTag>, mut p: Parsed) -> u64 fails { ApiRejection } {
+    if open.is_empty() { fail cant_parse("Unexpected end tag at byte offset $begin") }
+    let i = word_end(text, begin + 1)
+    let end_name = lower(text[begin + 2..i])
+    i = skip_spaces(text, i)
+    if at(text, i) != '>' { fail cant_parse("Unclosed end tag at byte offset $begin") }
+    let tag = open.pop() catch { NotFound {} => return i }
+    if end_name.len() > 0 && end_name != tag.name {
+        fail cant_parse("Unmatched end tag at byte offset $begin, expected \"</${tag.name}>\", found \"</$end_name>\"")
+    }
+    if p.offset > tag.offset { close_html_tag(tag, mut p)? }
+    i
+}
+
+/// Turns a closed tag into its entity, as TDLib does.
+priv fn close_html_tag(tag: OpenTag, mut p: Parsed) fails { ApiRejection } {
+    let offset = tag.offset
+    let length = p.offset - tag.offset
+    if html_mark(tag.name) is .Some(mark) {
+        p.spans.push(Span { mark, offset, length })
+        return
+    }
+    // The entity that ends here too, if it starts here: `pre` and `code` around one text are one.
+    let last = p.spans.len()
+    let twin = if last > 0 && p.spans[last - 1].offset == offset && p.spans[last - 1].length == length { p.spans[last - 1].mark } else { Mark.Bold }
+    match tag.name {
+        "tg-emoji" => p.spans.push(Span { mark: .CustomEmoji, offset, length, argument: emoji_id(tag.argument)? }),
+        "tg-time" => p.spans.push(date_time_span(offset, length, tag.unix, tag.format)?),
+        "a" => {
+            let url = if tag.argument.is_empty() { std.text.from_utf8_lossy(p.text.view_of()[tag.begin..]) } else { tag.argument.clone() }
+            if link_span(offset, length, url) is .Some(span) { p.spans.push(span.clone()) }
+        },
+        "pre" => {
+            if twin == .Code && p.spans[last - 1].argument.len() > 0 { p.spans[last - 1].mark = .PreCode }
+            else { p.spans.push(Span { mark: .Pre, offset, length }) }
+        },
+        "code" => {
+            if twin == .Pre && tag.argument.len() > 0 {
+                p.spans[last - 1].mark = .PreCode
+                p.spans[last - 1].argument = tag.argument.clone()
+            } else {
+                p.spans.push(Span { mark: .Code, offset, length, argument: tag.argument.clone() })
+            }
+        },
+        _ => p.spans.push(Span { mark: if tag.argument.is_empty() { Mark.BlockQuote } else { Mark.ExpandableBlockQuote }, offset, length }),
+    }
+}
+
+// -- MarkdownV2
+
+priv struct OpenMark { mark: Mark, offset: i64, byte: u64, begin: u64, argument: str = "" }
+
+priv fn is_reserved(c: u8) -> bool {
+    c is '_' | '*' | '[' | ']' | '(' | ')' | '~' | '`' | '>' | '#' | '+' | '-' | '=' | '|' | '{' | '}' | '.' | '!'
+}
+priv fn escapable(c: u8) -> bool { c > 0 && c <= 126 }
+priv fn fence(text: str, i: u64) -> bool { at(text, i) == '`' && at(text, i + 1) == '`' && at(text, i + 2) == '`' }
+
+/// Whether the reserved character at `i` ends `mark`.
+priv fn v2_closes(mark: Mark, text: str, i: u64) -> bool {
+    let c = at(text, i)
+    let next = at(text, i + 1)
+    match mark {
+        .Bold => c == '*',
+        .Italic => c == '_' && next != '_',
+        .Code => c == '`',
+        .Pre | .PreCode => fence(text, i),
+        .TextUrl | .CustomEmoji => c == ']',
+        .Underline => c == '_' && next == '_',
+        .Strikethrough => c == '~',
+        _ => c == '|' && next == '|',
+    }
+}
+
+/// Reads `(...)` from its `(` at `open`; returns the URL and the position of the `)`.
+priv fn v2_url(text: str, open: u64, kind: str) -> (str, u64) fails { ApiRejection } {
+    let i = open + 1
+    let url = std.bytes.Bytes.new()
+    while i < text.len() && at(text, i) != ')' {
+        if at(text, i) == '\\' && escapable(at(text, i + 1)) { i += 1 }
+        url.push_byte(at(text, i))
+        i += 1
+    }
+    if at(text, i) != ')' { fail cant_parse("Can't find end of $kind at byte offset ${open + 1}") }
+    (std.text.from_utf8_lossy(url), i)
+}
+
+/// Ends the `>` quotation that started at `start`, if there is one.
+priv fn close_quote(mut start: Option<i64>, end: i64, expandable: bool, mut spans: Vec<Span>) {
+    if start is .Some(offset) && end > offset {
+        spans.push(Span { mark: if expandable { Mark.ExpandableBlockQuote } else { Mark.BlockQuote }, offset, length: end - offset })
+    }
+    start = .None
+}
+
+priv fn parse_markdown_v2(text: str) -> Parsed fails { ApiRejection } {
+    let p = Parsed { text: std.bytes.Bytes.new() }
+    let open: Vec<OpenMark> = []
+    let quote: Option<i64> = .None
+    // Where the last ">" was read, so one line takes one.
+    let marker = std.u64.MAX
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let top: Option<Mark> = if open.is_empty() { .None } else { .Some(open[open.len() - 1].mark) }
+        let in_code = match top { .Some(m) => m.is_code(), .None => false }
+        let size = p.text.len()
+        // Judged on the output, as TDLib does, so the empty bold of "**>" still lets the ">" start a line.
+        let line_start = (size == 0 || p.text.view_of()[size - 1] == '\n') && marker != size
+        if line_start && !in_code {
+            if c == '>' {
+                marker = size
+                if quote is .None { quote = .Some(p.offset) }
+                i += 1
+                continue
+            }
+            // A line without ">" ends the quote, short of the newline before it.
+            close_quote(mut quote, p.offset - 1, false, mut p.spans)
+        }
+        if c == '\\' && escapable(at(text, i + 1)) {
+            p.offset += 1
+            p.text.push_byte(at(text, i + 1))
+            i += 2
+            continue
+        }
+        if quote is .Some(_) && !in_code && c == '|' && at(text, i + 1) == '|' && at(text, i + 2) is '\n' | 0 && top != .Some(.Spoiler) {
+            close_quote(mut quote, p.offset, true, mut p.spans)
+            i += 2
+            continue
+        }
+        if !(if in_code { c == '`' } else { is_reserved(c) }) {
+            p.take_byte(c)
+            i += 1
+            continue
+        }
+        let closes = match top { .Some(m) => v2_closes(m, text, i), .None => false }
+        if closes {
+            let mark = open.pop() catch { NotFound {} => break }
+            i = v2_close(text, i, mark, mut p)?
+        } else {
+            let (mark, end) = v2_open(text, i, p.offset, p.text.len())?
+            open.push(move mark)
+            i = end
+        }
+        i += 1
+    }
+    if quote is .Some(_) {
+        let size = p.text.len()
+        let end = if size > 0 && p.text.view_of()[size - 1] == '\n' { p.offset - 1 } else { p.offset }
+        close_quote(mut quote, end, false, mut p.spans)
+    }
+    if open.len() > 0 {
+        let last = open.len() - 1
+        fail cant_parse("Can't find end of ${open[last].mark.name()} entity at byte offset ${open[last].byte}")
+    }
+    move p
+}
+
+/// What follows an opening fence at `from`: where the code starts, and its language if a word right
+/// after the fence is followed by more than the fence's end. One newline isn't part of the code.
+priv fn read_fence(text: str, from: u64) -> (u64, str) {
+    let i = from
+    let language = ""
+    let end = i
+    while !space(at(text, end)) && at(text, end) != '`' { end += 1 }
+    if end != i && end < text.len() && at(text, end) != '`' {
+        language = text[i..end].clone()
+        i = end
+    }
+    let newline = at(text, i)
+    if newline is '\n' | '\r' {
+        let next = at(text, i + 1)
+        i += if next is '\n' | '\r' && next != newline { 2 } else { 1 }
+    }
+    (i, move language)
+}
+
+/// Opens the entity a reserved character starts; returns it and the position of its last character.
+priv fn v2_open(text: str, from: u64, offset: i64, begin: u64) -> (OpenMark, u64) fails { ApiRejection } {
+    let c = at(text, from)
+    let next = at(text, from + 1)
+    let i = from
+    let argument = ""
+    let mark: Mark = match c {
+        '_' if next == '_' => { i += 1; .Underline },
+        '_' => .Italic,
+        '*' => .Bold,
+        '~' => .Strikethrough,
+        '|' if next == '|' => { i += 1; .Spoiler },
+        '[' => .TextUrl,
+        '!' if next == '[' => { i += 1; .CustomEmoji },
+        '`' if fence(text, from) => {
+            let (start, language) = read_fence(text, from + 3)
+            i = start - 1
+            argument = move language
+            if argument.is_empty() { Mark.Pre } else { Mark.PreCode }
+        },
+        '`' => .Code,
+        _ => fail cant_parse("Character '${text[from..from + 1]}' is reserved and must be escaped with the preceding '\\'"),
+    }
+    (OpenMark { mark, offset, byte: from, begin, argument: move argument }, i)
+}
+
+/// Closes `open` at `from`; returns the position of the last character of its end.
+priv fn v2_close(text: str, from: u64, open: OpenMark, mut p: Parsed) -> u64 fails { ApiRejection } {
+    let offset = open.offset
+    let length = p.offset - open.offset
+    let i = from
+    let span: Option<Span> = .None
+    match open.mark {
+        .TextUrl => {
+            let url = if at(text, i + 1) == '(' {
+                let (inside, end) = v2_url(text, i + 1, "a URL")?
+                i = end
+                move inside
+            } else {
+                std.text.from_utf8_lossy(p.text.view_of()[open.begin..])
+            }
+            span = link_span(offset, length, url)
+        },
+        .CustomEmoji => {
+            if at(text, i + 1) != '(' { fail cant_parse("Custom emoji entity must contain a tg://emoji URL") }
+            let (url, end) = v2_url(text, i + 1, "a custom emoji URL")?
+            i = end
+            span = .Some(if is_time_link(url) { time_link_span(offset, length, url)? } else { Span { mark: .CustomEmoji, offset, length, argument: custom_emoji_id(url)? } })
+        },
+        m => {
+            i += match m { .Underline | .Spoiler => 1, .Pre | .PreCode => 2, _ => 0 }
+            span = .Some(Span { mark: m, offset, length, argument: open.argument.clone() })
+        },
+    }
+    if length > 0 && span is .Some(s) { p.spans.push(s.clone()) }
+    i
+}
+
+// -- Markdown
+
+/// The legacy `Markdown` mode, TDLib's `parse_markdown`.
+priv fn parse_markdown(text: str) -> Parsed fails { ApiRejection } {
+    let p = Parsed { text: std.bytes.Bytes.new() }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let next = at(text, i + 1)
+        if c == '\\' && next is '_' | '*' | '`' | '[' {
+            p.text.push_byte(next)
+            p.offset += 1
+            i += 2
+            continue
+        }
+        if !(c is '_' | '*' | '`' | '[') {
+            p.take_byte(c)
+            i += 1
+            continue
+        }
+        let begin = i
+        let end_character: u8 = if c == '[' { ']' } else { c }
+        i += 1
+        let is_pre = fence(text, begin)
+        let language = ""
+        if is_pre {
+            let (start, word) = read_fence(text, i + 2)
+            i = start
+            language = move word
+        }
+        let start = p.offset
+        while i < text.len() && (at(text, i) != end_character || (is_pre && !(at(text, i + 1) == '`' && at(text, i + 2) == '`'))) {
+            p.take_byte(at(text, i))
+            i += 1
+        }
+        if i == text.len() { fail cant_parse("Can't find end of the entity starting at byte offset $begin") }
+        let length = p.offset - start
+        let span: Option<Span> = .None
+        match c {
+            '[' => {
+                let (link, end) = markdown_link(text, begin, i, start, length)
+                i = end
+                span = move link
+            },
+            '`' => {
+                let mark = if !is_pre { Mark.Code } else if language.is_empty() { Mark.Pre } else { Mark.PreCode }
+                span = .Some(Span { mark, offset: start, length, argument: move language })
+            },
+            _ => { span = .Some(Span { mark: if c == '_' { Mark.Italic } else { Mark.Bold }, offset: start, length }) },
+        }
+        if length > 0 && span is .Some(s) { p.spans.push(s.clone()) }
+        if is_pre { i += 2 }
+        i += 1
+    }
+    move p
+}
+
+/// A legacy link closing at the `]` at `i`, and where it ends. Its URL is the `(...)` after it, or
+/// its own text. An empty one makes no entity and leaves the `(...)` as text, as in TDLib.
+priv fn markdown_link(text: str, begin: u64, i: u64, start: i64, length: i64) -> (Option<Span>, u64) {
+    if length == 0 { return (.None, i) }
+    if at(text, i + 1) != '(' { return (link_span(start, length, text[begin + 1..i]), i) }
+    let close = text.find_from(")", i + 2) ?? text.len()
+    (link_span(start, length, text[i + 2..close]), close)
+}
+
+// -- after parsing
+
+/// Drops `\r` as TDLib's `clean_input_string` does.
+priv fn remove_carriage_returns(move text: str, mut spans: Vec<Span>) -> str {
+    if !text.contains("\r") { return move text }
+    let removed: Vec<i64> = []
+    let units: i64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\r' { removed.push(units) }
+        units += utf16_units(text.byte(i))
+    }
+    for s in mut spans {
+        let end = moved(removed, s.offset + s.length)
+        s.offset = moved(removed, s.offset)
+        s.length = end - s.offset
+    }
+    text.replace("\r", "")
+}
+priv fn moved(removed: [i64], position: i64) -> i64 {
+    let n = position
+    for at in removed { if at < position { n -= 1 } }
+    n
+}
+
+/// Drops the whitespace `fix_formatted_text` does: at the end, then spaces and newlines before the
+/// first entity, which keeps its own.
+priv fn trim(move text: str, mut spans: Vec<Span>) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) is ' ' | '\t' | '\n' | 11 | 12 { end -= 1 }
+    if end < text.len() {
+        let limit: i64 = 0
+        for i in 0..end { limit += utf16_units(text.byte(i)) }
+        for s in mut spans { s.length = std.num.min(s.offset + s.length, limit) - s.offset }
+    }
+    let first = end.to_i64()
+    for s in spans { if s.length > 0 && s.offset < first { first = s.offset } }
+    let count: i64 = 0
+    while count < first && text.byte(count.to_u64()) is ' ' | '\n' { count += 1 }
+    for s in mut spans { s.offset = std.num.max(s.offset - count, 0) }
+    text[count.to_u64()..end].clone()
+}
+
+/// TDLib's order, without what may not be nested in code.
+priv fn ordered(move spans: Vec<Span>) -> Vec<Span> {
+    let kept: Vec<Span> = [s for s in move spans if s.length > 0]
+    kept.sort_by { a, b =>
+        if a.offset != b.offset { a.offset.cmp(b.offset) }
+        else if a.length != b.length { b.length.cmp(a.length) }
+        else { a.mark.priority().cmp(b.mark.priority()) }
+    }
+    let out: Vec<Span> = []
+    let code_end: i64 = -1
+    for s in move kept {
+        let end = s.offset + s.length
+        if end <= code_end { continue }
+        if s.mark.is_code() { code_end = end }
+        out.push(move s)
+    }
+    move out
+}
+
+priv fn message_entity(s: Span, find_user: (i64) -> Option<aiogram.types.User>) -> Option<aiogram.types.MessageEntity> {
+    let e = aiogram.types.MessageEntity { r#type: s.mark.entity_type(), offset: s.offset, length: s.length }
+    match s.mark {
+        .TextUrl => { e.url = .Some(s.argument.clone()) },
+        .MentionName => {
+            // TDLib skips a mention of a user it can't reach.
+            match find_user(s.user_id) { .Some(user) => { e.user = .Some(aiogram.types.Ref.new(user.clone())) }, .None => return .None }
+        },
+        .PreCode => { e.language = .Some(s.argument.clone()) },
+        .CustomEmoji => { e.custom_emoji_id = .Some(s.argument.clone()) },
+        .DateTime => {
+            e.unix_time = .Some(s.unix_time)
+            if s.argument.len() > 0 { e.date_time_format = .Some(s.argument.clone()) }
+        },
+        _ => {},
+    }
+    .Some(move e)
+}
+
+/// Parses `text` in `parse_mode` (`HTML`, `MarkdownV2` or `Markdown`, in any case) into plain text
+/// and entities.
+///
+/// `find_user` resolves a `tg://user?id=` link; a user it doesn't know gets no entity. Fails with
+/// Telegram's description for markup Telegram can't parse.
+pub fn parse_entities(
+    text: str,
+    parse_mode: str,
+    find_user: (i64) -> Option<aiogram.types.User>,
+) -> (str, Vec<aiogram.types.MessageEntity>) fails { ApiRejection } {
+    let Parsed { text: data, spans, .. } = match lower(parse_mode) {
+        "html" => parse_html(text)?,
+        "markdownv2" => parse_markdown_v2(text)?,
+        "markdown" => parse_markdown(text)?,
+        _ => fail rejections.UNSUPPORTED_PARSE_MODE.reject(),
+    }
+    let plain = trim(remove_carriage_returns(std.text.from_utf8_lossy(data), mut spans), mut spans)
+    let entities: Vec<aiogram.types.MessageEntity> = []
+    for s in ordered(move spans) { if message_entity(s, find_user) is .Some(e) { entities.push(e.clone()) } }
+    (move plain, move entities)
+}
+/// Nobody is known: for texts whose mentions don't matter.
+pub fn no_user(_user_id: i64) -> Option<aiogram.types.User> { .None }
+
+// -- methods
+
+/// The text and the entities a parse mode field of `t` formats.
+///
+/// `parse_mode` formats `text`, `message_text`, `caption` or `title`, and an `x_parse_mode` formats
+/// `x`; the entities are `x_entities`, or `entities` for a message's text.
+priv fn formatted_fields(t: TypeEntry, mode_field: str) -> Option<(FieldEntry, str)> {
+    let text: Option<FieldEntry> = .None
+    if mode_field == "parse_mode" {
+        for name in ["text", "message_text", "caption", "title"] { if text is .None { text = t.field(name) } }
+    } else {
+        text = t.field(mode_field[..mode_field.len() - "_parse_mode".len()])
+    }
+    match text {
+        .Some(f) => {
+            let own = "${f.name}_entities"
+            .Some((f.clone(), if t.field(own) is .Some(_) { move own } else { "entities" }))
+        },
+        .None => .None,
+    }
+}
+
+/// The methods whose `text` is a message's whole text.
+priv fn sends_text(class: str) -> bool { class is "SendMessage" | "EditMessageText" | "EditEphemeralMessageText" }
+
+/// Applies every parse mode in the fields of one object, those of the objects inside first.
+priv fn apply_to(t: TypeEntry, mut pairs: Vec<(str, std.json.Value)>, find_user: (i64) -> Option<aiogram.types.User>) fails { ApiRejection } {
+    for i in t.first..t.first + t.count {
+        if pair_index(pairs, SCHEMA_FIELDS[i].wire) is .Some(at) { apply_inside(SCHEMA_FIELDS[i].ty, mut pairs[at].1, find_user)? }
+    }
+    for i in t.first..t.first + t.count {
+        let mode_field = SCHEMA_FIELDS[i].name.clone()
+        if !mode_field.ends_with("parse_mode") { continue }
+        let .Some((text_field, entities_field)) = formatted_fields(t, mode_field) else { continue }
+        let .Some(mode) = pair_value(pairs, mode_field).as_str() else { continue }
+        set_pair(mut pairs, mode_field, .Null)
+        let text = pair_value(pairs, text_field.name).as_str() ?? ""
+        if text.is_empty() || lower(mode) is "" | "none" { continue }
+        let (plain, entities) = parse_entities(text, mode, find_user)?
+        // An inline result's text has no chat to be checked first.
+        if plain.is_empty() && text_field.name == "message_text" { fail rejections.TEXT_MUST_BE_NON_EMPTY.reject() }
+        // An optional text that parses to nothing is cleared, as TDLib clears an empty caption or
+        // gift text; a message's stays empty, for the send to refuse in its turn.
+        let cleared = plain.is_empty() && !text_field.required && !(text_field.name == "text" && sends_text(t.name))
+        set_pair(mut pairs, text_field.name, if cleared { .Null } else { .Str(move plain) })
+        set_pair(mut pairs, entities_field, if entities.is_empty() { .Null } else { to_value(entities) })
+    }
+}
+priv fn apply_inside(ty: str, mut v: std.json.Value, find_user: (i64) -> Option<aiogram.types.User>) fails { ApiRejection } {
+    if list_item(ty) is .Some(item) {
+        let out: Vec<std.json.Value> = []
+        for i in 0..v.len() {
+            let one = match v.at_view(i) { .Some(x) => x.to_owned(), .None => break }
+            apply_inside(item, mut one, find_user)?
+            out.push(move one)
+        }
+        if v.is_array() { v = list_of(move out) }
+        return
+    }
+    let .Some(t) = type_of_value(ty, v) else { return }
+    let pairs = pairs_of(v)
+    apply_to(t, mut pairs, find_user)?
+    v = object_of(pairs)
+}
+
+/// Applies every parse mode in a call, as the Bot API server does.
+///
+/// It also walks what the call carries, such as a media group's items or a poll's options. A parse
+/// mode other than `None` or `"none"` on a text that isn't empty is applied, and any explicit
+/// entities are ignored; otherwise the explicit entities stand. The result has plain texts, their
+/// entities and no parse mode. A message's text that parses to nothing stays as an empty field.
+pub fn apply_parse_modes(call: aiogram.client.Request, find_user: (i64) -> Option<aiogram.types.User>) -> aiogram.client.Request fails { ApiRejection } {
+    let out = call.clone()
+    if type_named(class_name(call.method)) is .Some(t) { apply_to(t, mut out.fields, find_user)? }
+    move out
+}
+/// The same for one Bot API object, such as an `InputMediaPhoto`, by its type's name.
+pub fn apply_parse_modes_in(type_name: str, value: std.json.Value, find_user: (i64) -> Option<aiogram.types.User>) -> std.json.Value fails { ApiRejection } {
+    let out = value.clone()
+    apply_inside(type_name, mut out, find_user)?
+    move out
+}
+
+/// Whether `text` is nothing but whitespace, as TDLib reads it: its `clean_input_string` turns
+/// every control character into a space. TDLib refuses a text of zero-width characters too, which
+/// isn't modeled.
+pub fn is_blank(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) > ' ' { return false } }
+    true
+}
+
+/// Refuses a text message whose text is empty, as sent, before the chat is looked at.
+///
+/// A request leaves an empty text out, so this is a `sendMessage` without one, or an edit without
+/// one that brings no other content either.
+pub fn refuse_empty_text(call: aiogram.client.Request) fails { ApiRejection } {
+    if sends_text(class_name(call.method)) && !(call.field("rich_message") is .Some(_)) {
+        if (call_field(call, "text").as_str() ?? "").is_empty() { fail rejections.MESSAGE_TEXT_EMPTY.reject() }
+    }
+}
+/// Refuses a text message whose text is blank, once parsed.
+///
+/// TDLib answers this from inside the send, so a modeled send calls it after its chat and thread
+/// checks. Other content in place of a text, and a caption, are not refused.
+pub fn refuse_blank_text(call: aiogram.client.Request) fails { ApiRejection } {
+    if sends_text(class_name(call.method)) && call_field(call, "text").as_str() is .Some(text) && is_blank(text) {
+        fail rejections.TEXT_MUST_BE_NON_EMPTY.reject()
+    }
+}
+
+// -- bot commands
+
+/// TDLib's `is_word_character`: a letter, a number or `_`.
+priv fn is_word_character(c: u32) -> bool { c == '_' || in_ranges(WORD_CHARS, c) }
+/// What may not stand next to a command: a word character, `/`, `<` or `>`.
+priv fn holds_command_back(c: u32) -> bool { c == '/' || c == '<' || c == '>' || is_word_character(c) }
+priv fn command_word_end(text: str, from: u64) -> u64 {
+    let i = from
+    while std.text.is_ascii_alnum(at(text, i)) || at(text, i) == '_' { i += 1 }
+    i
+}
+
+/// The byte ranges of the commands in `text`, as TDLib's `match_bot_commands` finds them.
+///
+/// A slash starts one at the start of the text or after anything but a word character, `/`, `<` or
+/// `>`. One to 64 ASCII letters, digits or underscores follow, then optionally `@` and three to 32
+/// of them, and the next character may not hold it back either. A command that breaks a rule is no
+/// command, and neither is the `/cmd` before an `@name` that does.
+priv fn command_ranges(text: str) -> Vec<(u64, u64)> {
+    let found: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let slash = text.find_from("/", i) ?? text.len()
+        if slash == text.len() { break }
+        i = slash + 1
+        if slash > 0 && holds_command_back(std.text.scalar_at(text, std.text.char_start_before(text, slash))) { continue }
+        let end = command_word_end(text, i)
+        let length = end - i
+        i = end
+        if length < 1 || length > 64 { continue }
+        if at(text, i) == '@' {
+            let name_end = command_word_end(text, i + 1)
+            let name_length = name_end - i - 1
+            i = name_end
+            if name_length < 3 || name_length > 32 { continue }
+            end = name_end
+        }
+        if i < text.len() && holds_command_back(std.text.scalar_at(text, i)) { continue }
+        found.push((slash, end))
+    }
+    move found
+}
+
+/// The `bot_command` entities a client attaches to `text`, wherever the commands stand. Mentions,
+/// hashtags and links get entities too, which this doesn't add.
+pub fn bot_command_entities(text: str) -> Vec<aiogram.types.MessageEntity> {
+    let out: Vec<aiogram.types.MessageEntity> = []
+    let units: i64 = 0
+    let position: u64 = 0
+    for range in command_ranges(text) {
+        for i in position..range.0 { units += utf16_units(text.byte(i)) }
+        // A command is ASCII.
+        let length = (range.1 - range.0).to_i64()
+        out.push(aiogram.types.MessageEntity { r#type: aiogram.enums.MessageEntityType.BOT_COMMAND, offset: units, length })
+        units += length
+        position = range.1
+    }
+    move out
+}
+
+/// `str.isspace()` of one character.
+priv fn is_python_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202)
+        || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}

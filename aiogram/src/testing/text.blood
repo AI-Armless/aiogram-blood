@@ -61,7 +61,10 @@ priv fn quoted(s: str) -> str { aiogram.utils.pyrepr.text(s) }
 priv fn listed(items: [str]) -> str { "[${std.text.join(items.to_vec(), ", ")}]" }
 
 /// `text[:-len(suffix)]` and friends for views.
-priv fn strip_prefix(s: str, prefix: str) -> str { if s.starts_with(prefix) { s[prefix.len()..].clone() } else { s.clone() } }
+priv fn strip_prefix(s: str, prefix: str) -> str {
+    let from: u64 = if s.starts_with(prefix) { prefix.len() } else { 0 }
+    s[from..].clone()
+}
 
 /// The class a method's request has in Python: `SendMessage` for `sendMessage`.
 pub fn class_name(api_method: str) -> str {

@@ -1,0 +1,248 @@
+/// Everything the fake Telegram knows.
+namespace aiogram.testing
+
+/// Seconds the waiting helpers wait when neither the call nor the environment says.
+pub const DEFAULT_WAIT_TIMEOUT: f64 = 5.0
+
+/// Kinds of query a trigger can issue and an answer method must consume.
+@derive(Copy, Eq)
+pub enum QueryKind { Callback, Inline, Shipping, PreCheckout }
+impl std.Show for QueryKind {
+    fn show(x: Self, mut s: str) {
+        s.push(match x { .Callback => "callback query", .Inline => "inline query", .Shipping => "shipping query", .PreCheckout => "pre-checkout query" })
+    }
+}
+/// How long the Bot API gives a query to be answered, where it documents a limit.
+pub fn QueryKind.answer_window(k: QueryKind) -> Option<std.time.Duration> {
+    if k == .PreCheckout { .Some(std.time.seconds(10)) } else { .None }
+}
+
+/// The bot, the users, the chats and the counters: a plain value that one owner changes.
+///
+/// `world.chat(id)?` and the other lookups lend what they find and fail with what to declare when
+/// it isn't there. To change something take its place first:
+/// `let c = world.chat_at(id)?`, then `world.chats[c].title = .Some("New")`. Everything is kept in
+/// the order it was added. Blueprints build worlds, see [[Blueprint.build]].
+pub struct World {
+    pub bot_user: UserState,
+    pub users: Vec<UserState> = [],
+    /// Add one with [[World.add_chat]].
+    pub chats: Vec<ChatState> = [],
+    pub business_connections: Vec<BusinessConnectionState> = [],
+    pub communities: Vec<CommunityState> = [],
+    pub profile: BotProfileState = BotProfileState {},
+    /// Query ids issued by a trigger and not yet answered.
+    pub pending_queries: Map<str, QueryKind> = Map.new(),
+    /// When each pending query with an answer window was issued.
+    pub query_issued: Map<str, std.time.Timestamp> = Map.new(),
+    /// Callback queries that came from an ephemeral message: an ephemeral message replacing it
+    /// can't answer those.
+    pub ephemeral_callbacks: Set<str> = Set.new(),
+    pub polls: Vec<PollState> = [],
+    /// Downloadable content, declared or uploaded with its bytes, and the numbering of files.
+    pub files: FileStore = FileStore {},
+    pub stars: StarLedger = StarLedger {},
+    pub owned_gifts: Vec<OwnedGiftState> = [],
+    pub sticker_sets: Vec<StickerSetState> = [],
+    pub last_update_id: i64 = 0,
+    pub last_query_id: i64 = 0,
+    /// The world's clock. It stands still unless [[World.move_clock]] moves it.
+    pub now: std.time.Timestamp = BASE_TIME,
+    /// How long the waiting helpers wait, in seconds, when the call doesn't say.
+    pub default_wait_timeout: f64 = DEFAULT_WAIT_TIMEOUT,
+    /// Whether the bot has Group Privacy on, which @BotFather sets. `getMe` and the delivery of
+    /// other bots' messages read it.
+    pub bot_group_privacy: bool = true,
+}
+
+/// The bot as `getMe` reports it. `can_read_all_group_messages` is true when Group Privacy is off,
+/// which only `getMe` reports, so a message's sender lacks it.
+pub fn World.bot_me(w: World) -> aiogram.types.BotFullInfo {
+    aiogram.types.BotFullInfo {
+        id: w.bot_user.id, is_bot: true, first_name: w.bot_user.first_name.clone(), username: w.bot_user.username.clone(),
+        can_join_groups: true, can_read_all_group_messages: !w.bot_group_privacy, supports_guest_queries: false,
+        supports_inline_queries: false, needs_inline_query_location: false, can_connect_to_business: false,
+        has_main_web_app: false, has_topics_enabled: false, allows_users_to_create_topics: false, has_topic_sidebar: false,
+        can_manage_bots: false, supports_join_request_queries: false,
+    }
+}
+
+priv fn undeclared(what: str) -> WorldLookupError { WorldLookupError { message: "$what is not declared in the blueprint" } }
+
+// -- users and chats
+
+/// A user or the bot itself.
+pub fn World.user(w: World, user_id: i64) -> view UserState from { w } fails { WorldLookupError } {
+    if user_id == w.bot_user.id { return w.bot_user }
+    for i in 0..w.users.len() { if w.users[i].id == user_id { return w.users[i] } }
+    fail undeclared("User $user_id")
+}
+/// A user or the bot as the Bot API shows them, if the world knows them: what a `tg://user?id=` link
+/// resolves to.
+pub fn World.find_user(w: World, user_id: i64) -> Option<aiogram.types.User> {
+    if user_id == w.bot_user.id { return .Some(w.bot_user.as_user()) }
+    match w.find_user_at(user_id) { .Some(i) => .Some(w.users[i].as_user()), .None => .None }
+}
+/// The place of a user in `users`; the bot isn't there.
+pub fn World.find_user_at(w: World, user_id: i64) -> Option<u64> {
+    for i in 0..w.users.len() { if w.users[i].id == user_id { return .Some(i) } }
+    .None
+}
+/// Adds a user, or puts it in place of the one with its id.
+pub fn World.add_user(mut w: World, move user: UserState) {
+    match w.find_user_at(user.id) { .Some(i) => { w.users[i] = move user }, .None => w.users.push(move user) }
+}
+
+pub fn World.chat(w: World, chat_id: i64) -> view ChatState from { w } fails { WorldLookupError } {
+    let i = w.chat_at(chat_id)?
+    w.chats[i]
+}
+/// The place of a chat in `chats`.
+pub fn World.chat_at(w: World, chat_id: i64) -> u64 fails { WorldLookupError } {
+    match w.find_chat(chat_id) { .Some(i) => i, .None => fail undeclared("Chat $chat_id") }
+}
+pub fn World.find_chat(w: World, chat_id: i64) -> Option<u64> {
+    for i in 0..w.chats.len() { if w.chats[i].id == chat_id { return .Some(i) } }
+    .None
+}
+/// Adds a chat, or puts it in place of the one with its id, and returns its place.
+pub fn World.add_chat(mut w: World, move chat: ChatState) -> u64 {
+    let ready = ChatState.new(move chat)
+    match w.find_chat(ready.id) {
+        .Some(i) => {
+            w.chats[i] = move ready
+            i
+        },
+        .None => {
+            w.chats.push(move ready)
+            w.chats.len() - 1
+        },
+    }
+}
+/// The place of a user's private chat with the bot, opened if it doesn't exist yet: every Telegram
+/// user can open one, and some actions, a tap on a deep link most of all, do.
+pub fn World.ensure_private_chat(mut w: World, user_id: i64) -> u64 fails { WorldLookupError } {
+    let shape = private_chat_shape(w.user(user_id)?)
+    if w.find_chat(user_id) is .Some(i) { return i }
+    shape.members.push(MemberState { user_id })
+    w.add_chat(move shape)
+}
+/// The place of a user's membership in the chat at `chat`, settled by the clock; see [[ChatState.member_at]].
+pub fn World.member_at(mut w: World, chat: u64, user_id: i64) -> u64 { w.chats[chat].member_at(user_id, w.now) }
+
+/// Canonicalizes what a chat-addressing field holds, so that `"@alice"` and the id of Alice's
+/// private chat compare equal. Chats are looked up first, then users; a name nothing in this world
+/// answers to comes back unchanged, and so matches nothing.
+pub fn World.resolve_addressing(w: World, value: std.json.Value) -> std.json.Value {
+    let .Some(text) = value.as_str() else { return value.clone() }
+    let wanted: Option<str> = .Some(strip_prefix(text, "@"))
+    for c in w.chats { if c.username == wanted { return std.json.Value.from_i64(c.id) } }
+    for u in w.users { if u.username == wanted { return std.json.Value.from_i64(u.id) } }
+    value.clone()
+}
+
+// -- everything else that is looked up
+
+pub fn World.business_connection_at(w: World, connection_id: str) -> u64 fails { WorldLookupError } {
+    for i in 0..w.business_connections.len() { if w.business_connections[i].id == connection_id { return i } }
+    fail undeclared("Business connection ${quoted(connection_id)}")
+}
+pub fn World.business_connection(w: World, connection_id: str) -> view BusinessConnectionState from { w } fails { WorldLookupError } {
+    let i = w.business_connection_at(connection_id)?
+    w.business_connections[i]
+}
+pub fn World.community_at(w: World, community_id: i64) -> u64 fails { WorldLookupError } {
+    for i in 0..w.communities.len() { if w.communities[i].id == community_id { return i } }
+    fail undeclared("Community $community_id")
+}
+pub fn World.community(w: World, community_id: i64) -> view CommunityState from { w } fails { WorldLookupError } {
+    let i = w.community_at(community_id)?
+    w.communities[i]
+}
+pub fn World.sticker_set_at(w: World, name: str) -> u64 fails { WorldLookupError } {
+    for i in 0..w.sticker_sets.len() { if w.sticker_sets[i].name == name { return i } }
+    fail WorldLookupError { message: "Sticker set ${quoted(name)} does not exist in this environment" }
+}
+pub fn World.sticker_set(w: World, name: str) -> view StickerSetState from { w } fails { WorldLookupError } {
+    let i = w.sticker_set_at(name)?
+    w.sticker_sets[i]
+}
+/// The place of the set a sticker is in: `deleteStickerFromSet` names no set.
+pub fn World.sticker_set_containing(w: World, file_id: str) -> u64 fails { WorldLookupError } {
+    for i in 0..w.sticker_sets.len() { for s in w.sticker_sets[i].stickers { if s.file_id == file_id { return i } } }
+    fail WorldLookupError { message: "Sticker ${quoted(file_id)} is not in any sticker set in this environment" }
+}
+pub fn World.owned_gift_at(w: World, owned_gift_id: str) -> u64 fails { WorldLookupError } {
+    for i in 0..w.owned_gifts.len() { if w.owned_gifts[i].owned_gift_id == owned_gift_id { return i } }
+    fail WorldLookupError { message: "Gift ${quoted(owned_gift_id)} is not owned by anybody in this environment" }
+}
+pub fn World.owned_gift(w: World, owned_gift_id: str) -> view OwnedGiftState from { w } fails { WorldLookupError } {
+    let i = w.owned_gift_at(owned_gift_id)?
+    w.owned_gifts[i]
+}
+/// The places of the gifts a user or a chat owns.
+pub fn World.gifts_of(w: World, owner_id: i64) -> Vec<u64> { [i for i in 0..w.owned_gifts.len() if w.owned_gifts[i].owner_id == owner_id] }
+pub fn World.poll_at(w: World, poll_id: str) -> u64 fails { WorldLookupError } {
+    for i in 0..w.polls.len() { if w.polls[i].id == poll_id { return i } }
+    fail WorldLookupError { message: "Poll $poll_id is not known to this environment" }
+}
+pub fn World.poll(w: World, poll_id: str) -> view PollState from { w } fails { WorldLookupError } {
+    let i = w.poll_at(poll_id)?
+    w.polls[i]
+}
+
+// -- numbers and queries
+
+pub fn World.next_update_id(mut w: World) -> i64 {
+    w.last_update_id += 1
+    w.last_update_id
+}
+/// Numbers a synthesized file, so no two files share an id.
+pub fn World.next_file_number(mut w: World) -> i64 {
+    w.files.last_number += 1
+    w.files.last_number
+}
+/// Allocates a query id, and records it as outstanding when it belongs to a kind.
+pub fn World.next_query_id(mut w: World, kind: Option<QueryKind> = .None) -> str {
+    w.last_query_id += 1
+    let id = "${w.last_query_id}"
+    if kind is .Some(k) {
+        w.pending_queries.insert(id.clone(), k)
+        if k.answer_window() is .Some(_) { w.query_issued.insert(id.clone(), w.now) }
+    }
+    move id
+}
+/// Consumes an outstanding query, failing the way Telegram does when there is none: one already
+/// answered, one never issued and one whose window has passed are the same to it.
+pub fn World.answer_query(mut w: World, kind: QueryKind, query_id: str) fails { ApiRejection } {
+    let issued = w.query_issued.shift_remove(query_id) ?? w.now
+    let expired = match kind.answer_window() { .Some(window) => std.time.between(issued, w.now) > window, .None => false }
+    if w.pending_queries.shift_remove(query_id) != .Some(kind) || expired { fail rejections.QUERY_TOO_OLD.reject() }
+}
+
+// -- the clock
+
+/// The date of something happening now.
+pub fn World.next_date(w: World) -> aiogram.types.DateTime { date_of(w.now) }
+/// Sets the clock and ends what that ends: every restriction and ban whose end it reaches is
+/// settled.
+pub fn World.move_clock(mut w: World, moment: std.time.Timestamp) {
+    w.now = moment
+    for c in mut w.chats { for m in mut c.members { m.settle(moment) } }
+}
+
+// -- synthesis
+
+/// Runs `build` with a context that belongs to this world: the bot is the user, dates are the
+/// clock's, and files are numbered and stored here.
+///
+/// `world.synthesize_with({ ctx => try synthesize_result("SendMessage", mut ctx) })?`
+pub fn World.synthesize_with<R>(mut w: World, build: (mut SynthesisContext) -> Result<R, SynthesisError>) -> R fails { SynthesisError } {
+    let ctx = SynthesisContext {
+        user: .Some(w.bot_user.as_user()), date: w.next_date(), counter: w.last_update_id,
+        files: .Some(std.mem.replace(mut w.files, FileStore {})),
+    }
+    let result = build(mut ctx)
+    if move ctx.files is .Some(files) { w.files = move files }
+    match move result { .Ok(r) => move r, .Err(e) => fail e }
+}

@@ -25,8 +25,9 @@ pub struct FieldEntry {
     pub name: str,
     /// The JSON name, such as `from`.
     pub wire: str,
-    /// The type spelling: `?` optional, `!` with a bot-wide default, `[` list, `@` union, then a
-    /// type name or one of `b i f s d t F` (bool, integer, float, text, date, duration, file).
+    /// The type spelling: `?` optional, `!` with a bot-wide default, `[` list, `=` a literal, `@`
+    /// union, then a type name or one of `b i f s d t F` (bool, integer, float, text, date,
+    /// duration, file).
     pub ty: str,
     pub required: bool,
     /// JSON of the text a required field is filled with, or of a default other than `None`.
@@ -61,3 +62,103 @@ pub fn TypeEntry.is_a(t: TypeEntry, name: str) -> bool {
     for base in t.bases.split(" ") { if base == name { return true } }
     false
 }
+
+/// Takes `?` and `!` off a type spelling: `X` out of `X | None`.
+priv fn without_none(ty: str) -> str {
+    let from: u64 = if ty.starts_with("?") || ty.starts_with("!") { 1 } else { 0 }
+    ty[from..].clone()
+}
+/// The item type of a list, optional or not.
+priv fn list_item(ty: str) -> Option<str> {
+    let inner = without_none(ty)
+    if inner.starts_with("[") { .Some(inner[1..].clone()) } else { .None }
+}
+
+/// Which type the JSON object `v` is where a field is spelled `ty`: the type itself, or the member
+/// of the union whose literals and required fields it has and that knows most of its keys.
+priv fn type_of_value(ty: str, v: std.json.Value) -> Option<TypeEntry> {
+    let spelled = without_none(ty)
+    if !v.is_object() { return .None }
+    if !spelled.starts_with("@") { return type_named(spelled) }
+    let .Some(union) = type_named(spelled[1..]) else { return .None }
+    let best: u64 = 0
+    let found: Option<TypeEntry> = .None
+    for i in union.first..union.first + union.count {
+        let .Some(member) = type_of_value(SCHEMA_FIELDS[i].ty, v) else { continue }
+        let score = member.fits(v)
+        if score > best {
+            best = score
+            found = .Some(move member)
+        }
+    }
+    move found
+}
+/// How well a JSON object fits a type: 0 when it can't be one, else one more than the keys it knows.
+priv fn TypeEntry.fits(t: TypeEntry, v: std.json.Value) -> u64 {
+    let score: u64 = 1
+    for i in t.first..t.first + t.count {
+        match v.get_view(SCHEMA_FIELDS[i].wire) {
+            .Some(x) => {
+                if SCHEMA_FIELDS[i].ty.starts_with("=") && std.json.encode(x) != SCHEMA_FIELDS[i].value { return 0 }
+                score += 1
+            },
+            .None => { if SCHEMA_FIELDS[i].required { return 0 } },
+        }
+    }
+    score
+}
+
+// JSON objects as pairs: what a request's fields are, and the shape that is easy to change.
+
+priv fn pairs_of(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) } }
+    move out
+}
+priv fn object_of(pairs: [(str, std.json.Value)]) -> std.json.Value {
+    let keys: Vec<str> = [p.0.clone() for p in pairs]
+    let values: Vec<std.json.Value> = [p.1.clone() for p in pairs]
+    .Object { keys: move keys.items, values: move values.items }
+}
+priv fn list_of(move items: Vec<std.json.Value>) -> std.json.Value { .List(move items.items) }
+priv fn pair_index(pairs: [(str, std.json.Value)], key: str) -> Option<u64> {
+    for i in 0..pairs.len() { if pairs[i].0 == key { return .Some(i) } }
+    .None
+}
+/// The value of `key`; `.Null` when there is none.
+priv fn pair_value(pairs: [(str, std.json.Value)], key: str) -> std.json.Value {
+    match pair_index(pairs, key) { .Some(i) => pairs[i].1.clone(), .None => .Null }
+}
+/// Sets `key`, in place when it is there already; `.Null` takes it away.
+priv fn set_pair(mut pairs: Vec<(str, std.json.Value)>, key: str, move value: std.json.Value) {
+    let index = pair_index(pairs, key)
+    if value.is_null() {
+        if index is .Some(i) { let _ = try pairs.remove(i) }
+        return
+    }
+    match index {
+        .Some(i) => { pairs[i].1 = move value },
+        .None => pairs.push((key.clone(), move value)),
+    }
+}
+
+/// `v` without `null`s in its objects, at any depth: a field that is `None` isn't there.
+priv fn without_nulls(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List(items) => {
+            let kept: Vec<std.json.Value> = []
+            for i in 0..items.len() { kept.push(without_nulls(items[i])) }
+            list_of(move kept)
+        },
+        .Object { keys, values } => {
+            let kept: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() { if !values[i].is_null() { kept.push((keys[i].clone(), without_nulls(values[i]))) } }
+            object_of(kept)
+        },
+        _ => v.clone(),
+    }
+}
+/// A Bot API object as JSON, without the fields that are `None`.
+pub fn to_value<T: std.Json>(x: T) -> std.json.Value { without_nulls(std.json.Value.parse(std.json.encode(x)) ?? .Null) }
+/// A Bot API object read from JSON.
+pub fn from_value<T: std.Json>(v: std.json.Value) -> T fails { std.json.Bad } { std.json.decode<T>(std.json.encode(v))? }
