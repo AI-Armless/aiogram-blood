@@ -147,13 +147,20 @@ priv fn validate_update(
     dp: Dispatcher, bot: Bot, text: str, data: Map<str, std.json.Value>,
 ) -> Option<(types.Update, std.json.Value)> needs { App, client.Session, std.sys.Clock, std.Log } {
     let raw: std.json.Value = std.json.Value.parse(text) ?? .Null
+    let reason = ""
     let failure: Error = match (try std.json.decode<types.Update>(text)) {
         .Ok(update) => return .Some((update.clone(), move raw)),
-        .Err(bad) => .Decode { message: "Failed to deserialize object", original: bad.format(), data: text.clone() },
+        .Err(bad) => {
+            reason = match bad.path() {
+                .Some(path) if bad.found is .Missing => "missing at $path",
+                .Some(path) => "expected ${bad.expected}, found ${bad.found} at $path",
+                .None => bad.format_in(text),
+            }
+            .Decode { message: "Failed to deserialize object", original: bad.format(), data: text.clone() }
+        },
     }
     let id: Option<i64> = match raw.get_view("update_id") { .Some(v) => v.as_i64(), .None => .None }
     let shown = match id { .Some(n) => "$n", .None => "None" }
-    let reason = match failure { .Decode { original, .. } => original.clone(), _ => "" }
     std.Log.log(.Error, loggers.WEBHOOK, "Update id=$shown is skipped because it can't be validated by bot id=${bot.id()}: 1 validation errors, first: $reason")
     std.Log.log(.Debug, loggers.WEBHOOK, "Skipped update: $text")
     let .Some(update_id) = id else { return .None }
