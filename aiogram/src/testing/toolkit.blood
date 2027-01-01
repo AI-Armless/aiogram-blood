@@ -33,7 +33,22 @@ pub layer FakeTelegram.Simulated = {
 }
 /// What of [[FakeTelegram]] is the toolkit's own. It explains on `std.sys.Stdio` what a test did wrong.
 pub layer FakeTelegram.Parts = { Env.Fresh, Conditions.None, Session.Fake, Clock.OfWorld, App.Recorded, UnderTest.Real }
-priv layer FakeTelegram.Plain = { aiogram.fsm.Storage.Memory, aiogram.fsm.EventIsolation.Disabled, std.Log.Null }
+priv layer FakeTelegram.Plain = { aiogram.fsm.Storage.Memory, Storage.OfEnvironment, aiogram.fsm.EventIsolation.Disabled, std.Log.Null }
+/// Gives each environment states of its own.
+priv layer Storage.OfEnvironment: aiogram.fsm.Storage needs { aiogram.fsm.Storage, Env } {
+    fn set_state(key: aiogram.fsm.StorageKey, state: Option<str>) fails { aiogram.Error } { aiogram.fsm.Storage.set_state(own_key(key), state)? }
+    fn get_state(key: aiogram.fsm.StorageKey) -> Option<str> fails { aiogram.Error } { aiogram.fsm.Storage.get_state(own_key(key))? }
+    fn set_data(key: aiogram.fsm.StorageKey, data: Map<str, std.json.Value>) fails { aiogram.Error } { aiogram.fsm.Storage.set_data(own_key(key), data)? }
+    fn get_data(key: aiogram.fsm.StorageKey) -> Map<str, std.json.Value> fails { aiogram.Error } { aiogram.fsm.Storage.get_data(own_key(key))? }
+    fn get_value(key: aiogram.fsm.StorageKey, name: str) -> Option<std.json.Value> fails { aiogram.Error } { aiogram.fsm.Storage.get_value(own_key(key), name)? }
+    fn update_data(key: aiogram.fsm.StorageKey, data: Map<str, std.json.Value>) -> Map<str, std.json.Value> fails { aiogram.Error } { aiogram.fsm.Storage.update_data(own_key(key), data)? }
+    fn close() { aiogram.fsm.Storage.close() }
+}
+priv fn own_key(key: aiogram.fsm.StorageKey) -> aiogram.fsm.StorageKey needs { Env } {
+    let number: i64 = 0
+    Env.with { e => number = e.number }
+    aiogram.fsm.StorageKey { destiny: "${key.destiny}#$number", ..key.clone() }
+}
 
 /// How a test environment starts.
 pub struct BuildOptions {
@@ -53,8 +68,9 @@ pub struct BuildOptions {
 
 /// Starts one isolated fake Telegram made from `blueprint` and puts the program under test into it.
 ///
-/// It replaces what [[FakeTelegram]] held before, so nothing is left of an earlier environment. The
-/// blueprint learns the ids of its topics and polls. See [[EnvironmentOptions]] for the last four
+/// It replaces what [[FakeTelegram]] held before, so nothing is left of an earlier environment, states
+/// included; only a storage of your own keeps what it has. The blueprint learns the ids of its topics
+/// and polls. See [[EnvironmentOptions]] for the last four
 /// options.
 pub fn build_environment(mut blueprint: Blueprint, move options: BuildOptions = BuildOptions {}) -> BotTestEnvironment
     needs { Env, UnderTest, aiogram.App, std.sys.Clock } fails { aiogram.Error }
@@ -70,7 +86,11 @@ pub fn build_environment(mut blueprint: Blueprint, move options: BuildOptions = 
         deliver_service_messages_from_bots: options.deliver_service_messages_from_bots,
         perturb_rejection_descriptions: options.perturb_rejection_descriptions,
     })
-    Env.with { e => e = fresh.clone() }
+    Env.with { e =>
+        let number = e.number + 1
+        e = fresh.clone()
+        e.number = number
+    }
     let base = aiogram.Bot.new(blueprint.token, aiogram.BotOptions { default: blueprint.default.clone() })?
     let dispatcher = match move options.dispatcher { .Some(given) => given, .None => aiogram.Dispatcher.new() }
     record_routes(mut dispatcher)

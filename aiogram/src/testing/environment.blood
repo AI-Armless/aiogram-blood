@@ -45,6 +45,8 @@ pub struct Environment {
     priv due: Vec<DueEvent> = [],
     /// Whether [[BotTestEnvironment.advance_time]] is moving the clock.
     priv advancing: bool = false,
+    /// Which environment of its [[Env]] this is, so that the next one doesn't find its states.
+    priv number: i64 = 0,
 }
 pub fn Environment.new(move world: World, options: EnvironmentOptions = EnvironmentOptions {}) -> Environment {
     let clock_origin = world.now
