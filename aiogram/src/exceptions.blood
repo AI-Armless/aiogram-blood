@@ -13,6 +13,11 @@ pub enum Error {
     File { path: str, message: str },
     /// The object lacks what the call needs, such as a `message.chat` (Python's `assert`).
     Misuse { message: str },
+    /// Scenes were used wrongly, such as entering one that isn't registered (`SceneException`).
+    Scene { message: str },
+    /// The FSM storage or the lock behind an event isolation failed. `name` is the class of the
+    /// exception that Python's driver raises, such as `LockNotOwnedError`.
+    Storage { name: str, message: str },
 }
 
 /// The subclass of `TelegramAPIError` that Python would raise.
@@ -79,7 +84,7 @@ pub fn Error.to_text(e: Error) -> str {
         .Decode { message, original, data } => "$message\nCaused from error: $original\nContent: $data",
         .Token { message } => message.clone(),
         .File { path, message } => "$path: $message",
-        .Misuse { message } => message.clone(),
+        .Misuse { message } | .Scene { message } | .Storage { message, .. } => message.clone(),
     }
 }
 impl std.Show for Error { fn show(x: Self, mut s: str) { s.push(x.to_text()) } }

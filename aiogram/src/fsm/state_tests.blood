@@ -1,0 +1,107 @@
+// Port of tests/test_fsm/test_state.py and test_strategy.py.
+namespace aiogram.fsm.state_tests
+
+priv fn names(all: [aiogram.fsm.StatesGroup]) -> Vec<str> { [ g.full_name() for g in all ] }
+priv fn texts(all: [aiogram.fsm.State]) -> Vec<str> { [ s.full_name() ?? "" for s in all ] }
+
+test "a state without a group" {
+    let star = aiogram.fsm.any_state()
+    assert star.full_name() == .Some("*") && "$star" == "<State '*'>"
+    for raw in ["foo", "bar", "baz"] { assert star.matches(.Some(raw.clone())) }
+    assert star.matches(.None)
+    let alone = aiogram.fsm.State { name: "test" }
+    assert alone.full_name() == .Some("@:test") && "$alone" == "<State '@:test'>"
+    let named = aiogram.fsm.State.new("Test", "test")
+    assert named.full_name() == .Some("Test:test") && "$named" == "<State 'Test:test'>"
+}
+
+test "a state as a filter" {
+    let alone = aiogram.fsm.State { name: "test" }
+    let grouped = aiogram.fsm.State.new("test", "test")
+    for (state, raw, want) in [
+        (alone.clone(), "test", false), (alone.clone(), "@:test", true), (alone.clone(), "test1", false),
+        (grouped.clone(), "test:test", true), (grouped.clone(), "test:test2", false),
+        (grouped.clone(), "test2:test", false), (grouped.clone(), "test2:test2", false),
+    ] { assert state.matches(.Some(raw.clone())) == want }
+    assert !alone.matches(.None)
+}
+
+test "states are equal when their texts are" {
+    let g = aiogram.fsm.StatesGroup.new("Form", ["age"])
+    assert g.state("age")? == aiogram.fsm.State.new("Form", "age")
+    assert aiogram.fsm.State { name: "*" } == aiogram.fsm.State.new("Form", "*")
+    assert aiogram.fsm.State { name: "x" } == aiogram.fsm.State.new("@", "x")
+    assert aiogram.fsm.State.new("", "x") == aiogram.fsm.State { name: "x" }
+    let set: Set<aiogram.fsm.State> = []
+    assert set.insert(aiogram.fsm.State { name: "x" }) && !set.insert(aiogram.fsm.State.new("@", "x"))
+}
+
+test "an empty group" {
+    let g = aiogram.fsm.StatesGroup.new("MyGroup")
+    assert g.states().is_empty() && g.all_children().is_empty() && g.all_state_names().is_empty()
+    assert g.parent() is .None && g.full_name() == "MyGroup" && "$g" == "<StatesGroup 'MyGroup'>"
+    assert !g.matches(.None) && !g.matches(.Some("MyGroup:x"))
+}
+
+test "a group with states" {
+    let g = aiogram.fsm.StatesGroup.new("MyGroup", ["state1", "state2"])
+    assert texts(g.states()) == ["MyGroup:state1", "MyGroup:state2"]
+    assert g.state("state1")?.full_name() == .Some("MyGroup:state1")
+    assert g.state("state1")?.group == .Some("MyGroup")
+    assert g.matches(.Some("MyGroup:state1")) && g.matches(.Some("MyGroup:state2")) && !g.matches(.Some("MyGroup:state3"))
+    assert (try g.state("state3")) is .Err(.Misuse { message }) && message == "group 'MyGroup' has no state 'state3'"
+}
+
+test "a nested group" {
+    let g = aiogram.fsm.StatesGroup.new("MyGroup", ["state1"]).with_child(aiogram.fsm.StatesGroup.new("MyNestedGroup", ["state1"]))
+    let inner = g.child("MyNestedGroup")?
+    assert texts(g.states()) == ["MyGroup:state1"] && names(g.all_children()) == ["MyGroup.MyNestedGroup"]
+    assert texts(g.all_states()) == ["MyGroup:state1", "MyGroup.MyNestedGroup:state1"]
+    assert g.parent() is .None && inner.parent() == .Some("MyGroup") && inner.root() == "MyGroup"
+    assert "$inner" == "<StatesGroup 'MyGroup.MyNestedGroup'>"
+    assert inner.state("state1")?.group == .Some("MyGroup.MyNestedGroup")
+    assert inner.contains(inner.state("state1")?) && g.contains(inner.state("state1")?)
+    assert g.contains(g.state("state1")?) && !inner.contains(g.state("state1")?)
+    assert g.contains_group(inner.full_name()) && !inner.contains_group(g.full_name()) && !g.contains_group("MyGroup")
+    assert g.contains_name("MyGroup.MyNestedGroup:state1") && inner.contains_name("MyGroup.MyNestedGroup:state1")
+    assert !g.contains_name("test")
+    assert g.matches(.Some("MyGroup.MyNestedGroup:state1")) && !g.matches(.Some("MyGroup:state2")) && !inner.matches(.Some("MyGroup:state1"))
+}
+
+test "deeply nested groups are renamed whichever way they are built" {
+    let d = aiogram.fsm.StatesGroup.new("D", ["state1"])
+    let c = aiogram.fsm.StatesGroup.new("C", ["state1"]).with_child(move d)
+    let a = aiogram.fsm.StatesGroup.new("A").with_child(aiogram.fsm.StatesGroup.new("B").with_child(move c))
+    assert names(a.all_children()) == ["A.B", "A.B.C", "A.B.C.D"]
+    let b = a.child("B")?
+    let inner = b.child("C")?
+    assert inner.all_state_names() == ["A.B.C:state1", "A.B.C.D:state1"]
+    assert inner.child("D")?.all_state_names() == ["A.B.C.D:state1"]
+    for g in [a.clone(), b.clone(), inner.clone()] { assert g.matches(.Some("A.B.C.D:state1")) }
+    assert a.contains_group("A.B.C.D") && !inner.contains_name("B.C:state1")
+}
+
+test "states with names and groups of their own" {
+    let g = aiogram.fsm.StatesGroup.new("Form")
+        .with_state("age", aiogram.fsm.State { name: "how_old" })
+        .with_state("other", aiogram.fsm.State.new("Form", "x"))
+    let outer = aiogram.fsm.StatesGroup.new("Outer").with_child(move g)
+    assert outer.all_state_names() == ["Outer.Form:how_old", "Form:x"]
+    assert outer.child("Form")?.state("age")?.full_name() == .Some("Outer.Form:how_old")
+}
+
+test "strategies" {
+    let chat: (i64, i64, Option<i64>) = (-42, 42, .None)
+    let private: (i64, i64, Option<i64>) = (42, 42, .None)
+    let thread: (i64, i64, Option<i64>) = (-42, 42, .Some(1))
+    let chat_only: (i64, i64, Option<i64>) = (-42, -42, .None)
+    let topic: (i64, i64, Option<i64>) = (-42, -42, .Some(1))
+    let cases: Vec<(aiogram.fsm.Strategy, (i64, i64, Option<i64>), (i64, i64, Option<i64>))> = [
+        (.UserInChat, chat, chat), (.UserInChat, private, private), (.UserInChat, thread, chat),
+        (.Chat, chat, chat_only), (.Chat, private, private), (.Chat, thread, chat_only),
+        (.GlobalUser, chat, private), (.GlobalUser, private, private), (.GlobalUser, thread, private),
+        (.UserInTopic, chat, chat), (.UserInTopic, private, private), (.UserInTopic, thread, thread),
+        (.ChatTopic, chat, chat_only), (.ChatTopic, private, private), (.ChatTopic, thread, topic),
+    ]
+    for (strategy, given, want) in cases { assert strategy.apply(given.0, given.1, given.2) == want }
+}

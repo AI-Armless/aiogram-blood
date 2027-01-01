@@ -1,0 +1,103 @@
+/// Finite state machine: where its states and data live.
+namespace aiogram.fsm
+
+pub const DEFAULT_DESTINY: str = "default"
+
+/// Which record a state belongs to.
+@derive(Eq, Hash, Show)
+pub struct StorageKey {
+    pub bot_id: i64,
+    pub chat_id: i64,
+    pub user_id: i64,
+    pub thread_id: Option<i64> = .None,
+    pub business_connection_id: Option<str> = .None,
+    pub destiny: str = DEFAULT_DESTINY,
+    pub is_guest: bool = false,
+}
+
+/// Python's `BaseStorage`. Base layers: [[Storage.Memory]], [[Storage.Redis]], [[Storage.Mongo]].
+///
+/// A layer of your own has to write the first four operations; the others are built on them.
+pub shareable service Storage {
+    fn set_state(key: StorageKey, state: Option<str>) fails { aiogram.Error }
+    fn get_state(key: StorageKey) -> Option<str> fails { aiogram.Error }
+    /// Replaces the data.
+    fn set_data(key: StorageKey, data: Map<str, std.json.Value>) fails { aiogram.Error }
+    fn get_data(key: StorageKey) -> Map<str, std.json.Value> fails { aiogram.Error }
+    /// One value of the data.
+    fn get_value(key: StorageKey, name: str) -> Option<std.json.Value> fails { aiogram.Error } {
+        Storage.get_data(key)?.get_cloned(name)
+    }
+    /// Merges `data` into the stored data and returns the result. Two updates of one key at the
+    /// same time may lose one of them, as in Python; an [[EventIsolation]] prevents it.
+    fn update_data(key: StorageKey, data: Map<str, std.json.Value>) -> Map<str, std.json.Value> fails { aiogram.Error } {
+        let current = Storage.get_data(key)?
+        data.for_each { name, value => current.insert(name.clone(), value.clone()) }
+        Storage.set_data(key, current)?
+        move current
+    }
+    fn close() fails { aiogram.Error } {}
+}
+
+/// Python's `BaseEventIsolation`: keeps two updates of one key from being handled at once.
+/// Base layers: [[EventIsolation.Disabled]], [[EventIsolation.Simple]], [[EventIsolation.Redis]].
+pub shareable service EventIsolation {
+    /// Runs `body` while holding the lock of `key`.
+    fn lock(key: StorageKey, mut ctx: aiogram.Context, body: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome fails { aiogram.Error }
+    fn close() {}
+}
+
+/// Part of the record a key is for.
+@derive(Copy, Eq, Show)
+pub enum KeyPart { Data, State, Lock }
+priv fn KeyPart.text(p: KeyPart) -> str { match p { .Data => "data", .State => "state", .Lock => "lock" } }
+
+/// Names records in a database (`KeyBuilder`).
+pub enum KeyBuilder {
+    Default(DefaultKeyBuilder),
+    /// A builder of your own.
+    Custom(fn(StorageKey, Option<KeyPart>) -> Result<str, aiogram.Error>),
+}
+pub fn KeyBuilder.build(b: KeyBuilder, key: StorageKey, part: Option<KeyPart>) -> str fails { aiogram.Error } {
+    match b {
+        .Default(d) => d.build(key, part)?,
+        .Custom(f) => match f(key, part) { .Ok(name) => name.clone(), .Err(e) => fail e.clone() },
+    }
+}
+
+/// Joins the parts of a key with a separator:
+/// `<prefix>:<bot_id?>:<business_connection_id?>:<guest?>:<chat_id>:<thread_id?>:<user_id>:<destiny?>:<part?>`.
+@derive(Eq, Show)
+pub struct DefaultKeyBuilder {
+    /// Prefix for all records.
+    pub prefix: str = "fsm",
+    pub separator: str = ":",
+    /// Include the bot id.
+    pub with_bot_id: bool = false,
+    /// Include the business connection id.
+    pub with_business_connection_id: bool = false,
+    /// Include the destiny. Scenes need it: their history is a record with a destiny of its own.
+    pub with_destiny: bool = false,
+    /// Add `guest` to keys of guest chats, so that they don't share records with the bot's own
+    /// chats that have the same id.
+    pub with_guest: bool = true,
+}
+
+pub fn DefaultKeyBuilder.build(b: DefaultKeyBuilder, key: StorageKey, part: Option<KeyPart>) -> str fails { aiogram.Error } {
+    let parts: Vec<str> = [b.prefix.clone()]
+    if b.with_bot_id { parts.push("${key.bot_id}") }
+    if b.with_business_connection_id && key.business_connection_id is .Some(id) && !id.is_empty() { parts.push(id.clone()) }
+    if b.with_guest && key.is_guest { parts.push("guest") }
+    parts.push("${key.chat_id}")
+    if key.thread_id is .Some(id) && id != 0 { parts.push("$id") }
+    parts.push("${key.user_id}")
+    if b.with_destiny {
+        parts.push(key.destiny.clone())
+    } else if key.destiny != DEFAULT_DESTINY {
+        fail .Misuse {
+            message: "Default key builder is not configured to use key destiny other than the default.\n\nProbably, you should set `with_destiny=True` in for DefaultKeyBuilder.",
+        }
+    }
+    if part is .Some(p) { parts.push(p.text()) }
+    std.text.join(parts, b.separator)
+}

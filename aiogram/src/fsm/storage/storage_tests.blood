@@ -1,0 +1,127 @@
+// Port of tests/test_fsm/test_context.py, storage/test_key_builder.py and storage/test_storages.py
+// (the last one for the memory storage; redis_tests and mongo_tests run `check_storage` too).
+namespace aiogram.fsm.storage_tests
+
+pub fn object(text: str) -> Map<str, std.json.Value> fails { std.json.Bad } {
+    let out: Map<str, std.json.Value> = Map.new()
+    if std.json.Value.parse(text)? is .Object { keys, values } {
+        for i in 0..keys.len() { out.insert(keys[i].clone(), values[i].clone()) }
+    }
+    move out
+}
+pub fn shown(data: Map<str, std.json.Value>) -> str {
+    let parts: Vec<str> = []
+    data.for_each { k, v => parts.push("$k=${std.json.encode(v)}") }
+    std.text.join(parts, " ")
+}
+pub fn key(destiny: str = "default") -> aiogram.fsm.StorageKey {
+    aiogram.fsm.StorageKey { bot_id: 42, chat_id: -42, user_id: 42, destiny: destiny.clone() }
+}
+
+/// What every storage must do.
+pub fn check_storage() needs { aiogram.fsm.Storage, std.test.Asserts } fails { aiogram.Error, std.json.Bad } {
+    let k = key()
+    assert aiogram.fsm.Storage.get_state(k)? is .None
+    aiogram.fsm.Storage.set_state(k, .Some("state"))?
+    assert aiogram.fsm.Storage.get_state(k)? == .Some("state")
+    aiogram.fsm.Storage.set_state(k, .None)?
+    assert aiogram.fsm.Storage.get_state(k)? is .None
+
+    assert aiogram.fsm.Storage.get_data(k)?.len() == 0
+    assert aiogram.fsm.Storage.get_value(k, "foo")? is .None
+    aiogram.fsm.Storage.set_data(k, object(r#"{"foo":"bar"}"#)?)?
+    assert shown(aiogram.fsm.Storage.get_data(k)?) == r#"foo="bar""#
+    assert aiogram.fsm.Storage.get_value(k, "foo")? is .Some(.Str(s)) && s == "bar"
+    aiogram.fsm.Storage.set_data(k, Map.new())?
+    assert aiogram.fsm.Storage.get_data(k)?.len() == 0
+    assert aiogram.fsm.Storage.get_value(k, "foo")? is .None
+    aiogram.fsm.Storage.set_data(k, object(r#"{"foo":"bar","bar":"baz"}"#)?)?
+    assert shown(aiogram.fsm.Storage.get_data(k)?) == r#"foo="bar" bar="baz""#
+    aiogram.fsm.Storage.set_data(k, Map.new())?
+
+    for (change, want) in [
+        (r#"{"foo":"bar"}"#, r#"foo="bar""#), ("{}", r#"foo="bar""#),
+        (r#"{"baz":"spam"}"#, r#"foo="bar" baz="spam""#), (r#"{"baz":"test"}"#, r#"foo="bar" baz="test""#),
+    ] {
+        assert shown(aiogram.fsm.Storage.update_data(k, object(change)?)?) == want
+        assert shown(aiogram.fsm.Storage.get_data(k)?) == want
+    }
+    aiogram.fsm.Storage.set_data(k, Map.new())?
+}
+
+test "memory storage" { provide { aiogram.fsm.Storage.Memory } { check_storage()? } }
+
+test "contexts of different keys don't touch each other" {
+    provide { aiogram.fsm.Storage.Memory } {
+        let state = aiogram.fsm.FSMContext { key: key() }
+        let state2 = aiogram.fsm.FSMContext { key: aiogram.fsm.StorageKey { bot_id: 42, chat_id: 42, user_id: 42 } }
+        let state3 = aiogram.fsm.FSMContext { key: aiogram.fsm.StorageKey { bot_id: 42, chat_id: 69, user_id: 69 } }
+        state.set_raw_state(.Some("test"))?
+        state.put("foo", "bar")?
+        assert state.get_state()? == .Some("test") && state2.get_state()? is .None && state3.get_state()? is .None
+        assert shown(state.get_data()?) == r#"foo="bar""# && state2.get_data()?.len() == 0
+        assert state.get_value<str>("foo")? == .Some("bar") && state2.get_value<str>("foo")? is .None
+        assert (state3.get_value<str>("foo")? ?? "baz") == "baz" && state.get_value<i64>("foo")? is .None
+        state2.set_state(.Some(aiogram.fsm.State { name: "experiments" }))?
+        assert state.get_state()? == .Some("test") && state3.get_state()? is .None
+        state3.set_data(object(r#"{"key":"value"}"#)?)?
+        assert state2.get_data()?.len() == 0
+        assert shown(state.update_data(object(r#"{"key":"value"}"#)?)?) == r#"foo="bar" key="value""#
+        state.clear()?
+        assert state.get_state()? is .None && state.get_data()?.len() == 0
+        assert state2.get_state()? == .Some("@:experiments")
+    }
+}
+
+test "default key builder" {
+    let base = aiogram.fsm.DefaultKeyBuilder { prefix: "test" }
+    let k = aiogram.fsm.StorageKey { bot_id: 42, chat_id: -1, user_id: 2, business_connection_id: .Some("4") }
+    let guest = aiogram.fsm.StorageKey { is_guest: true, ..k.clone() }
+    let all = aiogram.fsm.DefaultKeyBuilder { with_bot_id: true, with_business_connection_id: true, with_destiny: true, ..base.clone() }
+    let cases: Vec<(aiogram.fsm.DefaultKeyBuilder, aiogram.fsm.StorageKey, Option<aiogram.fsm.KeyPart>, str)> = [
+        (all.clone(), k.clone(), .Some(.Data), "test:42:4:-1:2:default:data"),
+        (aiogram.fsm.DefaultKeyBuilder { with_bot_id: true, with_destiny: true, ..base.clone() }, k.clone(), .None, "test:42:-1:2:default"),
+        (aiogram.fsm.DefaultKeyBuilder { with_bot_id: true, with_business_connection_id: true, ..base.clone() }, k.clone(), .Some(.Data), "test:42:4:-1:2:data"),
+        (aiogram.fsm.DefaultKeyBuilder { with_bot_id: true, ..base.clone() }, k.clone(), .None, "test:42:-1:2"),
+        (aiogram.fsm.DefaultKeyBuilder { with_destiny: true, with_business_connection_id: true, ..base.clone() }, k.clone(), .Some(.Data), "test:4:-1:2:default:data"),
+        (aiogram.fsm.DefaultKeyBuilder { with_destiny: true, ..base.clone() }, k.clone(), .None, "test:-1:2:default"),
+        (aiogram.fsm.DefaultKeyBuilder { with_business_connection_id: true, ..base.clone() }, k.clone(), .Some(.State), "test:4:-1:2:state"),
+        (base.clone(), k.clone(), .None, "test:-1:2"),
+        (base.clone(), aiogram.fsm.StorageKey { thread_id: .Some(3), ..k.clone() }, .Some(.Lock), "test:-1:3:2:lock"),
+        (base.clone(), aiogram.fsm.StorageKey { thread_id: .Some(0), ..k.clone() }, .Some(.Data), "test:-1:2:data"),
+        (base.clone(), guest.clone(), .Some(.Data), "test:guest:-1:2:data"),
+        (all.clone(), guest.clone(), .Some(.Data), "test:42:4:guest:-1:2:default:data"),
+        (aiogram.fsm.DefaultKeyBuilder { with_guest: false, ..base.clone() }, guest.clone(), .Some(.Data), "test:-1:2:data"),
+        (aiogram.fsm.DefaultKeyBuilder { with_guest: false, ..all.clone() }, k.clone(), .Some(.Data), "test:42:4:-1:2:default:data"),
+    ]
+    for (builder, given, part, want) in cases { assert builder.build(given, part)? == want }
+}
+
+test "a destiny has to be asked for" {
+    let b = aiogram.fsm.KeyBuilder.Default(aiogram.fsm.DefaultKeyBuilder {})
+    assert b.build(key(), .Some(.Data))? == "fsm:-42:42:data"
+    assert (try b.build(key("CUSTOM_TEST_DESTINY"), .Some(.Data))) is .Err(.Misuse { message }) && message == "Default key builder is not configured to use key destiny other than the default.\n\nProbably, you should set `with_destiny=True` in for DefaultKeyBuilder."
+}
+
+priv fn by_user(k: aiogram.fsm.StorageKey, part: Option<aiogram.fsm.KeyPart>) -> Result<str, aiogram.Error> {
+    if k.user_id < 0 { return .Err(.Misuse { message: "no user" }) }
+    .Ok("user/${k.user_id}/${if part is .Some(.Lock) { "lock" } else { "record" }}")
+}
+test "a key builder of your own" {
+    let b = aiogram.fsm.KeyBuilder.Custom(by_user)
+    assert b.build(key(), .Some(.Lock))? == "user/42/lock"
+    assert (try b.build(aiogram.fsm.StorageKey { bot_id: 1, chat_id: 1, user_id: -1 }, .None)) is .Err(.Misuse { .. })
+}
+
+test "updates of one record in memory don't lose each other" {
+    provide { std.tasks.PoolTasks, aiogram.fsm.Storage.Memory } {
+        let k = key()
+        let ids: Vec<u64> = [ i for i in 0..200 ]
+        std.tasks.par_for(ids) { i =>
+            let one: Map<str, std.json.Value> = Map.new()
+            one.insert("k$i", std.json.Value.from_u64(i))
+            let _ = aiogram.fsm.Storage.update_data(k, one) ?? Map.new()
+        }
+        assert aiogram.fsm.Storage.get_data(k)?.len() == 200
+    }
+}
