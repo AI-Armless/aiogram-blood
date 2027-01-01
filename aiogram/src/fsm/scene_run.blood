@@ -50,7 +50,8 @@ priv fn HistoryManager.write(h: HistoryManager, records: [Record]) needs { Stora
 pub fn HistoryManager.push(h: HistoryManager, state: Option<str>, data: Map<str, std.json.Value>) needs { Storage, std.Log } fails { aiogram.Error } {
     let all = h.read()?
     all.push(Record { state: state.clone(), data: data.clone() })
-    let from = if all.len() > h.size { all.len() - h.size } else { 0 }
+    // Python's `history[-size:]` keeps everything when the size is 0.
+    let from = if h.size > 0 && all.len() > h.size { all.len() - h.size } else { 0 }
     note() { "Push state=${state ?? "None"} data=${json_dumps(data)} to history" }
     h.write(all.view_of()[from..])?
 }
