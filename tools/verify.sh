@@ -1,7 +1,7 @@
 #!/bin/sh
 # Compares the whole port with Python aiogram on new random inputs, and stops at nothing: every failure is listed at the end.
 #
-#   PYTHON=venv/bin/python EXAMPLES=aiogram/examples tools/verify.sh [SEED] [SIZE]
+#   PYTHON=venv/bin/python EXAMPLES=../aiogram-python/examples tools/verify.sh [SEED] [SIZE]
 #
 # PYTHON has "aiogram[redis,mongo,i18n,proxy]==3.34.0" and pyyaml; EXAMPLES is the `examples` directory of the aiogram
 # repository at v3.34.0. Needs redis-server. SIZE multiplies the number of cases (1 takes about 20 minutes on two cores).
@@ -35,8 +35,7 @@ build diff_modeling.actors diff_actors;   py actors diff_actors.py $((60 * SIZE)
 if [ -n "$EXAMPLES" ]; then
     for n in echo form error_handling context_addition_from_filter own_filter specify_updates stars_invoice multi_file_bot multibot scene quiz_scene \
         echo_bot_webhook echo_bot_webhook_ssl web_app without_dispatcher; do
-        [ "$n" = multi_file_bot ] && program=bots.multi_file_bot.bot || program="bots.$n"
-        build "$program" "bot_$n"; py "example_$n" e2e_bots.py "$EXAMPLES" "$n"
+        build "bots.$n" "bot_$n"; py "example_$n" e2e_bots.py "$EXAMPLES" "$n"
     done
 fi
 if [ -n "$FAILED" ]; then echo "FAILED:$FAILED"; exit 1; fi

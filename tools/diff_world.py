@@ -301,7 +301,7 @@ def declare_op(s):
         pairs = [[R.choice(s.users), R.choice(STATUSES)] for _ in range(R.randrange(4))]
         op.update(pairs=pairs, some=R.choice([None] * 5 + [-5, -1000, -1001000000000]), word=R.choice([None, None, "administrator", "member", "kicked"]), flag=R.random() < .3)
         perms = flags(T.ChatPermissions) if R.random() < .4 and k != "channel" else None; op["value"] = perms
-        kw = {} if k == "channel" else {"permissions": perms and T.ChatPermissions(**perms)}
+        kw = {} if k == "channel" else {"permissions": None if perms is None else T.ChatPermissions(**perms)}
         if k == "supergroup": kw["is_forum"] = op["flag"]
         def run(): c = getattr(b, "add_" + k)(name, members=dict(map(tuple, pairs)), id=op["some"], bot_status=op["word"], **kw); s.chats.append(c.id); return c.id
     elif k == "member":
