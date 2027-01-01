@@ -6,6 +6,7 @@ from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
+from aiogram.methods import SendMessage
 from aiogram.types import BufferedInputFile, FSInputFile, InputMediaPhoto, URLInputFile
 H = os.path.dirname(os.path.abspath(__file__)); EXE = os.path.join(H, "..", "target", "wire")
 LOG = []; MSG = {"message_id": 1, "date": 1, "chat": {"id": 1, "type": "private"}}
@@ -42,6 +43,7 @@ async def python(base, path):
         await bot.send_document("@c", FSInputFile(path), caption="<b>q</b>")
         await bot.send_media_group(7, [InputMediaPhoto(media=BufferedInputFile(bytes([0, 255, 13, 10, 45, 45, 7]), 'a "b".bin'), caption="one"),
             InputMediaPhoto(media=URLInputFile(f"{base}/some.jpg", filename="u.jpg")), InputMediaPhoto(media="file_id")])
+        await bot(SendMessage(chat_id=8, text="new", new_field={"a": [1, 2]}, other="x"))
         out.append(f"downloaded {len((await bot.download('FILEID')).read())}")
         tell = lambda e: out.append(f"{type(e).__name__}: {e}")
         for call in (lambda: bot.send_message(403, "no"), lambda: bot.download_file("missing"), lambda: bot.get_me(request_timeout=0.3),

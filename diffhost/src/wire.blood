@@ -45,6 +45,10 @@ priv fn calls(base: str, path: str) needs { aiogram.client.Session, std.sys.Cloc
         .Photo(aiogram.types.InputMediaPhoto { media: .Str("file_id") }),
     ]
     let _ = bot.send_media_group(chat_id: .Id(7), media: move media)?
+    let newer = bot.build_request(aiogram.methods.SendMessage { chat_id: .Some(.Id(8)), text: "new" })?
+    newer.fields.push(("new_field", std.json.Value.parse("{\"a\":[1,2]}") ?? .Null))
+    newer.fields.push(("other", .Str { value: "x" }))
+    let _ = bot.send_request<std.json.Value>(newer)?
     let back = bot.download("FILEID")?
     std.sys.Stdio.eprintln("downloaded ${back.len()}")
     let refused = try bot.send_message(chat_id: .Some(.Id(403)), text: "no")
