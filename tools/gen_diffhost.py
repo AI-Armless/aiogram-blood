@@ -11,4 +11,18 @@ o += "    let r = bot.build_request(std.json.decode<M>(text)?)?\n    let out: Ve
 o += "pub fn form(bot: aiogram.Bot, name: str, text: str) -> str needs { std.sys.Clock } fails { std.json.Bad, aiogram.Error } {\n    match name {\n"
 for t in D["methods"]: o += f'        "{t["name"]}" => fields_of<aiogram.methods.{t["name"]}>(bot, text)?,\n'
 o += '        _ => "unknown method",\n    }\n}\n'
+
+# Shortcuts: `args` is a JSON object with the arguments that have no default.
+import gen
+o += "\npriv fn arg<T: std.Json>(args: std.json.Value, name: str) -> T fails { std.json.Bad } {\n    std.json.decode<T>(std.json.encode(args.get_view(name) ?? std.json.Value.Null))?\n}\n"
+o += "priv fn shown<M: aiogram.methods.TelegramMethod + std.Json + std.Storable>(bot: aiogram.Bot, move m: M) -> str needs { std.sys.Clock } fails { aiogram.Error } {\n"
+o += "    let r = bot.build_request(move m)?\n    let out: Vec<(str, str)> = [(f.0.clone(), aiogram.client.form_value(f.1)) for f in r.fields]\n    std.json.encode((r.method, out))\n}\n"
+o += "\npub fn shortcut(bot: aiogram.Bot, name: str, text: str, args: std.json.Value) -> str needs { std.sys.Clock } fails { std.json.Bad, aiogram.Error } {\n    match name {\n"
+for owner, al in gen.SHORT.items():
+    for k, a in al.items():
+        m = gen.API[a["method"]]
+        rest = [f for f in m["fields"] if f["d"] is None and f["name"] not in a["fill"]]
+        call = ", ".join(f'arg<{gen.ty(f["t"], m["name"])}>(args, "{f["name"]}")?' for f in rest)
+        o += f'        "{owner}.{k}" => shown(bot, std.json.decode<aiogram.types.{owner}>(text)?.{gen.ident(k)}({call}){"?" if a["code"] and gen.guards(a["code"]) else ""})?,\n'
+o += '        _ => "unknown shortcut",\n    }\n}\n'
 open(os.path.join(H, "..", "diffhost", "src", "tables.blood"), "w").write(o)
