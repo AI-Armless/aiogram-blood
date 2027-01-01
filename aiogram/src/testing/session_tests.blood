@@ -168,6 +168,21 @@ test "what a test holds stays apart from the world" {
     }
 }
 
+test "an ephemeral message's own shortcuts" {
+    let s = scene()?
+    let alice = s.alice
+    let team = s.team
+    provide { std.sys.Clock.Fixed, Env.Of(move s.e), Conditions.None, Session.Fake, Clock.OfWorld } {
+        let sent = s.bot.send_message(chat_id: id(team), text: "only you", ephemeral_message_parameters: secretly(alice))?
+        aiogram.methods.EditEphemeralMessageText.emit(aiogram.methods.EditEphemeralMessageText { text: .Some("via shortcut"), ..sent.edit_ephemeral_text()? }, s.bot)?
+        let seen = ""
+        Env.with { e => for c in e.world.chats { if c.id == team { seen = std.text.join([(match m.text { .Some(t) => t.clone(), .None => "-" }) for m in c.ephemeral_messages(alice)], "|") } } }
+        assert seen == "via shortcut"
+        aiogram.methods.DeleteEphemeralMessage.emit(sent.delete_ephemeral()?, s.bot)?
+        Env.with { e => for c in e.world.chats { if c.id == team { assert c.ephemeral_messages(alice).is_empty() } } }
+    }
+}
+
 test "a long chain of replies" {
     let s = scene()?
     provide { std.sys.Clock.Fixed, Env.Of(move s.e), Conditions.None, Session.Fake, Clock.OfWorld } {
