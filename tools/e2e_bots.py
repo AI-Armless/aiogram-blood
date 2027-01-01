@@ -190,7 +190,7 @@ TALKS = {
         refuse=lambda token, m, f: (401, "Unauthorized") if token == "66:BAD" else None),
     "scene": Talk("scene.py", [*map(text, ("hi", "/demo")), button("start"), text("🔙 back"), text("DEMO"), text("🔙 Back"), text("demo"), text("Ann <i>"), text("hmm"), text("/demo"), text("🔙 Back"), text("Ann"), text("yes"), text("🔙 Back"), text("YES"), text("Rust & co"),
         text("demo"), text("Bob"), text("No"), text("demo"), text("❌ cancel"), text("demo"), text("Bob"), text("yes"), text("PYTHON"), button("other"), text("demo"), button("start"), text("❌ Cancel"),
-        button("start", message={"message_id": 8, "date": 0, "chat": CHAT}), text("x")], 57),
+        button("start", message={"message_id": 8, "date": 0, "chat": CHAT}), text("x"), text("yes"), text("Go"), text("demo"), text("🔙 Back")], 63),
     "quiz_scene": Talk("quiz_scene.py", [text("hi"), text("/start"), *quiz("Paris", "Madrid", "Berlin", "London", "Rome"), text("hi"), *quiz("🔙 Back"), *quiz("Paris", "🔙 Back", "London", "Paris"), PHOTO, text("<b>"), text("🚫 Exit"),
         *quiz("Madrid"), text("/quiz"), text("Paris"), text("/start"), text("/start"), *quiz("🚫 Exit")], 36),
     "echo_bot_webhook": Talk("echo_bot_webhook.py", [*WEBHOOK, *refused_webhook("/webhook"), Post(text("/start"), secret="my-secret")], 28, port=8080),
