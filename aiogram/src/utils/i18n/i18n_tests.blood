@@ -293,3 +293,31 @@ test "locales are those of Babel" {
     assert parsed("en_US.UTF-8", "_") == "en_US/US" && parsed("de_DE@euro", "_") == "de_DE@euro/DE" && parsed("C", "_") == "en_US_POSIX/US"
     assert parsed("", "_").starts_with("!Empty locale identifier value: ''")
 }
+
+/// Python's subclass with a `gettext` of its own.
+layer Current.Loud(i18n: I18n): Current {
+    fn i18n() -> I18n { i18n.clone() }
+    fn translate(singular: str, options: TextOptions) -> str { i18n.gettext(singular, options).upper() }
+}
+priv fn said() -> str needs { Current } { "${get_i18n().current_locale} ${gettext("test")} ${lazy_gettext("test").now()}" }
+priv fn said_and_failed() -> str needs { Current } fails { aiogram.Error } { fail aiogram.raised("RuntimeError", "handler failed: ${said()}") }
+
+test "contexts nest and the outer one comes back" {
+    provide { std.sys.MemFs } {
+        let i = standard("/locales")?
+        provide { Current.Of(i) } {
+            assert said() == "en test test"
+            provide { Current.In(i, "uk") } {
+                assert said() == "uk тест тест" && gettext("test", locale: .Some("en")) == "test"
+                provide { Current.Loud(i) } {
+                    assert said() == "en TEST TEST"
+                    provide { Current.Of(i) } { assert said() == "en test test" }
+                    assert said() == "en TEST TEST"
+                    assert (try said_and_failed()) is .Err(e) && e.to_text() == "handler failed: en TEST TEST"
+                }
+                assert said() == "uk тест тест"
+            }
+            assert said() == "en test test"
+        }
+    }
+}

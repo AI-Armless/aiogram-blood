@@ -87,7 +87,8 @@ pub fn I18n.use_locale<R>(mut i: I18n, locale: str, body: (mut I18n) -> R) -> R 
 /// Name in `ctx.data` of the locale chosen for the update.
 pub const CONTEXT_LOCALE: str = "aiogram_ctx_locale"
 
-/// The locale a middleware chose for this update. Fails when none has run.
+/// The locale a middleware chose for this update. With [[Current.In]] the functions called from a handler can
+/// use [[gettext]] without the context. Fails when none has run.
 pub fn current_locale(ctx: aiogram.Context) -> str fails { aiogram.Error } {
     ctx.get<str>(CONTEXT_LOCALE) ?? fail .Raised { class: "LookupError", message: "I18n context is not set" }
 }
@@ -111,3 +112,5 @@ priv fn LazyText.options(l: LazyText) -> TextOptions { TextOptions { plural: l.p
 pub fn LazyText.text(l: LazyText, i18n: I18n) -> str { i18n.gettext(l.singular, l.options()) }
 /// The translation into the locale of the update.
 pub fn LazyText.text_in(l: LazyText, i18n: I18n, ctx: aiogram.Context) -> str fails { aiogram.Error } { i18n.gettext_in(ctx, l.singular, l.options())? }
+/// The translation by the [[I18n]] in use, see [[Current]].
+pub fn LazyText.now(l: LazyText) -> str needs { Current } { Current.translate(l.singular, l.options()) }
