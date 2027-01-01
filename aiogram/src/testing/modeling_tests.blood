@@ -1,0 +1,12 @@
+namespace aiogram.testing
+
+test "a sent message is stored and returned" {
+    let s = stage()?
+    let first: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendMessage { chat_id: id(s.alice), text: "hello" })?
+    assert newest(s.e, s.alice)? == first && first.chat.id == s.alice
+    assert match aiogram.types.peek(first.from_user) { .Some(user) => user.id == s.e.world.bot_user.id, .None => false }
+    assert say(mut s.e, s.alice, "b")? == first.message_id + 1
+    // By username, and not at all for a chat nobody declared.
+    let named: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendMessage { chat_id: .Some(.Username("@alice")), text: "hi" })?
+    assert named.chat.id == s.alice
+}

@@ -1,0 +1,186 @@
+/// What messages store of the content they were sent with, and the edits of media.
+namespace aiogram.testing
+
+test "every kind of send gives a typed message" {
+    let s = stage()?
+    let chat = id(s.alice)
+    let media = aiogram.types.InputFileUnion.Str("file-id")
+    let rich = aiogram.types.InputRichMessage { blocks: .Some([.Paragraph(aiogram.types.InputRichBlockParagraph { text: .Text("hi") })]) }
+    let list = aiogram.types.InputChecklist { title: "Groceries", tasks: [aiogram.types.InputChecklistTask { id: 1, text: "Milk" }] }
+    let sent: Vec<aiogram.types.Message> = [
+        ask(mut s.e, aiogram.methods.SendPhoto { chat_id: chat.clone(), photo: media.clone() })?, ask(mut s.e, aiogram.methods.SendAudio { chat_id: chat.clone(), audio: media.clone() })?,
+        ask(mut s.e, aiogram.methods.SendDocument { chat_id: chat.clone(), document: media.clone() })?, ask(mut s.e, aiogram.methods.SendVideo { chat_id: chat.clone(), video: media.clone() })?,
+        ask(mut s.e, aiogram.methods.SendAnimation { chat_id: chat.clone(), animation: media.clone() })?, ask(mut s.e, aiogram.methods.SendVoice { chat_id: chat.clone(), voice: media.clone() })?,
+        ask(mut s.e, aiogram.methods.SendVideoNote { chat_id: chat.clone(), video_note: media.clone() })?, ask(mut s.e, aiogram.methods.SendSticker { chat_id: chat.clone(), sticker: media.clone() })?,
+        ask(mut s.e, aiogram.methods.SendDice { chat_id: .Id(s.alice) })?, ask(mut s.e, aiogram.methods.SendLocation { chat_id: chat.clone(), latitude: 1.0, longitude: 2.0 })?,
+        ask(mut s.e, aiogram.methods.SendVenue { chat_id: chat.clone(), latitude: 55.75, longitude: 37.62, title: "Square", address: "Centre" })?,
+        ask(mut s.e, aiogram.methods.SendContact { chat_id: chat.clone(), phone_number: "+100", first_name: "Alice" })?,
+        ask(mut s.e, aiogram.methods.SendInvoice { chat_id: .Id(s.alice), title: "Sub", description: "A subscription", payload: "sub-1", currency: "XTR", prices: [aiogram.types.LabeledPrice { label: "a", amount: 30 }, aiogram.types.LabeledPrice { label: "b", amount: 20 }] })?,
+        ask(mut s.e, aiogram.methods.SendGame { chat_id: .Id(s.alice), game_short_name: "tetris" })?, ask(mut s.e, aiogram.methods.SendPaidMedia { chat_id: .Id(s.alice), star_count: 25, media: [.Photo(aiogram.types.InputPaidMediaPhoto { media: media.clone() })] })?,
+        ask(mut s.e, aiogram.methods.SendChecklist { business_connection_id: s.connection.clone(), chat_id: .Id(s.alice), checklist: move list })?,
+        ask(mut s.e, aiogram.methods.SendLivePhoto { chat_id: chat.clone(), live_photo: media.clone(), photo: media.clone() })?, ask(mut s.e, aiogram.methods.SendRichMessage { chat_id: chat.clone(), rich_message: move rich })?,
+    ]
+    let kinds: [str; 18] = ["photo", "audio", "document", "video", "animation", "voice", "video_note", "sticker", "dice", "location", "venue", "contact", "invoice", "game", "paid_media", "checklist", "live_photo", "rich_message"]
+    for i in 0..kinds.len() {
+        assert content_kind(sent[i]) == kinds[i] && s.e.world.chat(s.alice)?.messages[i] == sent[i]
+        if i > 0 { assert sent[i].message_id == sent[i - 1].message_id + 1 }
+    }
+    assert match aiogram.types.peek(sent[10].venue) { .Some(v) => v.location.latitude == 55.75 && v.location.longitude == 37.62 && v.title == "Square", .None => false }
+    assert match aiogram.types.peek(sent[12].invoice) { .Some(i) => i.total_amount == 50, .None => false }
+    assert match aiogram.types.peek(sent[14].paid_media) { .Some(p) => p.star_count == 25, .None => false }
+    assert match aiogram.types.peek(sent[7].sticker) { .Some(x) => x.r#type == "regular" && !(x.is_animated && x.is_video), .None => false }
+}
+
+test "a message keeps the values it was sent with" {
+    let s = stage()?
+    let place: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendLocation { chat_id: id(s.alice), latitude: 48.85, longitude: 2.29, live_period: .Some(600), heading: .Some(90) })?
+    assert match aiogram.types.peek(place.location) { .Some(l) => l.latitude == 48.85 && l.longitude == 2.29 && l.live_period == .Some(600) && l.heading == .Some(90), .None => false }
+    let contact: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendContact { chat_id: id(s.alice), phone_number: "+10000000", first_name: "Alice", last_name: .Some("Liddell") })?
+    assert match aiogram.types.peek(contact.contact) { .Some(c) => c.phone_number == "+10000000" && c.first_name == "Alice" && c.last_name == .Some("Liddell"), .None => false }
+    let video: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendVideo { chat_id: id(s.alice), video: .Str("file-id"), width: .Some(1920), height: .Some(1080), duration: .Some(42), cover: .Some(.Str("cover-id")) })?
+    // `sendVideo.cover` is a file id and `Video.cover` a list of sizes.
+    assert match aiogram.types.peek(video.video) { .Some(v) => v.file_id == "file-id" && v.width == 1920 && v.height == 1080 && v.duration == 42 && v.cover is .None, .None => false }
+    let shown: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendPhoto { chat_id: id(s.alice), photo: .Str("photo"), caption: .Some("c"), has_spoiler: .Some(true), show_caption_above_media: .Value(true) })?
+    assert shown.has_media_spoiler == .Some(true) && shown.show_caption_above_media == .Some(true)
+}
+
+test "a dice is a dice" {
+    let s = stage()?
+    for face in [("🎲", 6i64), ("🎯", 6), ("🎳", 6), ("🏀", 5), ("⚽", 5), ("🎰", 64)] {
+        for last in 0..130i64 {
+            s.e.world.last_update_id = last
+            let sent: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendDice { chat_id: .Id(s.alice), emoji: .Some(face.0.clone()) })?
+            assert match aiogram.types.peek(sent.dice) { .Some(d) => d.emoji == face.0 && d.value >= 1 && d.value <= face.1, .None => false }
+        }
+    }
+    let plain: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendDice { chat_id: .Id(s.alice) })?
+    assert match aiogram.types.peek(plain.dice) { .Some(d) => d.emoji == "🎲", .None => false }
+}
+
+// -- files
+
+priv fn file_id_of(m: aiogram.types.Message) -> str { match aiogram.types.peek(m.document) { .Some(d) => d.file_id.clone(), .None => "" } }
+
+test "uploads stay apart and a passed id is the stored one" {
+    let s = stage()?
+    let first: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendDocument { chat_id: id(s.alice), document: .File(upload_of("first")) })?
+    let second: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendDocument { chat_id: id(s.alice), document: .File(upload_of("second")) })?
+    assert file_id_of(first) != file_id_of(second)
+    assert s.e.world.files.contents.get_cloned(file_id_of(first)) == .Some(std.bytes.of_str("first")) && s.e.world.files.contents.get_cloned(file_id_of(second)) == .Some(std.bytes.of_str("second"))
+    let known: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendDocument { chat_id: id(s.alice), document: .Str("known-id") })?
+    assert file_id_of(known) == "known-id"
+    // A URL is no file id, and a file of the disk isn't read.
+    let remote: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendDocument { chat_id: id(s.alice), document: .Str("https://example.com/a") })?
+    let local: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendDocument { chat_id: id(s.alice), document: .File(.Fs(aiogram.types.FSInputFile { path: "/nowhere" })) })?
+    assert file_id_of(remote).starts_with("file-") && file_id_of(local).starts_with("file-") && s.e.world.files.contents.len() == 2
+}
+
+test "getFile echoes the id as the path" {
+    let b = Blueprint.new()
+    b.add_file("report", std.bytes.of_str("0123456789"))
+    let e = environment(mut b)?
+    let file: aiogram.types.File = ask(mut e, aiogram.methods.GetFile { file_id: "report" })?
+    assert file.file_id == "report" && file.file_path == .Some("report") && file.file_size == .Some(10) && file.file_unique_id == "report-unique"
+    // A bot often asks for the size or the path only, so an id without content doesn't fail here.
+    let missing: aiogram.types.File = ask(mut e, aiogram.methods.GetFile { file_id: "file-7" })?
+    assert missing.file_id == "file-7" && missing.file_size is .None && missing.file_unique_id == "unique-7"
+}
+
+test "invoice links are unique" {
+    let s = stage()?
+    let links: Vec<str> = []
+    for payload in ["sub-1", "sub-2"] {
+        links.push(ask(mut s.e, aiogram.methods.CreateInvoiceLink { title: "Sub", description: "A subscription", payload: payload.clone(), currency: "XTR", prices: [aiogram.types.LabeledPrice { label: "Month", amount: 100 }] })?)
+    }
+    assert links[0] != links[1] && links[0].starts_with("https://t.me/")
+}
+
+// -- albums
+
+priv fn album(chat: i64, move media: Vec<aiogram.types.MediaUnion>) -> aiogram.methods.SendMediaGroup { aiogram.methods.SendMediaGroup { chat_id: .Id(chat), media: move media } }
+
+test "an album keeps each item's media and caption" {
+    let s = stage()?
+    let sent: Vec<aiogram.types.Message> = ask(mut s.e, album(s.alice, [
+        .Photo(aiogram.types.InputMediaPhoto { caption_entities: .Some([bold(0, 3)]), ..photo_media("first", .Some("One")) }),
+        .Photo(aiogram.types.InputMediaPhoto { has_spoiler: .Some(true), ..photo_media("second", .Some("Two")) }),
+    ]))?
+    assert s.e.world.chat(s.alice)?.messages == sent && sent.len() == 2
+    assert (sent[0].photo ?? [])[0].file_id == "first" && (sent[1].photo ?? [])[0].file_id == "second" && sent[0].caption == .Some("One") && sent[1].caption == .Some("Two")
+    assert sent[0].caption_entities == .Some([bold(0, 3)]) && sent[0].has_media_spoiler is .None && sent[1].has_media_spoiler == .Some(true)
+    assert sent[0].media_group_id is .Some(_) && sent[0].media_group_id == sent[1].media_group_id
+}
+
+test "an album that isn't one is refused and leaves nothing" {
+    let s = stage()?
+    let document = aiogram.types.InputMediaDocument { media: .Str("document") }
+    assert refusal(mut s.e, album(s.alice, [.Photo(photo_media("photo")), .Document(move document)]))? == "MEDIA_GROUP_MIXED"
+    for size in [1u64, 11] { assert refusal(mut s.e, album(s.alice, [.Photo(photo_media("p$i")) for i in 0..size]))? == "MEDIA_GROUP_SIZE" }
+    let upload = aiogram.types.InputMediaPhoto { media: .File(upload_of("a")) }
+    let unanswered = aiogram.methods.SendMediaGroup { reply_parameters: replying(999), ..album(s.alice, [.Photo(upload.clone()), .Photo(upload.clone())]) }
+    assert refusal(mut s.e, move unanswered)? == "MESSAGE_TO_BE_REPLIED_NOT_FOUND"
+    assert count(s.e, s.alice)? == 0 && s.e.world.files.contents.is_empty() && s.e.world.files.last_number == 0
+}
+
+// -- editing media
+
+priv fn new_media(chat: i64, message_id: i64, move media: aiogram.types.InputMediaUnion) -> aiogram.methods.EditMessageMedia { aiogram.methods.EditMessageMedia { chat_id: id(chat), message_id: .Some(message_id), media: move media } }
+
+test "new media takes the place of what was there" {
+    let s = stage()?
+    let photo: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendPhoto { chat_id: id(s.alice), photo: .Str("first"), caption: .Some("c"), has_spoiler: .Some(true), show_caption_above_media: .Value(true), reply_markup: markup("old") })?
+    let video = aiogram.types.InputMediaVideo { media: .Str("second"), caption: .Some("a video now") }
+    let edited: aiogram.types.Message = ask(mut s.e, new_media(s.alice, photo.message_id, .Video(move video)))?
+    assert edited.video is .Some(_) && edited.photo is .None && edited.caption == .Some("a video now") && count(s.e, s.alice)? == 1
+    // Its own presentation or none, and the keyboard stays unless the request brings one.
+    assert edited.has_media_spoiler is .None && edited.show_caption_above_media is .None && edited.reply_markup == inline_markup("old")
+    let replaced: aiogram.types.Message = ask(mut s.e, aiogram.methods.EditMessageMedia { reply_markup: inline_markup("new"), ..new_media(s.alice, photo.message_id, .Photo(photo_media("b"))) })?
+    assert replaced.reply_markup == inline_markup("new") && (replaced.photo ?? [])[0].file_id == "b"
+
+    let text = say(mut s.e, s.alice, "t")?
+    let illustrated: aiogram.types.Message = ask(mut s.e, new_media(s.alice, text, .Photo(photo_media("photo"))))?
+    assert illustrated.text is .None && (illustrated.photo ?? [])[0].file_id == "photo"
+}
+
+test "an album item keeps its album's kind" {
+    let s = stage()?
+    let photos: Vec<aiogram.types.Message> = ask(mut s.e, album(s.alice, [.Photo(photo_media("one")), .Photo(photo_media("two"))]))?
+    let document = aiogram.types.InputMediaUnion.Document(aiogram.types.InputMediaDocument { media: .Str("document") })
+    assert refusal(mut s.e, new_media(s.alice, photos[0].message_id, document.clone()))? == "ALBUM_ITEM_EDIT(live_photo, photo, video)"
+    let edited: aiogram.types.Message = ask(mut s.e, new_media(s.alice, photos[0].message_id, .Video(aiogram.types.InputMediaVideo { media: .Str("video") })))?
+    assert edited.video is .Some(_)
+    let papers: Vec<aiogram.types.Message> = ask(mut s.e, album(s.alice, [.Document(aiogram.types.InputMediaDocument { media: .Str("a") }), .Document(aiogram.types.InputMediaDocument { media: .Str("b") })]))?
+    assert refusal(mut s.e, new_media(s.alice, papers[0].message_id, .Photo(photo_media("x"))))? == "ALBUM_ITEM_EDIT(document)" && refusal(mut s.e, new_media(s.alice, papers[0].message_id, move document))? == ""
+}
+
+// -- live locations and checklists
+
+test "a live location moves until it stops" {
+    let s = stage()?
+    let sent: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendLocation { chat_id: id(s.alice), latitude: 1.0, longitude: 2.0, live_period: .Some(600) })?
+    let moving = aiogram.methods.EditMessageLiveLocation { chat_id: id(s.alice), message_id: .Some(sent.message_id), latitude: 9.5, longitude: 8.5 }
+    let moved: aiogram.types.Message = ask(mut s.e, moving.clone())?
+    // Leaving the period out keeps the location live.
+    assert match aiogram.types.peek(moved.location) { .Some(l) => l.latitude == 9.5 && l.longitude == 8.5 && l.live_period == .Some(600), .None => false }
+    assert count(s.e, s.alice)? == 1
+    let stopped: aiogram.types.Message = ask(mut s.e, aiogram.methods.StopMessageLiveLocation { chat_id: id(s.alice), message_id: .Some(sent.message_id) })?
+    assert stopped.message_id == sent.message_id && (match aiogram.types.peek(stopped.location) { .Some(l) => l.latitude == 9.5 && l.live_period is .None, .None => false })
+    assert refusal(mut s.e, move moving)? == "MESSAGE_CANT_BE_EDITED"
+}
+
+priv fn groceries(title: str, tasks: [str]) -> aiogram.types.InputChecklist {
+    aiogram.types.InputChecklist { title: title.clone(), tasks: [aiogram.types.InputChecklistTask { id: i.to_i64() + 1, text: tasks[i].clone() } for i in 0..tasks.len()], others_can_add_tasks: .Some(true) }
+}
+test "a checklist keeps its content and only a checklist takes a checklist edit" {
+    let s = stage()?
+    let sent: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendChecklist { business_connection_id: s.connection.clone(), chat_id: .Id(s.alice), checklist: groceries("Groceries", ["Milk", "Eggs"]) })?
+    assert match aiogram.types.peek(sent.checklist) { .Some(c) => c.title == "Groceries" && c.tasks.len() == 2 && c.tasks[0].text == "Milk" && c.tasks[1].text == "Eggs" && c.tasks[1].id == 2 && c.others_can_add_tasks == .Some(true), .None => false }
+    let edit = aiogram.methods.EditMessageChecklist { business_connection_id: s.connection.clone(), chat_id: .Id(s.alice), message_id: sent.message_id, checklist: groceries("Chores", ["Dishes"]) }
+    let edited: aiogram.types.Message = ask(mut s.e, edit.clone())?
+    assert match aiogram.types.peek(edited.checklist) { .Some(c) => c.title == "Chores" && c.tasks.len() == 1, .None => false }
+    let plain: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendMessage { business_connection_id: .Some(s.connection.clone()), chat_id: id(s.alice), text: "plain" })?
+    assert refusal(mut s.e, aiogram.methods.EditMessageChecklist { message_id: plain.message_id, ..edit.clone() })? == "NO_CONTENT_TO_EDIT(checklist)"
+    assert newest(s.e, s.alice)?.checklist is .None && newest(s.e, s.alice)?.text == .Some("plain")
+    run(mut s.e, aiogram.methods.DeleteMessage { chat_id: .Id(s.alice), message_id: sent.message_id })?
+    assert refusal(mut s.e, move edit)? == "MESSAGE_TO_EDIT_NOT_FOUND"
+}
