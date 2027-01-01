@@ -285,8 +285,9 @@ priv fn has_any(v: std.json.Value, names: [str]) -> bool {
     false
 }
 
-/// How long ago a message was sent, by the world's clock.
-priv fn age_of(w: World, m: aiogram.types.Message) -> std.time.Duration { std.time.between(moment(m.date), w.now) }
+/// How many seconds ago a message was sent, by the world's clock. Both ends are dates of the Bot API,
+/// rounded alike, so a clock between two seconds doesn't make a message a second older or younger.
+priv fn age_of(w: World, m: aiogram.types.Message) -> i64 { w.next_date().unix - m.date.unix }
 
 // -- dates
 

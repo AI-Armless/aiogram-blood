@@ -5,6 +5,7 @@ recorded call and the whole world are compared.
 usage: diff_modeling.py gen                          writes diff_modeling/src/methods.blood
        diff_modeling.py [LIVES] [SEED] [CALLS]       CALLS: calls in one life (default 60)
   ONLY=a,b   call only these methods     SHOW=n  show n differences     TABLE=1  print the reach of every method
+  FRACTIONS=1  let the clock stand between two seconds (see PARITY.md for what differs then)
   BREAK=1    spoil one answer of the port, to prove that it is noticed
 The port's side is the workspace member `diff_modeling` (blood build diff_modeling.main -o target/diff_modeling).
 """
@@ -39,7 +40,7 @@ UTC = datetime.timezone.utc
 API = json.load(open(os.path.join(H, "api.json"))); TY = {t["name"]: t for t in API["types"]}; UN = {u["name"]: u for u in API["unions"]}; ME = {m["name"]: m for m in API["methods"]}
 MODELED = sorted(c.__name__ for c in MO.REGISTRY); CHECKED = sorted(c.__name__ for c in MO.BOT_RIGHTS if c not in MO.REGISTRY); OTHER = sorted(set(ME) - set(MODELED) - set(CHECKED))
 
-CLOCK = [0]
+CLOCK = [0]; FRACTIONS = bool(os.environ.get("FRACTIONS"))
 
 # --- JSON of Python's objects ---------------------------------------------------------------------------
 def enc(o):
@@ -83,7 +84,7 @@ def sections(env):
         profile={"commands": [[key_text(k), js(v)] for k, v in p.commands.items()], "names": texts(p.name), "descriptions": texts(p.description), "short": texts(p.short_description), "rights": js(p.default_admin_rights), "buttons": js(p.menu_buttons)},
         polls=[drop({"id": x.id, "question": x.question, "options": list(x.options), "is_anonymous": x.is_anonymous, "kind": str(x.type), "multiple": x.allows_multiple_answers, "revoting": x.allows_revoting, "members_only": x.members_only,
             "correct": x.correct_option_ids and list(x.correct_option_ids) if x.correct_option_ids != [] else [], "explanation": x.explanation, "is_closed": x.is_closed, "votes": js(x.votes), "open_period": x.open_period, "close_date": js(x.close_date), "chat_id": x.chat_id}) for x in w.polls.values()],
-        stars={"opening": w.stars.opening_balance, "transactions": js(w.stars.transactions), "charges": js(list(w.stars.charges.values()))}, gifts=js(list(w.owned_gifts.values())), sets=js(list(w.sticker_sets.values())),
+        stars={"opening": w.stars.opening_balance, "transactions": js(w.stars.transactions), "charges": js(list(w.stars.charges.values()))}, gifts=[{**js(g), "send_date": int(g.send_date.timestamp())} for g in w.owned_gifts.values()], sets=js(list(w.sticker_sets.values())),
         numbers={"now": ns(w.now), "last_update": w.last_update_id, "last_query": w.last_query_id, "last_file": w.last_file_number, "calls": len(env.calls), "due": sorted(ns(d[0]) for d in env._due),
             "pending": [[k, str(v)] for k, v in w.pending_queries.items()], "issued": [[k, ns(v)] for k, v in w.query_issued.items()], "files": [[k, v.decode()] for k, v in w.files.items()]})
     return out
@@ -527,7 +528,7 @@ def g_scene(env):
     if u not in w.users: u = 1000
     now = int(w.now.timestamp() // 1); op = {"op": k, "chat": c.id, "user": u}
     if k == "advance":
-        step = R.choice([1, 5, 10, 11, 16, 30, 61, 600, 3600, 90000, 200000]); op["n"] = step * 10**9
+        step = R.choice([1, 5, 10, 11, 16, 30, 61, 600, 3600, 90000, 200000]) + (R.choice([0.25, 0.5, 0.75, 0.999999]) if FRACTIONS and some(.5) else 0); op["n"] = round(step * 10**6) * 1000
         async def run():
             fed = []; before = env.feed
             async def feed(update, **kw): fed.append(update); return await before(update, **kw)
@@ -611,7 +612,12 @@ async def live_one(n):
         name = R.choice(ONLY) if ONLY else R.choice(MODELED) if some(.75) else R.choice([*MAKE][:22]) if some(.8) else R.choice(CHECKED) if some(.5) else R.choice(OTHER)
         rule = MO.BOT_RIGHTS.get(getattr(M, name)); aim.right = rule; before = first(aim, name) if some(.85) else None
         for name, args in ([before] if before else []) + [(name, None)]:
-            await one(name, arguments(aim, name) if args is None else args)
+            args = arguments(aim, name) if args is None else args
+            if some(.01) and any(f["name"] == "chat_id" and f["t"]["k"] == "opt" for f in ME[name]["fields"]): args.pop("chat_id", None)
+            if some(.01):  # an empty text, which the wire leaves out
+                empty = [f["wire"] for f in ME[name]["fields"] if f["wire"] in args and isinstance(args[f["wire"]], str) and not args[f["wire"]].startswith(("upload:", "remote:"))]
+                if empty: args[R.choice(empty)] = ""
+            await one(name, args)
     await env.dispose(); CACHE.clear()
     return life, want
 

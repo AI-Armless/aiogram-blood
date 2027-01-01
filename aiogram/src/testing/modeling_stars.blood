@@ -85,7 +85,8 @@ priv fn handle_send_gift(mut w: World, m: aiogram.methods.SendGift) -> bool fail
             .None => 0,
         },
     }
-    let send_date = w.next_date()
+    // A gift is shown with the second it was sent in, not the nearest one.
+    let send_date = aiogram.types.DateTime { unix: whole_second(w) }
     w.owned_gifts.push(OwnedGiftState { owned_gift_id: move owned_gift_id, gift_id: m.gift_id.clone(), owner_id, star_count: cost, send_date })
     w.spend(cost)
     true

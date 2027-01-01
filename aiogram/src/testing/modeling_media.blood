@@ -142,7 +142,7 @@ priv fn check_editable_by_bot(w: World, c: u64, m: aiogram.types.Message) fails 
 /// A business message the bot didn't send, and that has no inline keyboard, can be edited for 48
 /// hours.
 priv fn check_business_edit_window(w: World, m: aiogram.types.Message) fails { ApiRejection } {
-    if m.business_connection_id is .Some(_) && m.sender_business_bot is .None && m.reply_markup is .None && age_of(w, m) > std.time.seconds(48 * 3600) {
+    if m.business_connection_id is .Some(_) && m.sender_business_bot is .None && m.reply_markup is .None && age_of(w, m) > 48 * 3600 {
         fail rejections.MESSAGE_CANT_BE_EDITED.reject()
     }
 }
@@ -245,7 +245,7 @@ pub const LIVE_FOREVER: i64 = 0x7FFFFFFF
 priv fn live_period_of(w: World, m: aiogram.types.Message) -> i64 fails { ApiRejection } {
     let period: Option<i64> = match aiogram.types.peek(m.location) { .Some(place) => place.live_period, .None => .None }
     let .Some(current) = period else { fail rejections.MESSAGE_CANT_BE_EDITED.reject() }
-    if current != LIVE_FOREVER && age_of(w, m) >= std.time.seconds(current) { fail rejections.MESSAGE_CANT_BE_EDITED.reject() }
+    if current != LIVE_FOREVER && age_of(w, m) >= current { fail rejections.MESSAGE_CANT_BE_EDITED.reject() }
     current
 }
 priv fn handle_edit_live_location(mut e: Environment, call: aiogram.client.Request, m: aiogram.methods.EditMessageLiveLocation) -> aiogram.types.Message fails { ApiRejection, WorldLookupError, aiogram.Error } {
@@ -256,8 +256,7 @@ priv fn handle_edit_live_location(mut e: Environment, call: aiogram.client.Reque
     let live_period = m.live_period ?? current
     if m.live_period is .Some(asked) && asked != LIVE_FOREVER {
         if current != LIVE_FOREVER && asked > current + 86_400 { fail rejections.LIVE_PERIOD_EXTENDED_TOO_FAR.reject() }
-        let left = std.time.between(e.world.now, moment(aiogram.types.DateTime { unix: stored.date.unix + asked }))
-        if left > std.time.seconds(90 * 86_400) { fail rejections.LIVE_PERIOD_ENDS_TOO_LATE.reject() }
+        if asked - age_of(e.world, stored) > 90 * 86_400 { fail rejections.LIVE_PERIOD_ENDS_TOO_LATE.reject() }
     }
     let place = pairs_of(kept_fields("Location", call_object(call)))
     set_pair(mut place, "live_period", std.json.Value.from_i64(live_period))

@@ -119,7 +119,7 @@ priv fn ephemeral_receiver(w: World, call: aiogram.client.Request, c: u64) -> Op
     let receiver = match p.receiver_user_id { .Some(id) => w.user(id)?.as_user(), .None => fail WorldLookupError { message: "User None is not declared in the blueprint" } }
     if replied is .Some(id) {
         let .Some(command) = w.chats[c].find_ephemeral_command(id) else { fail rejections.MESSAGE_TO_BE_REPLIED_NOT_FOUND.reject() }
-        if age_of(w, command) > std.time.seconds(15) { fail rejections.EPHEMERAL_REPLY_WINDOW.reject() }
+        if age_of(w, command) > 15 { fail rejections.EPHEMERAL_REPLY_WINDOW.reject() }
     }
     if p.replace_callback_query_message == .Some(true) && p.callback_query_id is .Some(query) && w.ephemeral_callbacks.contains(query) {
         fail rejections.EPHEMERAL_CANT_REPLACE.reject()
@@ -472,8 +472,8 @@ priv fn handle_copy_many(mut e: Environment, m: aiogram.methods.CopyMessages) ->
 priv fn World.is_deletable(w: World, chat: u64, m: aiogram.types.Message) -> bool {
     if m.supergroup_chat_created == .Some(true) || m.channel_chat_created == .Some(true) || m.forum_topic_created is .Some(_) { return false }
     let age = age_of(w, m)
-    if age >= std.time.seconds(48 * 3600) { return false }
-    !(m.dice is .Some(_) && w.chats[chat].r#type == "private" && age <= std.time.seconds(24 * 3600))
+    if age >= 48 * 3600 { return false }
+    !(m.dice is .Some(_) && w.chats[chat].r#type == "private" && age <= 24 * 3600)
 }
 priv fn Environment.may_delete(mut e: Environment, chat: u64, m: aiogram.types.Message) -> bool { e.world.is_deletable(chat, m) && e.bot_may_delete(chat, m) }
 
