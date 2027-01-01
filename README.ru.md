@@ -1,5 +1,6 @@
 # aiogram-blood
 
+[![CI](https://github.com/AI-Armless/aiogram-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/AI-Armless/aiogram-blood/actions/workflows/ci.yml)
 [![aiogram 3.34.0](https://img.shields.io/badge/aiogram-3.34.0-2CA5E0)](https://github.com/aiogram/aiogram/tree/v3.34.0)
 [![Telegram Bot API 10.5](https://img.shields.io/badge/Telegram%20Bot%20API-10.5-2CA5E0?logo=telegram)](https://core.telegram.org/bots/api)
 [![Blood 0.0.30](https://img.shields.io/badge/Blood-0.0.30-B3001B)](https://blood-lang.org)
@@ -30,6 +31,7 @@
 - [Документация](#документация)
 - [Разработка](#разработка)
 - [Участие](#участие)
+- [Безопасность](#безопасность)
 - [Лицензия](#лицензия)
 
 ## Возможности
@@ -257,12 +259,12 @@ PYTHON=venv/bin/python EXAMPLES=../aiogram-python/examples MONGOD=/путь/к/m
 
 ## Участие
 
-Issues и pull requests приветствуются.
+Issues и pull requests приветствуются, можно на русском. Как всё настроить, проверить и сравнить с Python, написано в
+[CONTRIBUTING.md](CONTRIBUTING.md) (на английском).
 
-- Об отличии от Python сообщайте с самым коротким кодом, который показывает его на обоих языках.
-- Поведение следует aiogram 3.34.0 вместе с его странностями. Если Blood вынуждает отличаться, запишите это в [PARITY.md](PARITY.md).
-- Файлы, которые начинаются с `// Code generated`, меняются через генератор в `tools/`, а не руками.
-- Добавьте тест, запустите `blood check`, `blood test aiogram` и сверку для затронутых модулей.
+## Безопасность
+
+Об уязвимостях сообщайте закрыто, как описано в [SECURITY.md](SECURITY.md), а не в открытом issue.
 
 ## Лицензия
 

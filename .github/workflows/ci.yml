@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Check, test, build
+    # The only platform that the port is tested on.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 # v0.0.30
+        with:
+          version: 0.0.30
+          cache-packages: 'true'
+      - name: Fetch the packages in package.lock
+        run: blood pkg fetch
+      - name: Check every package
+        run: blood check --frozen
+      - name: Test
+        run: blood test aiogram --frozen
+      - name: Build the echo bot
+        run: blood build bots.echo.main -o target/echo
+      - name: A bot without a token says so and stops
+        run: |
+          code=0; BOT_TOKEN= ./target/echo 2> said.txt || code=$?
+          cat said.txt
+          test "$code" = 1 && grep -q 'Token is invalid!' said.txt
