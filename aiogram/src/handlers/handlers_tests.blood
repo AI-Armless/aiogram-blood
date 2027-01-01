@@ -1,0 +1,60 @@
+// Port of tests/test_handler.
+namespace aiogram.handlers_tests
+
+priv const USER: str = r#"{"id":42,"is_bot":false,"first_name":"Test"}"#
+priv fn event(event_type: str, body: str) -> aiogram.Context fails { aiogram.Error, std.json.Bad } {
+    let raw = "{\"update_id\":1,\"$event_type\":${body.replace("USER", USER)}}"
+    aiogram.Context { bot: aiogram.Bot.new("42:TEST")?, update: std.json.decode(raw)?, raw: std.json.Value.parse(raw)?, event_type: event_type.clone() }
+}
+priv fn sender(c: aiogram.Context) -> i64 { match c.from_user() { .Some(u) => u.id, .None => 0 } }
+
+test "message" {
+    let body = r#"{"message_id":42,"date":1,"text":"test","chat":{"id":43,"type":"private"},"from":USER}"#
+    for event_type in ["message", "edited_message", "channel_post", "edited_channel_post", "business_message", "edited_business_message", "guest_message"] {
+        let c = event(event_type, body)?
+        assert sender(c) == 42 && c.chat()?.id == 43 && c.message()?.text == .Some("test")
+    }
+    let post = event("channel_post", r#"{"message_id":42,"date":1,"chat":{"id":43,"type":"channel"}}"#)?
+    assert post.from_user() is .None
+}
+test "callback query" {
+    let c = event("callback_query", r#"{"id":"chosen","from":USER,"data":"test","chat_instance":"test"}"#)?
+    assert sender(c) == 42 && c.callback_data()? is .Some(d) && d == "test"
+    assert c.callback_message()? is .None && (try c.chat()) is .Err(.Misuse { .. })
+    let m = event("callback_query", r#"{"id":"1","from":USER,"chat_instance":"test","message":{"message_id":7,"date":0,"chat":{"id":1,"type":"private"}}}"#)?
+    assert m.callback_data()? is .None && m.callback_message()? is .Some(_)
+}
+test "inline query and chosen result" {
+    let c = event("inline_query", r#"{"id":"query","from":USER,"query":"query","offset":"0"}"#)?
+    assert sender(c) == 42 && c.query()? == "query"
+    let r = event("chosen_inline_result", r#"{"result_id":"chosen","from":USER,"query":"test"}"#)?
+    assert sender(r) == 42 && r.query()? == "test"
+    assert (try r.callback_data()) is .Err(.Misuse { message }) && message == "the event is `chosen_inline_result`, not a CallbackQuery"
+}
+test "chat member" {
+    let body = r#"{"chat":{"id":43,"type":"private"},"from":USER,"date":1,"old_chat_member":{"status":"member","user":USER},"new_chat_member":{"status":"member","user":USER}}"#
+    for event_type in ["my_chat_member", "chat_member"] {
+        let c = event(event_type, body)?
+        assert sender(c) == 42 && c.chat()?.id == 43
+    }
+}
+test "payments" {
+    let c = event("pre_checkout_query", r#"{"id":"query","from":USER,"currency":"BTC","total_amount":7,"invoice_payload":"payload"}"#)?
+    assert sender(c) == 42
+    let address = r#"{"country_code":"c","state":"s","city":"c","street_line1":"1","street_line2":"2","post_code":"p"}"#
+    let s = event("shipping_query", "{\"id\":\"query\",\"from\":USER,\"invoice_payload\":\"payload\",\"shipping_address\":$address}")?
+    assert sender(s) == 42
+}
+test "poll" {
+    let c = event("poll", r#"{"id":"query","question":"Q?","options":[{"persistent_id":"1","text":"A1","voter_count":1}],"is_closed":true,"is_anonymous":false,"type":"quiz","allows_multiple_answers":false,"allows_revoting":false,"members_only":false,"total_voter_count":0,"correct_option_id":0}"#)?
+    assert c.question()? == "Q?" && c.options()?.len() == 1 && c.options()?[0].text == "A1" && c.from_user() is .None
+}
+test "error" {
+    let c = event("message", r#"{"message_id":42,"date":1,"chat":{"id":43,"type":"private"}}"#)?
+    assert (try c.exception_name()) is .Err(.Misuse { .. })
+    c.event_type = "error"
+    c.error = .Some(aiogram.types.Ref.new(aiogram.Error.Raised { class: "KeyError", message: "'kaboom'" }))
+    assert c.exception_name()? == "KeyError" && c.exception_message()? == "'kaboom'"
+    c.error = .Some(aiogram.types.Ref.new(aiogram.Error.Api(aiogram.ApiError { kind: .BadRequest, method: "sendMessage", message: "no" })))
+    assert c.exception_name()? == "TelegramBadRequest" && c.exception_message()? == "Telegram server says - no"
+}
