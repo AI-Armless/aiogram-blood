@@ -15,16 +15,25 @@ pub struct BotTestEnvironment {
     priv scope: Option<u64> = .None,
 }
 
-/// Every layer a test needs beside its clock and its own [[aiogram.App]].
+/// Every layer a test needs beside its clock and its own [[aiogram.App]]:
+/// `provide { std.sys.Clock.Test, aiogram.testing.FakeTelegram, App.MyBot } { .. }`.
 ///
 /// Python's environment always keeps states in memory, and so does this; the events aren't isolated
 /// and nothing is logged. To bring your own storage, isolation or log, list the layers yourself:
-/// `provide { .., FakeTelegram.Parts, MyStorage, MyIsolation, MyLog, App.MyBot }`.
-pub layer FakeTelegram = { FakeTelegram.Parts, aiogram.fsm.Storage.Memory, aiogram.fsm.EventIsolation.Disabled, std.Log.Null }
-/// What of [[FakeTelegram]] is the toolkit's own.
-pub layer FakeTelegram.Parts = {
-    Env.Fresh, Conditions.None, Session.Fake, Clock.OfWorld, App.Recorded, UnderTest.Real, std.sys.SystemStdio,
+/// `provide { .., std.sys.SystemStdio, FakeTelegram.Parts, MyStorage, MyIsolation, MyLog, App.MyBot }`.
+pub layer FakeTelegram = { std.sys.SystemStdio, FakeTelegram.Parts, FakeTelegram.Plain }
+/// [[FakeTelegram]] for a program with tasks of its own, in simulated time: a timer of an hour ends at
+/// once, and every run takes the same steps in the same order. It brings the clock and the tasks:
+/// `provide { aiogram.testing.FakeTelegram.Simulated, App.MyBot } { .. }`.
+///
+/// A simulated test has no stderr, so what the toolkit would explain there is lost; the error itself
+/// has the same text.
+pub layer FakeTelegram.Simulated = {
+    std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Stdio.Null, FakeTelegram.Parts, FakeTelegram.Plain,
 }
+/// What of [[FakeTelegram]] is the toolkit's own. It explains on `std.sys.Stdio` what a test did wrong.
+pub layer FakeTelegram.Parts = { Env.Fresh, Conditions.None, Session.Fake, Clock.OfWorld, App.Recorded, UnderTest.Real }
+priv layer FakeTelegram.Plain = { aiogram.fsm.Storage.Memory, aiogram.fsm.EventIsolation.Disabled, std.Log.Null }
 
 /// How a test environment starts.
 pub struct BuildOptions {
@@ -165,6 +174,19 @@ pub fn BotTestEnvironment.community(_env: BotTestEnvironment, community_id: i64)
     ready(move made)?
 }
 priv fn community_copy(e: Environment, id: i64) -> CommunityState fails { aiogram.Error } { e.world.communities[found(try e.world.community_at(id))?].clone() }
+/// A copy of someone's membership in a chat: `env.member(team, bob)?.status == "restricted"`. Whoever
+/// was never in the chat has the status `left`.
+pub fn BotTestEnvironment.member(_env: BotTestEnvironment, chat_id: i64, user_id: i64) -> MemberState needs { Env } fails { aiogram.Error } {
+    let made: Option<Result<MemberState, aiogram.Error>> = .None
+    Env.with { e => made = .Some(try member_copy(mut e, chat_id, user_id)) }
+    ready(move made)?
+}
+priv fn member_copy(mut e: Environment, chat_id: i64, user_id: i64) -> MemberState fails { aiogram.Error } {
+    let c = open_chat(mut e, chat_id)?
+    if user_id != e.world.bot_user.id && e.world.find_user_at(user_id) is .None { fail setup_gap("User $user_id is not declared in the blueprint") }
+    let m = e.world.member_at(c, user_id)
+    e.world.chats[c].members[m].clone()
+}
 /// The newest message of a chat, a private one being named by its user's id.
 pub fn BotTestEnvironment.last_message(env: BotTestEnvironment, chat_id: i64) -> aiogram.types.Message needs { Env } fails { aiogram.Error } {
     let chat = env.chat(chat_id)?
