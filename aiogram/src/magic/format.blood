@@ -190,6 +190,7 @@ priv fn digits_of(n: i64, base: u64, upper: bool) -> str {
 priv fn format_int(n: i64, spec: str, type_name: str = "int") -> str fails { Raised } {
     let f = parse_spec(spec, type_name)?
     if f.kind is "e" | "E" | "f" | "F" | "g" | "G" | "%" { return format_float_spec(n.to_f64(), f) }
+    if !(f.kind is "" | "b" | "c" | "d" | "o" | "x" | "X" | "n") { fail unknown_code(f.kind, type_name) }
     if f.precision is .Some(_) { fail value_error("Precision not allowed in integer format specifier") }
     if f.no_negative_zero { fail value_error("Negative zero coercion (z) not allowed in format specifier for integer") }
     if f.kind == "c" {

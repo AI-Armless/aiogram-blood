@@ -8,19 +8,25 @@ One section per module: what maps to what, and every difference. Filled in by wh
 - `extra="allow"`: unknown fields of an update stay available in `ctx.raw`, but typed objects don't keep them.
 - Enum members are constants (`aiogram.enums.ParseMode.HTML`) because the models store plain values (`use_enum_values`).
 - `attach://` names are `file0`, `file1`, ... instead of random tokens.
-- Reading is stricter than pydantic's lax mode (`tools/diff_invalid.py`): an integer field refuses `"5"`, `2.0` and `true`, a float field
-  refuses `"5"` and `true`, a date must be an integer. Telegram sends none of these. Everything else Python refuses is refused, with one exception:
-  an object decoded on its own (not through its union) isn't checked for the constant value of its `type`/`status`/`source` field.
-- Python keeps unknown fields of an object nested in a request (`model_extra`) and sends them; here a request can only hold known fields.
+- Updates, answers of Telegram and Web App data are read as pydantic reads them, with its conversions (`"5"`, `2.0`, `true` for an integer, dates as
+  text, ...) and its error texts: the strict decoder comes first, and what it refuses goes through `types.validate` (table made by `tools/gen_validate.py`).
+  For JSON of your own that is `types.model_validate<Message>("Message", json)?`; `std.json.decode<Message>` alone is strict. `tools/diff_invalid.py`
+  compares converted objects and whole error texts. Refused although Python takes them: integers beyond 64 bits, `NaN` and infinities, and durations
+  where a date or a delay may stand. Only `model_validate` checks the constant `type`/`status`/`source` field of an object that is read on its own;
+  inside an update this concerns `refunded_payment.currency` alone.
+- Python's request models take and send fields they don't know. Here `bot.build_request(..)?` gives the request, `fields.push(("new_field", v))` adds to it and
+  `bot.send_request<R>(request)?` sends it; a method that is newer than this version goes the same way, with `std.json.Value` as `R` if it has no type yet.
 
 ## client (session, server, defaults, downloads, proxies, errors)
 - `AiohttpSession` is `Session.Http` over the first-party HTTP client. `tools/diff_wire.py` makes the same calls from Python and from the port
-  against one local server: forms, multipart parts, file bytes and error texts are equal, directly and through SOCKS4a, SOCKS5 (with and
+  against one local server: forms, multipart parts, file bytes, classes and texts of errors are equal, directly and through SOCKS4a, SOCKS5 (with and
   without login), HTTP CONNECT and a chain of two proxies. TLS was tried against api.telegram.org with the AWS-LC backend.
 - Uploads are built in memory (Python streams them): the HTTP client of Blood 0.0.30 takes only a whole request body. Downloads are streamed.
 - Request middlewares see the prepared request (method name, fields, files), not the typed method object.
 - `BaseSession(json_loads, json_dumps)` has no counterpart: the JSON codec is fixed. `limit` is `ClientReactorConfig.max_conns_per_host`.
-- `TelegramNetworkError.original` is the text of the error, without the token. Error class names of aiohttp appear only in `ClientResponseError`.
+- Errors: `e.class_name()`, `e.to_text()` and `e.is_a("TelegramAPIError")` are `type(e).__name__`, `str(e)` and `isinstance`. An API error also has `label()`, `kind.url()` and the `fields` of
+  its request. What aiohttp raises is `.Raised` with the class `ClientResponseError`, `ClientError` or `TimeoutError`. When a file can't be read during an
+  upload, Python's `TelegramNetworkError` shows objects of aiohttp (`Connection<ConnectionKey(host=..)>`) behind its first words, and the port the reason.
 - Proxy credentials are sent as UTF-8 (Python: Latin-1), which differs only for non-ASCII logins.
 - `Bot.me()` can't cache by itself because a `Bot` is an immutable value: `Bot.connected` makes the one `getMe` and keeps it; the dispatcher does this.
 - `async with Bot(...)`, `Bot.context()`, `auto_close`: connections belong to the layer and are closed when its `provide` block ends.
@@ -34,7 +40,8 @@ One section per module: what maps to what, and every difference. Filled in by wh
 | `m.html_text`, `m.md_text`, `entity.extract_from(text)` | functions that can fail: `m.html_text()?` |
 | `m.get_url(include_thread_id=True)`, `chat.shifted_id`, `.full_name`, `.url`, `.mention_html()` | the same names, called with `()` |
 - `send_copy` returns `CopyRequest`, an enum of the 18 requests. It is a `TelegramMethod`, so `ctx.reply_with(..)` takes it too.
-- Python's `TypeError`, `ValueError`, `UnicodeDecodeError`, `AttributeError` of this and the sections below are `aiogram.Error.Misuse` with the same text, unless a line here says otherwise.
+- Exceptions have Python's class: `aiogram.Error.Raised { class: "ValueError", message, .. }`, here and in all sections below. `.Misuse` is Python's `assert` (`AssertionError`)
+  or a mistake that only this port knows.
 - A reply keyboard given to the copy of a checklist is refused with another text (Python: pydantic's).
 - `shifted_id` of a number too long for 64 bits is 0.
 
@@ -45,29 +52,35 @@ One section per module: what maps to what, and every difference. Filled in by wh
 - `formatting`: the classes are functions that make a `Text`: `Bold("a", x)` is `bold(("a", x))`, with tuples of up to 12 parts. Parts are strings, integers and elements; an integer becomes a string at once, so `as_pretty_string` shows `'1'` and not `1`. `t + x` is `t.add(x)?`, `t[a:b]` is `t.slice(.Some(a), .Some(b))?`, `Cls.from_entities(..)` is `cls(Text.from_entities(..)?.into_body())`.
 - `as_kwargs` and its variants return structs with the fields of the call. Python's free choice of key names isn't there: take the fields you need.
 - Elements keep unknown parameters (`with_param`) but don't send them. `as_pretty_string` of a user has no unknown fields.
-- `fmt` of numbered lists supports formats of integers except `e f g % n`, nested fields, `.attr` and `[item]`.
 - `link`: query parameters are a list of pairs; the fragment is `fragment:`. The `parameter` of `create_channel_bot_link` works but gives no `DeprecationWarning`. `urljoin` doesn't refuse malformed IPv6 hosts.
 
 ## utils: keyboard, media_group, serialization
 - Checks of Python for the types of buttons, rows and builders are done by the compiler. Methods change the builder and return nothing, so calls aren't chained. `copy()` is `duplicate()`, because Blood reserves `copy`.
 - "Row ... is too long" shows the row as JSON, not as Python's `repr`.
 - `from_markup` copies the buttons. In Python the builder and the markup share one list, so `row()` changes the markup too.
-- `callback_data` takes a string: pack a `CallbackData` yourself. Markup options that aren't in the Bot API 10.5 can't be passed.
+- `callback_data` of `button(..)` and of the types is a string; a typed one goes through `builder.callback_button(Vote { .. }, text: "x")?` or, for a button alone,
+  `filters.callback_button(Vote { .. }, InlineKeyboardButton { text: "x" })?`, which pack it. (One function for both would need two overlapping `impl`s, which Blood refuses.)
+  Markup options that aren't in the Bot API 10.5 can't be passed.
 - `MediaGroupBuilder.add(type="photo", ..)` is `add(.Photo(..))`; animations, which Python lets through to an API error, don't fit.
 - `deserialize_telegram_object` is `deserialize_method` for requests and `deserialize_object` for types, which needs the `prepare` function of the type. Dates given as a date or a delay are numbers there, not strings of digits.
 
 ## utils: web_app, web_app_signature, auth_widget
 - They need the service `crypto.Crypto` (package `crypto`), which has no default layer. Provide an audited backend, such as `crypto.awslc`, in a program; the tests use `crypto.Unaudited`. A backend that fails is an error, never a "wrong signature".
 - The service has no plain SHA-256, so the login widget hashes the token with `std.crypto.Sha256`, which is unaudited; the HMAC goes through the service.
-- `parse_webapp_init_data` converts strings to numbers, flags and dates as pydantic does. Not supported: dates without a time zone, numbers beyond 64 bits, and a `loads` of your own. Its errors are `aiogram.Error.Decode` with other texts. Fractions of a second are cut off `auth_date`. New fields are in `extra`.
+- `parse_webapp_init_data` converts as pydantic does and fails with `ValidationError` or `JSONDecodeError` and Python's text. A date without a time zone is taken as UTC (Python
+  leaves it without one). Not supported: numbers beyond 64 bits and a `loads` of your own. Fractions of a second are cut off `auth_date`. New fields are in `extra`.
 - Broken base64 in a signature fails as in Python 3.13.18; older Pythons stop reading at the padding.
 
 ## utils: i18n
-- The locale of an update is in `ctx.data` instead of a context variable, so there is no global `gettext`: the `App` layer holds the `I18n`, runs a middleware in `around` and calls `i18n.gettext_in(ctx, "text")?`. `i18n.gettext("text")` uses `i18n.current_locale`. `get_i18n`/`I18n.context()` have no counterpart; using `gettext_in` without a middleware fails with the same text.
+- Python finds the `I18n` in a context variable. Here it is a service: `provide { i18n.Current.Of(i18n) } { .. }` is `with i18n.context():`, `i18n.Current.In(i18n, locale)` also
+  chooses the locale, they nest, and every function that `needs { i18n.Current }` can call `gettext("text")`, `get_i18n()` and `lazy.now()`. Where Python raises
+  `LookupError("I18n context is not set")`, such a program doesn't compile.
+- A middleware (run in `around` of the `App` layer) leaves the locale of the update in `ctx.data`. A handler calls `i18n.gettext_in(ctx, "text")?`, or provides
+  `i18n.Current.In(i18n, i18n.current_locale(ctx)?)` for what it calls: a middleware can't provide a service to the handlers behind it. `i18n.gettext("text")` uses `i18n.current_locale`.
 - `ctx.data["i18n"]` is a description of the `I18n` (`current_locale`, `default_locale`, `domain`, `path`, `available_locales`) and `ctx.data["i18n_middleware"]` the name of the middleware, not the objects. `ctx.data["aiogram_ctx_locale"]` is extra.
-- A middleware of your own (`I18nMiddleware.get_locale`) is a call of `i18n.run(locale, mut ctx, next)`. `I18n` can't be subclassed; nothing in the framework calls `gettext` by itself, so wrap it in a function.
-- `LazyProxy` is `LazyText`: call `.text(i18n)` or `.text_in(i18n, ctx)?` where the string is needed.
-- Catalogues in UTF-8, ASCII and Latin-1 only. A plural form that divides by zero counts as a missing translation (Python raises at each lookup). Errors of a catalogue are `aiogram.Error.File`.
+- A middleware of your own (`I18nMiddleware.get_locale`) is a call of `i18n.run(locale, mut ctx, next)`. In place of a subclass of `I18n` with its own `gettext`, write a layer of `Current`.
+- `LazyProxy` is `LazyText`: call `.now()`, `.text(i18n)` or `.text_in(i18n, ctx)?` where the string is needed.
+- Catalogues in UTF-8, ASCII and Latin-1 only. A plural form that divides by zero counts as a missing translation (Python raises at each lookup).
 - Locales are resolved with tables made from Babel 2.19.0 (`tools/gen_locales.py`).
 
 ## utils: class_attrs_resolver, mixins, warnings: not ported
@@ -77,9 +90,9 @@ One section per module: what maps to what, and every difference. Filled in by wh
 
 ## How these sections were checked
 `tools/diff_text.py [cases] [seed] [op ..]` sends random inputs through Python and the port (`diff_text/`), 22 kinds of them; `BREAK=1` spoils one answer of each kind to show that it is noticed. The signature check needs Python's `cryptography` (`PYLIB=dir`).
-Texts of errors are compared too, except where only the failure is: pydantic's errors, all errors of `parse_webapp_init_data`, of loading catalogues and of format specifiers, and plural forms that divide by zero. The row in "too long" is masked. Catalogues whose plural form divides by zero aren't generated, and a `c` format that gives half of a surrogate pair is expected to fail.
+Classes and texts of errors are compared, except where only the class is: errors of loading catalogues, pydantic's errors outside of Web App data, and broken UTF-8. Plural forms that divide by zero are only known to fail. The row in "too long" is masked. Catalogues whose plural form divides by zero aren't generated, and a `c` format that gives half of a surrogate pair is expected to fail.
 
-Tests of `tests/test_utils` for these modules and of the hand-written methods are ported to `*_tests.blood`. Not ported: tests of `class_attrs_resolver` and `mixins`; of i18n those of `get_i18n`, of contexts of subclasses and of nested contexts; of the keyboard those of wrong types and of packing a `CallbackData`; and checks of Python signatures and object identity.
+Tests of `tests/test_utils` for these modules and of the hand-written methods are ported to `*_tests.blood`. Not ported: tests of `class_attrs_resolver` and `mixins`; of the keyboard those of wrong types; and checks of Python signatures and object identity.
 
 ## testing: the data side (`aiogram/test/{world,blueprint,markup,rich,rejections,errors,flood,synthesis,calls,overrides,defaults}.py`)
 Namespace `aiogram.testing` (`test` is a keyword), rejections in `aiogram.testing.rejections`. Files under `aiogram/src/testing/`:
@@ -170,7 +183,7 @@ tuples, sets and made-up pydantic classes don't apply):
 Files: `filters/*`, `magic/*`, `dispatcher/flags.blood`, `utils/{payload,deep_linking,chat_member}.blood`. Checked against Python by
 `tools/diff_filters.py` (host `diff_filters/`, tables from `tools/gen_magic.py`). Mistakes Python raises for while a filter is built (bad regular
 expression, no commands, no states) can't fail inside `App.routes`: every check of such a filter fails with the error, and `Filter.problem` tells it beforehand.
-`Error.Raised { class, message, bases }` stands for any Python exception without its own variant.
+`Error.Raised { class, message, bases, data }` stands for any Python exception without its own variant; `data` are the attributes a magic filter sees on it.
 
 | Python | Blood |
 |---|---|
@@ -186,18 +199,21 @@ Differences of `F`
 - No functions inside a filter, only names: a stored `fn` isn't `Shareable` in Blood, and routers are shared between tasks.
 - Integer literals need a type (`5i64`), lists too (`[1i64, 2]`).
 - Integers are `i64`: a larger result is an `OverflowError`, never a wrong number. A text or list repeated or padded beyond 100 MB is a `MemoryError`. JSON integers beyond `i64` become floats.
-- These are errors (`NotImplementedError`), not silent rejections: `"%" formatting`, `str()` of a Telegram object or a match, complex powers, a timedelta times or divided by a
-  number, methods of Telegram objects (`F.from_user.mention_html()`), a method without a call (`F.text.lower`, truthy in Python), and `str.encode/expandtabs/format/format_map/isidentifier/translate/maketrans`,
-  list methods that change it, `dict.pop/popitem/setdefault/update/copy/clear/fromkeys`, set methods, and `datetime` methods other than `timestamp`, `isoformat`, `weekday`, `isoweekday`.
-- Ported methods: all others of `str`; `count`, `index`, `copy` of lists; `get`, `keys`, `values`, `items` of dicts; `group`, `groups`, `groupdict`, `start`, `end`, `span` of matches; `total_seconds`.
+- Ported: every operator, `%` with all its formats, `str()`, `repr` and `format` of all values and Telegram objects, arithmetic of dates and time spans, the methods of `str`, `bytes`,
+  `list`, `dict`, `set`, `date`, `time`, `datetime`, `timedelta` and matches, and `mention_html`/`mention_markdown`. `magic.format_text(template, args)` is `str.format` for your own use.
+- These are errors (`NotImplementedError`), not silent rejections: complex powers, the text of an iterator or of a method, and methods that make a request or a URL (`F.answer()`, `F.get_url()`).
+- A method that changes a list, dictionary or set (`append`, `pop`, `update`, ..) works on a copy: its result is right, but a later step doesn't see the change in the event.
 - `is_`/`is_not` are exact for `None`, `True`, `False` and the integers CPython shares (-5..256); anything else is never the same object.
 - JSON of unknown type (`ctx.data`, `F.resolve`) is an `AttrDict` at any depth; Python's nested dicts have no attributes.
 - Results reach `ctx.data` as JSON: dates as Unix time, objects as they came, matches as `magic.Match`, sets and tuples as lists.
-- In `MagicData` `bot` has only `id`, `event_router` only `name`, `handler` only `flags`; `state`, `bots`, `dispatcher`, `fsm_storage` and `event_isolation` are missing.
-- An exception of an error event has its text, `message`, `retry_after` and `migrate_to_chat_id`; other attributes (`method`, `label`, `url`) are missing.
+- `MagicData` sees what Python's does: `bot`, `bots`, `dispatcher`, `event_router`, `handler`, `state`, `raw_state`, `fsm_storage`, `event_context`, .. An attribute of these that isn't plain data
+  (an observer, a session, a method that waits) is a `NotImplementedError`. `event_isolation` isn't in Python's data either.
+- An exception of an error event has its text, `message`, `label`, `url`, `method` (its name and the fields that were sent), `retry_after`, `migrate_to_chat_id`, `errno`, `strerror`, `filename` and the `data` of
+  your own `.Raised`. `args` is a `NotImplementedError`.
 
 Regular expressions (`F.regexp`, commands, exception messages)
 - Python's syntax is translated for the PCRE engine of `regex`. Refused: conditional groups `(?(1)a|b)` and `\N{..}`. Lookbehinds of varying width are accepted, Python refuses them.
+  Ignoring case, a group reference takes `İ` and `i` for different letters; Python takes them for one.
 - `\w` and `\d` know Unicode 16, Python 3.13 has 15.1: only characters unassigned there differ. The methods of `str` use tables made from Python 3.13.18 itself.
 - A search beyond the engine's work limit is a `RuntimeError`; Python would go on.
 - `lastindex` is worked out from the positions of the groups; repeated groups that end at the same place could differ.
@@ -208,7 +224,7 @@ Other filters
   supported. Enums match by their text, or as an integer like `IntEnum`; a plain Python `Enum` with integer values can be packed but never unpacked.
 - `ExceptionTypeFilter` takes class names.
 - `ChatMemberUpdatedFilter`: a group drops equal markers; Python drops the same object only, which shows in `str()` alone.
-- `str(filter)` (Python's `Command('start', prefix='/', ..)`) is missing; only markers, groups and transitions have a text.
+- `"$filter"` is `str(filter)`, without the addresses and modules that Python shows; `StateFilter` shows a group as its states, and `ChatMemberUpdatedFilter` shows what it asks for.
 - `or_f`, `and_f` take two filters; `.Or([..])` and `.And([..])` take any number.
 
 Links: a bot without a username is an error, Python links to `t.me/None`. An encoder is used by calling `encode_payload_with` first. Payloads are decoded as Python 3.13.18 does (`=` inside is skipped).
@@ -227,23 +243,25 @@ Flag names may start with an underscore.
 | `ip_filter_middleware` | `ServeOptions.ip_filter`, or the layer `webhook.App.IPFilter` |
 | `async with ChatActionSender.typing(..)`, `ChatActionMiddleware` | `ChatActionSender.typing(id).run(bot) { .. }`, `chat_action_middleware(mut ctx, next)` |
 | `CallbackAnswerMiddleware(..)`, `callback_answer.text = ..` | `CallbackAnswerMiddleware {..}.run(mut ctx, next)`, `ctx.edit_callback_answer() { mut a => a.set_text(..)? }?` |
+| `raise SkipHandler()`, `raise CancelHandler()` | `fail aiogram.skip()`, `fail aiogram.cancel()` in any handler, filter, middleware or function they call; handlers and middlewares can also return `.Skip` and `.Cancel` |
+| `router.observers["my-event"] = TelegramEventObserver(..)`, `propagate_event("my-event", event)` | `router.observe("my-event") { mut o => o.register("name") }`, `router.propagate_custom_event("my-event", event, mut ctx)`; the handler reads `ctx.event_as<T>()?` |
+| `raise MyError("text")` | `fail aiogram.raised("MyError", "text", ["ValueError"])`; the list names its base classes, for `ExceptionTypeFilter` |
 | `logging` loggers | `std.Log` with the logger's name as target (`aiogram.loggers`) |
 
 Checked: `tools/diff_dispatch.py` runs random router trees (root filters, and/or/not, outer and inner middlewares that go on, stop, raise,
-swallow, run twice or replace `data`, every handler result, nested routers, error observers, the dispatcher's own observer, FSM strategies, invalid and
+swallow, run twice or replace `data`, every handler result, exceptions of many classes, nested routers, event types of one's own, error observers, magic filters over the data, the dispatcher's own observer, FSM strategies, invalid and
 unknown updates, callbacks, event contexts, IP filters) in both and compares every step with the data seen there. `tools/check_live.py` checks real
 processes: SIGTERM and SIGINT, 20 waiting requests at once, graceful and cancelling shutdown.
 
 Differences
 - `dispatcher`, `bots`, `bot`, `event_update`, `event_router`, `handler`, `state`, `raw_state`, `event_context` are fields of `Context`, not entries of
-  `data` that other data could override. Handlers don't get `dispatcher` and `bots`; lifecycle callbacks get `bots`.
+  `data` that other data could override. `ctx.dispatcher` describes the dispatcher (`name`, `fsm`, `workflow_data`); `ctx.fsm_of(..)` is `dispatcher.fsm.get_context(..)`, and a
+  handler that wants to feed an update needs the `Dispatcher` itself from its own layer.
 - Values in `data` are JSON, so they are copied from level to level; a list that a handler changes doesn't change for the middleware around it.
   Exactly as in Python, what a middleware adds is seen by the other middlewares of its chain. A middleware that replaces `ctx.update` or `ctx.bot` puts them back itself.
-- A filter can't raise `SkipHandler` or `CancelHandler`; middlewares and handlers return `.Skip` and `.Cancel`.
-- Not ported: observers for event types of one's own (`router.observers["custom-event"]`). Without an equivalent: `parent_router`, `chain_head`, `chain_tail`
+- Without an equivalent: `parent_router`, `chain_head`, `chain_tail`
   (including a router moves it, so it can't be attached twice or in a circle), decorators, sync callbacks, inspection of keyword arguments.
-- An update that can't be read: the log names the first field only and always counts 1 error (pydantic counts all and gives the path). What is
-  "validated" is up to the strict decoder of the types. Updates in log lines are JSON, not `repr`; records have no traceback; `.Misuse` is called `RuntimeError`.
+- Updates in log lines are JSON, not `repr`; records have no traceback. An update that can't be read gives Python's log line (number of errors, kind and path of the first) and its error event.
 - The warnings about an unknown update type and a slow webhook are log records, once per dispatcher or queue.
 - Polling ends with everything it started. Without `tasks_shutdown_timeout` the updates still being handled are cancelled after the shutdown callbacks,
   as `run_polling` does in Python; `start_polling` of Python leaves them running. Cancelling stops sleeps, network and channels (`std.tasks`), not busy code or `std.time.sleep`.
@@ -258,7 +276,7 @@ Differences
 - Backoff jitter has the same distribution, not the same numbers.
 
 Python tests without a counterpart: `test_handler.py` on callables, coroutines and signatures; attaching routers twice, in a circle or of a wrong type;
-`test_custom_evenv_nested_router`; overriding `dispatcher` through `data`; custom `json_loads`; closing sessions of `TokenBasedRequestHandler`;
+overriding `dispatcher` through `data`; custom `json_loads`; closing sessions of `TokenBasedRequestHandler`;
 the 30 updates of `test_listen_update` are covered by the random updates of `diff_dispatch.py`.
 
 ## fsm, handlers

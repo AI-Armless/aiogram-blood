@@ -390,7 +390,7 @@ def gen_format():
             if "\ud800" in r: raise OverflowError  # no such text in Blood
             return r
         except (ValueError, OverflowError) as e:
-            if "{:" in f or isinstance(e, OverflowError): raise OnlyClass(e)
+            if isinstance(e, OverflowError): raise OnlyClass(e)
             raise
     return [f, n], run
 def gen_repr():
