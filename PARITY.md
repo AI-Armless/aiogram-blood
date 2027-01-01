@@ -204,16 +204,25 @@ Differences
 Checked against Python with `tools/diff_actors.py LIVES SEED ACTS` (host: `diff_modeling.actors.main`): the same small bot on both sides, whose handlers do what a script in `data` says (calls, states,
 failures, skipping, cancelling), random blueprints and options, then random acts of all 46 methods of an actor mixed with calls of the bot, changes of the world, fed updates, triggers, waits, blocks and time.
 After each step it compares the updates the bot got (whole JSON), what the act gave or its exact refusal, the route records and the whole world. `TABLE=1` counts each method, `BREAK=1` spoils one value,
-`KINDS=file` lists the refusals met. @@RUN@@
+`KINDS=file` lists the refusals met. Last run: seeds 61 to 68, 2000 lives with 119774 acts, 0 differ. Actors succeeded 51766 times (3312 of these withheld from the bot) and were refused 29573 times.
+Every method succeeded and was refused (succeeded/refused): add_bot 1040/26, add_chat_to_community 261/763, boost 822/239, chat 1081/22, chosen_inline_result 781/229, click 3867/3603, close_general_topic 444/602,
+close_topic 197/857, create_topic 1053/1129, delete_business_messages 779/260, delete_topic 224/872, demote 713/337, disable_business_connection 808/267,
+edit 1696/1459, enable_business_connection 781/233, follow_deep_link 1337/3887, guest_message 912/146, hide_general_topic 428/640, inline_query 815/243,
+join 1914/246, leave 1858/243, manage_bot 1023/22, pay 1695/476, poll_update 887/178, pre_checkout_query 815/234, promote 1894/244, purchase_paid_media 772/250,
+react 1879/165, reaction_count 1063/32, remove_boost 832/229, remove_bot 1011/27, remove_chat_from_community 248/768, reopen_general_topic 431/593,
+reopen_topic 218/852, reply 1823/157, request_join 955/126, send 7490/2089, set_topics 138/980, shared_widget_query 856/226, shipping_query 833/222, state 1029/18,
+stop_message_generation 849/156, unhide_general_topic 436/602, update_subscription 773/283, vote 1167/4104, widget_query 838/237.
+Earlier runs found three mistakes of the port, all fixed: states with FSM turned off, `wait_for_message_in([])`, and `deleteBusinessMessages` with two messages of one id (after 3500 clean lives).
 All refusals of `actors.py` were met but one, a business connection with an ephemeral command, which a test covers. Not compared: waits that succeed by another task, background tasks, and
 `advance_time` with failing handlers; tests cover them.
 
-Python tests without a counterpart, by file of `tests/test_testing/` (everything else in that directory is ported, often several tests in one):
+Python tests without a counterpart, by file of `tests/test_testing/` (the others are ported, often several in one; that was checked by reading, not by a tool):
 - pytest: `test_plugin.py` (`TestAssertionReporting`, `TestImportGraph`, `TestPluginDiscovery`, `test_environment_is_disposed_after_the_test`, `.._when_the_test_fails`), `test_all_routes.py` (`TestPluginCheck`),
   `test_sleep_scaling_recipe.py` (the clock is a service, so there is nothing to patch)
 - The identity and binding of objects, and disposal: all of `test_mounting.py`; `test_triggers.py` (`test_an_edit_still_copies_a_value_from_another_environment`, `test_a_value_bound_to_another_environment_is_still_copied`,
   both `.._naming_.._keep_sharing_it`); `test_environment.py` (`test_a_fed_update_arrives_mounted_and_uncopied`, `test_an_actor_built_update_is_fed_without_a_copy`, `test_env_chat_resolves_the_same_chat_twice`);
   `test_session.py` (`test_a_handler_receives_the_world_s_own_message`, `test_session_tracks_open_state`, `TestDisposal`); `test_fake_api_alignment.py` (`TestChatRegistryRecipe`); `test_route_diagnostics.py` (`TestInstrumentationIsUndone`);
+  `test_other_actors.py` (`test_a_world_without_a_bot_has_nothing_to_refresh`); `test_integration.py` (`test_module_level_router_can_be_reused`: routers are values, so nothing like `detach_router` is needed);
   tests of binding in `test_modeling.py`, `test_message_methods.py`, `test_topics.py`, `test_overrides.py`
 - Updates fed from a handler: `test_route_diagnostics.py` (`test_a_nested_feed_still_shadows_and_restores`, `test_a_nested_error_handler_does_not_rewrite_the_outer_record`, `test_a_second_environment_fed_from_a_handler_opens_its_own_scope`)
 - Functions scheduled by a test: `test_time.py` (`test_an_event_scheduled_during_an_advance_fires_within_it`); naive datetimes don't exist here
@@ -221,7 +230,7 @@ Python tests without a counterpart, by file of `tests/test_testing/` (everything
   `test_a_blocking_async_predicate_is_bound_by_the_timeout`, `test_timeout_without_a_description_identifies_the_predicate`, `test_a_predicate_without_a_name_falls_back_to_its_repr`, `test_a_raising_predicate_is_reported_for_a_topic_too`,
   `test_the_lambda_advice_survives_a_watch`, `test_without_a_description_it_names_the_predicate`, `test_a_predicate_that_raises_counts_as_no_match`), `test_ephemeral_messages.py` (`test_a_timeout_names_each_message_the_predicate_raised_on`)
 - Specs and states accepted beside ids: `test_waiting.py` (`TestTheWaitFamilySpeaksOneVocabulary` except for two views and a topic, `TestThePlayersListIsTheVocabularyToo` except for the example), `test_overrides.py`
-  (`test_a_block_accepts_a_declaration_rather_than_an_id`), `test_topics.py` (`test_topic_accepts_spec_state_and_id`), `test_runtime_additions.py` (`TestOneDeclaration`, `test_a_spec_names_the_user_too`),
+  (`test_a_block_accepts_a_declaration_rather_than_an_id`), `test_topics.py` (`test_topic_accepts_spec_state_and_id`), `test_user_topic_actions.py` (`test_a_topic_is_named_three_ways`), `test_fsm_keys.py` (`test_chat_state_is_accepted_as_the_chat`), `test_runtime_additions.py` (`TestOneDeclaration`, `test_a_spec_names_the_user_too`),
   `test_topic_creators.py` (the actor's half of `test_an_actor_or_an_id_names_the_creator_too`)
 - Tasks found in the event loop: `test_task_pruning.py`; `test_environment.py` (`TestDrain`: the tests of protected tasks, task factories, the caller, disposal, and slow or failing cancellation);
   `test_wait_for_background_tasks.py` (`TestWhichTasksAreTheBots`, the tests of outsiders, child tasks, retrieved failures and tasks spawned while waiting); `test_actor_alignment.py` (`TestDrain`, first two)

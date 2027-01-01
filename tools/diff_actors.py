@@ -6,6 +6,7 @@ routes and the whole world are compared.
 usage: diff_actors.py [LIVES] [SEED] [ACTS]       ACTS: acts in one life (default 60)
   ONLY=a,b   only these actor methods     SHOW=n  show n differences     TABLE=1  print the reach of every method
   BREAK=1    spoil one answer of the port, to prove that it is noticed
+  KINDS=file write every refusal met with its count     WIDE=n  how much of each to show     DIFF_ACTORS=exe  another build
 The port's side is `diff_modeling.actors` (blood build diff_modeling.actors.main -o target/diff_actors).
 """
 import gc, os, sys
