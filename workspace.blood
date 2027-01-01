@@ -1,1 +1,1 @@
-Workspace { members: ["aiogram", "diffhost"] }
+Workspace { members: ["aiogram", "diffhost", "diff_dispatch"] }

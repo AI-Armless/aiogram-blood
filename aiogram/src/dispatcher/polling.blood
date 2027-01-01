@@ -1,0 +1,5 @@
+namespace aiogram
+
+/// Where the polling of a [[Dispatcher]] is, shared by the tasks that use it.
+priv struct PollingState { status: std.sync.Atomic<u32>, runs: std.sync.Atomic<u64> }
+priv fn new_polling_state() -> PollingState { PollingState { status: std.sync.Atomic.new(0), runs: std.sync.Atomic.new(0) } }

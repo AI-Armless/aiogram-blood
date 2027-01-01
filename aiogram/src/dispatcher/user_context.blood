@@ -1,0 +1,82 @@
+/// Who and where an update is about (`UserContextMiddleware`).
+namespace aiogram
+
+/// The chat, user and topic of an update (`UserContextMiddleware.resolve_event_context`).
+pub fn EventContext.of_update(u: types.Update) -> EventContext {
+    if types.peek(u.message) is .Some(m) { return of_message(m) }
+    if types.peek(u.edited_message) is .Some(m) { return of_message(m) }
+    if types.peek(u.channel_post) is .Some(m) { return of_chat(m.chat) }
+    if types.peek(u.edited_channel_post) is .Some(m) { return of_chat(m.chat) }
+    if types.peek(u.inline_query) is .Some(q) { return of_user(q.from_user) }
+    if types.peek(u.chosen_inline_result) is .Some(q) { return of_user(q.from_user) }
+    if types.peek(u.callback_query) is .Some(q) { return of_callback_query(q) }
+    if types.peek(u.shipping_query) is .Some(q) { return of_user(q.from_user) }
+    if types.peek(u.pre_checkout_query) is .Some(q) { return of_user(q.from_user) }
+    if types.peek(u.poll_answer) is .Some(a) { return EventContext { chat: a.voter_chat.clone(), user: a.user.clone() } }
+    if types.peek(u.my_chat_member) is .Some(m) { return of_both(m.chat, m.from_user) }
+    if types.peek(u.chat_member) is .Some(m) { return of_both(m.chat, m.from_user) }
+    if types.peek(u.chat_join_request) is .Some(r) { return of_both(r.chat, r.from_user) }
+    if types.peek(u.message_reaction) is .Some(r) { return EventContext { user: r.user.clone(), ..of_chat(r.chat) } }
+    if types.peek(u.message_reaction_count) is .Some(r) { return of_chat(r.chat) }
+    if types.peek(u.chat_boost) is .Some(b) {
+        // The user of the other sources received the boost, the user of this one sent it.
+        if b.boost.source is .Premium(source) { return of_both(b.chat, source.user) }
+        return of_chat(b.chat)
+    }
+    if types.peek(u.removed_chat_boost) is .Some(b) { return of_chat(b.chat) }
+    if types.peek(u.deleted_business_messages) is .Some(d) {
+        return EventContext { business_connection_id: .Some(d.business_connection_id.clone()), ..of_chat(d.chat) }
+    }
+    if types.peek(u.business_connection) is .Some(c) {
+        return EventContext { business_connection_id: .Some(c.id.clone()), ..of_user(c.user) }
+    }
+    if types.peek(u.business_message) is .Some(m) {
+        return EventContext { business_connection_id: m.business_connection_id.clone(), ..of_message(m) }
+    }
+    if types.peek(u.edited_business_message) is .Some(m) {
+        return EventContext { business_connection_id: m.business_connection_id.clone(), ..of_message(m) }
+    }
+    if types.peek(u.purchased_paid_media) is .Some(p) { return of_user(p.from_user) }
+    if types.peek(u.managed_bot) is .Some(b) { return of_user(b.user) }
+    if types.peek(u.guest_message) is .Some(m) {
+        return EventContext { is_guest: true, sender_chat: .None, ..of_message(m) }
+    }
+    if types.peek(u.subscription) is .Some(s) { return of_user(s.user) }
+    if types.peek(u.stopped_message_generation) is .Some(s) {
+        // Drafts go to private chats only, where the chat's id is the user's.
+        let user = types.User {
+            id: s.chat.id, is_bot: false, first_name: s.chat.first_name.clone() ?? "",
+            last_name: s.chat.last_name.clone(), username: s.chat.username.clone(),
+        }
+        return EventContext { thread_id: s.message_thread_id, ..of_both(s.chat, user) }
+    }
+    // There is no chat for a widget in an inline message.
+    if types.peek(u.widget_query) is .Some(q) { return EventContext { chat: q.chat.clone(), ..of_user(q.from_user) } }
+    if types.peek(u.shared_widget_query) is .Some(q) { return of_user(q.from_user) }
+    EventContext {}
+}
+
+priv fn of_chat(chat: types.Chat) -> EventContext { EventContext { chat: .Some(types.Ref.new(chat.clone())) } }
+priv fn of_user(user: types.User) -> EventContext { EventContext { user: .Some(types.Ref.new(user.clone())) } }
+priv fn of_both(chat: types.Chat, user: types.User) -> EventContext {
+    EventContext { chat: .Some(types.Ref.new(chat.clone())), user: .Some(types.Ref.new(user.clone())) }
+}
+/// Chat, sender and topic; the business connection is up to the caller.
+priv fn of_message(m: types.Message) -> EventContext {
+    EventContext {
+        user: m.from_user.clone(), thread_id: topic_of(m), sender_chat: m.sender_chat.clone(), ..of_chat(m.chat),
+    }
+}
+priv fn topic_of(m: types.Message) -> Option<i64> { if m.is_topic_message == .Some(true) { m.message_thread_id } else { .None } }
+
+priv fn of_callback_query(q: types.CallbackQuery) -> EventContext {
+    match types.peek(q.message) {
+        .Some(place) => match place {
+            .Message(m) => EventContext {
+                thread_id: topic_of(m), business_connection_id: m.business_connection_id.clone(), ..of_both(m.chat, q.from_user),
+            },
+            .InaccessibleMessage(m) => of_both(m.chat, q.from_user),
+        },
+        .None => of_user(q.from_user),
+    }
+}

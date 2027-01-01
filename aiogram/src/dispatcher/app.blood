@@ -98,6 +98,19 @@ pub struct Context {
     pub router: str = "",
     /// Everything else: workflow data, and what filters and middlewares add.
     pub data: Map<str, std.json.Value> = Map.new(),
+    /// Whether the update came from polling, and whether it asked polling to stop.
+    pub polling: PollingStop = .NotPolling,
+}
+
+/// What [[Context.stop_polling]] did.
+@derive(Copy, Eq, Show)
+pub enum PollingStop { NotPolling, Running, Requested }
+
+/// Stops the polling this update came from once the update is handled; fails with `.Misuse` when it
+/// came another way. Outside of handlers use [[Dispatcher.stop_polling]].
+pub fn Context.stop_polling(mut c: Context) fails { Error } {
+    if c.polling is .NotPolling { fail .Misuse { message: "Polling is not started" } }
+    c.polling = .Requested
 }
 
 /// Reads `data[key]`, `.None` when it is missing or isn't a `T`.

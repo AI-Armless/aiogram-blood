@@ -1,0 +1,8 @@
+/// Names the framework logs under, as `target` of `std.Log` (`aiogram.loggers`).
+namespace aiogram.loggers
+
+pub const DISPATCHER: str = "aiogram.dispatcher"
+pub const EVENT: str = "aiogram.event"
+pub const MIDDLEWARES: str = "aiogram.middlewares"
+pub const WEBHOOK: str = "aiogram.webhook"
+pub const SCENE: str = "aiogram.scene"

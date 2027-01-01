@@ -1,0 +1,8 @@
+/// Runs the dispatcher of aiogram-blood on random router trees from tools/diff_dispatch.py.
+Package {
+    name: "diff_dispatch"
+    version: "0.1.0"
+    src: "src"
+    entry: "diff_dispatch.main"
+    deps: [Dep { name: "aiogram" }]
+}
