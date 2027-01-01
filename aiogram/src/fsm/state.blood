@@ -1,0 +1,159 @@
+namespace aiogram.fsm
+
+/// A state: `State { group: .Some("Form"), name: "age" }` is `Form:age`.
+///
+/// States compare by their stored text, so a state built by hand equals the one of a
+/// [[StatesGroup]]. Python's `default_state` is `.None` wherever an `Option<State>` is taken.
+pub struct State {
+    /// Full name of its group, such as `Form` or `Outer.Inner`.
+    pub group: Option<str> = .None,
+    /// Name in the group; `*` is any state.
+    pub name: str,
+}
+
+pub fn State.new(group: str, name: str) -> State { State { group: .Some(group.clone()), name: name.clone() } }
+/// Matches every state, set or not (`any_state`).
+pub fn any_state() -> State { State { name: "*" } }
+
+/// The stored text: `group:name`, `@:name` without a group, or `*`.
+pub fn State.full_name(s: State) -> Option<str> { .Some(s.text()) }
+priv fn State.text(s: State) -> str {
+    if s.name == "*" { return "*" }
+    match s.group {
+        .Some(g) if !g.is_empty() => "$g:${s.name}",
+        _ => "@:${s.name}",
+    }
+}
+/// Whether the stored state `raw_state` is this one.
+pub fn State.matches(s: State, raw_state: Option<str>) -> bool {
+    if s.name == "*" { return true }
+    match raw_state { .Some(raw) => raw == s.text(), .None => false }
+}
+
+impl std.Eq for State { fn eq(a: Self, b: Self) -> bool { a.text() == b.text() } }
+impl std.Hash for State { fn hash(x: Self) -> u64 { x.text().hash() } }
+impl std.Show for State { fn show(x: Self, mut s: str) { s.push("<State '${x.text()}'>") } }
+
+priv struct GroupState {
+    /// Name of the attribute in Python's class.
+    priv attr: str,
+    priv state: State,
+    /// The state names its group itself (`State("x", group_name="Other")`).
+    priv own_group: bool,
+}
+
+/// States that belong together, and groups inside them.
+///
+/// ```blood
+/// fn form() -> aiogram.fsm.StatesGroup {
+///     aiogram.fsm.StatesGroup.new("Form", ["name", "age"])
+///         .with_child(aiogram.fsm.StatesGroup.new("Address", ["city"]))
+/// }
+/// form().state("age")?                     // Form:age
+/// form().child("Address")?.state("city")?  // Form.Address:city
+/// ```
+pub struct StatesGroup {
+    priv full_name: str,
+    priv own: Vec<GroupState>,
+    priv children: Vec<StatesGroup>,
+}
+
+/// A group with states named like their attributes: `class Form(StatesGroup): name = State()`.
+pub fn StatesGroup.new(name: str, states: [str] = []) -> StatesGroup {
+    let own: Vec<GroupState> = []
+    for s in states { own.push(GroupState { attr: s.clone(), state: State.new(name, s), own_group: false }) }
+    StatesGroup { full_name: name.clone(), own: move own, children: [] }
+}
+/// Adds a state whose name differs from its attribute, or that has a group name of its own:
+/// `age = State("how_old")`, `age = State("how_old", group_name="Other")`.
+pub fn StatesGroup.with_state(move g: StatesGroup, attr: str, move state: State) -> StatesGroup {
+    let own_group = state.group is .Some
+    if !own_group { state.group = .Some(g.full_name.clone()) }
+    g.own.push(GroupState { attr: attr.clone(), state: move state, own_group })
+    move g
+}
+/// Nests `child`; the names of everything in it gain this group's name.
+pub fn StatesGroup.with_child(move g: StatesGroup, move child: StatesGroup) -> StatesGroup {
+    child = renamed(move child, g.full_name)
+    g.children.push(move child)
+    move g
+}
+priv fn renamed(move g: StatesGroup, outer: str) -> StatesGroup {
+    g.full_name = "$outer.${g.full_name}"
+    for s in mut g.own { if !s.own_group { s.state.group = .Some(g.full_name.clone()) } }
+    let children: Vec<StatesGroup> = []
+    for c in move g.children { children.push(renamed(move c, outer)) }
+    g.children = move children
+    move g
+}
+
+/// `Form`, or `Outer.Inner` for a nested group (`__full_group_name__`).
+pub fn StatesGroup.full_name(g: StatesGroup) -> str { g.full_name.clone() }
+/// Full name of the group around this one (`__parent__`).
+pub fn StatesGroup.parent(g: StatesGroup) -> Option<str> {
+    let at = last_dot(g.full_name)?
+    .Some(g.full_name[0..at].clone())
+}
+/// Name of the outermost group (`get_root`).
+pub fn StatesGroup.root(g: StatesGroup) -> str {
+    let at = g.full_name.find(".") ?? g.full_name.len()
+    g.full_name[0..at].clone()
+}
+priv fn last_dot(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '.' { return .Some(i) }
+    }
+    .None
+}
+
+/// The state kept in attribute `attr`; fails with an `AttributeError` when there is none.
+pub fn StatesGroup.state(g: StatesGroup, attr: str) -> State fails { aiogram.Error } {
+    for s in g.own { if s.attr == attr { return s.state.clone() } }
+    fail .Raised { class: "AttributeError", message: "group '${g.full_name}' has no state '$attr'" }
+}
+/// The group directly inside this one, by its own short name; fails with an `AttributeError` when there is none.
+pub fn StatesGroup.child(g: StatesGroup, name: str) -> StatesGroup fails { aiogram.Error } {
+    let wanted = "${g.full_name}.$name"
+    for c in g.children { if c.full_name == wanted { return c.clone() } }
+    fail .Raised { class: "AttributeError", message: "group '${g.full_name}' has no group '$name'" }
+}
+/// States of this group alone (`__states__`).
+pub fn StatesGroup.states(g: StatesGroup) -> Vec<State> { [ s.state.clone() for s in g.own ] }
+/// Groups directly inside this one (`__childs__`).
+pub fn StatesGroup.children(g: StatesGroup) -> Vec<StatesGroup> { g.children.clone() }
+/// Every group below this one: the direct ones first, then those inside each (`__all_childs__`).
+pub fn StatesGroup.all_children(g: StatesGroup) -> Vec<StatesGroup> {
+    let out = g.children.clone()
+    for c in g.children { for inner in c.all_children() { out.push(inner.clone()) } }
+    move out
+}
+/// States of this group and of every group below it (`__all_states__`).
+pub fn StatesGroup.all_states(g: StatesGroup) -> Vec<State> {
+    let out = g.states()
+    for c in g.children { for s in c.all_states() { out.push(s.clone()) } }
+    move out
+}
+/// Stored texts of [[StatesGroup.all_states]] (`__all_states_names__`).
+pub fn StatesGroup.all_state_names(g: StatesGroup) -> Vec<str> { [ s.text() for s in g.all_states() ] }
+
+/// Whether the stored state is one of the group or of a group inside it. This is the group used
+/// as a filter.
+pub fn StatesGroup.matches(g: StatesGroup, raw_state: Option<str>) -> bool {
+    match raw_state { .Some(raw) => g.contains_name(raw), .None => false }
+}
+/// `"Form:age" in Form`.
+pub fn StatesGroup.contains_name(g: StatesGroup, name: str) -> bool {
+    for s in g.own { if s.state.text() == name { return true } }
+    for c in g.children { if c.contains_name(name) { return true } }
+    false
+}
+/// `Form.age in Form`.
+pub fn StatesGroup.contains(g: StatesGroup, state: State) -> bool { g.contains_name(state.text()) }
+/// `Form.Address in Form`: whether the group named `full_name` is below this one.
+pub fn StatesGroup.contains_group(g: StatesGroup, full_name: str) -> bool {
+    for c in g.children { if c.full_name == full_name || c.contains_group(full_name) { return true } }
+    false
+}
+impl std.Show for StatesGroup { fn show(x: Self, mut s: str) { s.push("<StatesGroup '${x.full_name}'>") } }

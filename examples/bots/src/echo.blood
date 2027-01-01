@@ -1,0 +1,37 @@
+/// echo_bot.py
+namespace bots.echo
+
+layer App.Echo: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) {
+        dp.message.register("start", [aiogram.filters.command_start()])
+        dp.message.register("echo")
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        match name {
+            "start" => start(ctx)?,
+            "echo" => echo(ctx)?,
+            _ => return .Unhandled,
+        }
+        .Done
+    }
+}
+
+fn start(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let user = ctx.from_user() ?? return
+    let name = aiogram.HTML.bold(user.full_name())
+    let _ = ctx.message()?.answer("Hello, $name!").emit(ctx.bot)?
+}
+
+/// Sends a copy of any message back.
+fn echo(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let message = ctx.message()?
+    match (try message.send_copy(.Id(message.chat.id))) {
+        .Ok(copy) => { let _ = copy.clone().emit(ctx.bot)? },
+        // Not every type of message can be copied.
+        .Err(_) => { let _ = message.answer("Nice try!").emit(ctx.bot)? },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live, App.Echo } { bots.poll() }
+}

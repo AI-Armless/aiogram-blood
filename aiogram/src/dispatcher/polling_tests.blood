@@ -1,0 +1,429 @@
+/// Polling in virtual time: every test here runs on the VM's fibers, where a sleeping task costs
+/// nothing and the order of events is the same each time.
+namespace aiogram.polling_tests
+
+priv const ME: str = r#"{"id":42,"is_bot":true,"first_name":"The \"bot\"","username":"tbot","can_join_groups":false,"can_read_all_group_messages":false,"supports_guest_queries":false,"supports_inline_queries":false,"needs_inline_query_location":false,"can_connect_to_business":false,"has_main_web_app":false,"has_topics_enabled":false,"allows_users_to_create_topics":false,"has_topic_sidebar":false,"can_manage_bots":false,"supports_join_request_queries":false}"#
+
+/// Telegram that has `updates` ready, in batches, and then nothing for ever.
+layer Session.Scripted(batches: Vec<str>, refusals: u64, me: str): aiogram.client.Session needs { std.Log, std.tasks.Tasks } {
+    /// Requests of each bot so far.
+    let asked: std.sync.Shared<std.sync.Mutex<Map<i64, u64>>> = std.sync.Shared.new_mutex<Map<i64, u64>>(Map.new())
+    fn send(bot: aiogram.Bot, request: aiogram.client.Request, timeout: std.time.Duration) -> aiogram.client.RawResponse fails { aiogram.Error } {
+        if request.method == "getMe" { return answer(me) }
+        if request.method != "getUpdates" {
+            say("call ${request.method} by ${bot.id()}")
+            return if request.method == "sendDice" { aiogram.client.RawResponse { status: 400, body: r#"{"ok":false,"error_code":400,"description":"Bad Request: no"}"# } } else { answer("true") }
+        }
+        let n: u64 = asked.with_mutex { mut all =>
+            let before = all.lookup(bot.id()) ?? 0
+            all.insert(bot.id(), before + 1)
+            before
+        }
+        let offset = match request.field("offset") { .Some(v) => std.json.encode(v), .None => "none" }
+        if n < batches.len() + refusals + 2 { say("getUpdates offset=$offset allowed=${shown(request.field("allowed_updates"))} wait=${shown(request.field("timeout"))} timeout=${timeout.ns / 1_000_000_000}") }
+        if n < refusals { fail .Api(aiogram.ApiError { kind: .Network, method: "getUpdates", message: "down" }) }
+        if n - refusals < batches.len() { return answer(batches[n - refusals]) }
+        std.tasks.sleep(std.time.seconds(10)) catch { std.tasks.Cancelled {} => fail .Api(aiogram.ApiError { kind: .Network, method: "getUpdates", message: "cancelled" }) }
+        answer("[]")
+    }
+    fn stream(_url: str, _headers: [(str, str)], _timeout: std.time.Duration, _chunk_size: u64, _on_chunk: ([u8]) -> bool) {}
+}
+priv fn answer(result: str) -> aiogram.client.RawResponse { aiogram.client.RawResponse { status: 200, body: "{\"ok\":true,\"result\":$result}" } }
+priv fn shown(v: Option<view std.json.Value>) -> str { match v { .Some(x) => std.json.encode(x), .None => "none" } }
+priv fn pause(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+priv fn say(line: str) needs { std.Log } { std.Log.log(.Info, "test", line) }
+
+priv fn text_update(id: u64, text: str) -> str {
+    "{\"update_id\":$id,\"message\":{\"message_id\":$id,\"date\":1,\"chat\":{\"id\":1,\"type\":\"private\"},\"text\":\"$text\"}}"
+}
+
+/// Handlers chosen by the text of the message.
+layer App.Busy: aiogram.App needs { std.Log, std.tasks.Tasks, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) {
+        dp.message.register("message")
+        dp.startup.push("up")
+        dp.shutdown.push("down")
+    }
+    fn on_startup(name: str, mut ctx: aiogram.LifecycleContext) { say("startup $name bots=${ctx.bots.len()} bot=${ctx.bot.id()} k=${shown(ctx.data.get_view("k"))}") }
+    fn on_shutdown(name: str, mut _ctx: aiogram.LifecycleContext) { say("shutdown $name") }
+    fn handle(_name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        let text = ctx.message()?.text.clone() ?? ""
+        let id = ctx.update.update_id
+        say("start $text $id bot=${ctx.bot.id()}")
+        let seconds: i64 = match text { "slow" => 3, "forever" => 1_000_000, _ => 0 }
+        if seconds > 0 {
+            std.tasks.sleep(std.time.seconds(seconds)) catch {
+                std.tasks.Cancelled {} => {
+                    say("cancelled $id")
+                    return .Done
+                },
+            }
+        }
+        if text == "stop" { ctx.stop_polling()? }
+        if text == "boom" { fail .Raised { class: "RuntimeError", message: "Kaboom!" } }
+        say("end $id")
+        match text {
+            "answer" => ctx.reply_with(aiogram.methods.SendMessage { chat_id: .Some(.Id(1)), text: "x" })?,
+            "bad answer" => ctx.reply_with(aiogram.methods.SendDice { chat_id: .Id(1) })?,
+            _ => .Done,
+        }
+    }
+}
+
+priv fn lines() -> Vec<str> needs { std.sim.Log } {
+    [ "${r.target.replace("aiogram.", "")}: ${r.msg}" for r in std.sim.Log.records() ]
+}
+
+/// Polls until something stops it. `stop_after` are milliseconds to [[aiogram.Dispatcher.stop_polling]].
+priv fn drive(options: aiogram.PollingOptions, tokens: [str] = ["42:TEST"], stop_after: i64 = 0) -> Ran
+    needs {
+        std.tasks.Tasks, std.sys.Clock, std.Log, std.sim.Log, std.sys.Signals, aiogram.fsm.EventIsolation, aiogram.fsm.Storage, aiogram.client.Session, aiogram.App,
+    } fails { aiogram.Error }
+{
+    let bots: Vec<aiogram.Bot> = []
+    for t in tokens { bots.push(aiogram.Bot.new(t)?) }
+    let dp = aiogram.Dispatcher.new()
+    let error = ""
+    scope {
+        let polling = fork { dp.start_polling(bots, options)? }
+        if stop_after > 0 {
+            pause(stop_after)
+            try { dp.stop_polling()?; say("stop_polling returned") } catch { e => say("stop_polling failed: $e") }
+        }
+        if std.tasks.Task.join(move polling) is .Err(e) { error = e.to_text() }
+    }
+    Ran { log: std.text.join(lines(), "\n"), ms: (std.sys.Clock.now() / 1_000_000).to_i64(), error }
+}
+/// What was logged, how long it took, and the error.
+priv struct Ran { log: str, ms: i64, error: str }
+
+priv layer World = { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Sim, std.sys.Signals.Test, aiogram.fsm.EventIsolation.Disabled, Storage.Nothing, App.Busy }
+
+/// Keeps no state.
+layer Storage.Nothing: aiogram.fsm.Storage {
+    fn set_state(_key: aiogram.fsm.StorageKey, _state: Option<str>) {}
+    fn get_state(_key: aiogram.fsm.StorageKey) -> Option<str> { .None }
+    fn set_data(_key: aiogram.fsm.StorageKey, _data: Map<str, std.json.Value>) {}
+    fn get_data(_key: aiogram.fsm.StorageKey) -> Map<str, std.json.Value> { Map.new() }
+    fn update_data(_key: aiogram.fsm.StorageKey, _data: Map<str, std.json.Value>) -> Map<str, std.json.Value> { Map.new() }
+}
+
+/// The lines that contain one of `words`, in order.
+priv fn only(log: str, words: [str]) -> str {
+    let kept: Vec<str> = []
+    for line in log.split("\n") {
+        let found = false
+        for w in words { if line.contains(w) { found = true } }
+        if found { kept.push(line.clone()) }
+    }
+    std.text.join(kept, "\n")
+}
+/// What happened to the handlers and when polling stopped, without the chatter.
+priv fn story(log: str) -> str { only(log, ["test: start ", "test: end", "test: cancelled", "stopped for bot", "test: shutdown", "were not", "Waiting", "returned", "Received"]) }
+
+test "polling asks for updates, confirms them and stops when a handler asks" {
+    provide { World, Session.Scripted(["[${text_update(5, "hi")},${text_update(6, "hi")}]", "[${text_update(7, "stop")}]"], 0, ME) } {
+        let data: Map<str, std.json.Value> = Map.new()
+        data.insert("k", .Str("v"))
+        let r = drive(aiogram.PollingOptions { data: move data })?
+        assert r.error == ""
+        assert r.log == """
+            test: startup up bots=1 bot=42 k="v"
+            dispatcher: Start polling
+            dispatcher: Run polling for bot @tbot id=42 - 'The "bot"'
+            test: getUpdates offset=none allowed=["message"] wait=10 timeout=70
+            test: getUpdates offset=7 allowed=["message"] wait=10 timeout=70
+            test: getUpdates offset=8 allowed=["message"] wait=10 timeout=70
+            test: start hi 5 bot=42
+            test: end 5
+            event: Update id=5 is handled. Duration 0 ms by bot id=42
+            test: start hi 6 bot=42
+            test: end 6
+            event: Update id=6 is handled. Duration 0 ms by bot id=42
+            test: start stop 7 bot=42
+            test: end 7
+            event: Update id=7 is handled. Duration 0 ms by bot id=42
+            dispatcher: Polling stopped for bot @tbot id=42 - 'The "bot"'
+            dispatcher: Polling stopped
+            test: shutdown down
+            """
+        assert r.ms < 100
+    }
+}
+
+test "stop_polling waits for the end, and refuses when there is nothing to stop" {
+    provide { World, Session.Scripted([], 0, ME) } {
+        let r = drive(aiogram.PollingOptions {}, ["42:TEST"], 30_000)?
+        assert r.error == "" && r.ms >= 30_000 && r.ms < 30_200
+        assert only(r.log, ["Polling stopped", "shutdown", "returned"]) == """
+            dispatcher: Polling stopped for bot @tbot id=42 - 'The "bot"'
+            dispatcher: Polling stopped
+            test: shutdown down
+            test: stop_polling returned
+            """
+        let dp = aiogram.Dispatcher.new()
+        assert (try dp.stop_polling()) is .Err(.Raised { message, .. }) && message == "Polling is not started"
+        assert (try dp.start_polling([])) is .Err(.Raised { message, .. }) && message == "At least one bot instance is required to start polling"
+    }
+}
+
+test "a second start waits for the first one to end" {
+    provide { World, Session.Scripted([], 0, ME) } {
+        let dp = aiogram.Dispatcher.new()
+        let bot = aiogram.Bot.new("42:TEST")?
+        scope {
+            let one = fork { dp.start_polling([bot.clone()])? }
+            let two = fork { dp.start_polling([bot.clone()])? }
+            pause(1000)
+            say("first stop ${(try dp.stop_polling()).is_ok()}")
+            pause(1000)
+            say("second stop ${(try dp.stop_polling()).is_ok()}")
+            assert std.tasks.Task.join(move one) is .Ok(())
+            assert std.tasks.Task.join(move two) is .Ok(())
+        }
+        assert only(std.text.join(lines(), "\n"), ["Start polling", "shutdown"]) == """
+            dispatcher: Start polling
+            test: shutdown down
+            dispatcher: Start polling
+            test: shutdown down
+            """
+        assert only(std.text.join(lines(), "\n"), ["stop "]) == "test: first stop true\ntest: second stop true"
+    }
+}
+
+test "a signal stops polling" {
+    provide { World, Session.Scripted(["[${text_update(1, "slow")}]"], 0, ME) } {
+        let dp = aiogram.Dispatcher.new()
+        let bot = aiogram.Bot.new("42:TEST")?
+        scope {
+            let polling = fork { dp.start_polling([bot.clone()], aiogram.PollingOptions { tasks_shutdown_timeout: .Some(std.time.seconds(5)) })? }
+            pause(1000)
+            assert std.sys.Signals.Test.is_watching(.Term) && std.sys.Signals.Test.is_watching(.Int)
+            std.sys.Signals.Test.inject(.Term)
+            assert std.tasks.Task.join(move polling) is .Ok(())
+        }
+        assert std.sys.Signals.Test.open_count() == 0
+        assert story(std.text.join(lines(), "\n")) == """
+            test: start slow 1 bot=42
+            dispatcher: Received SIGTERM signal
+            dispatcher: Polling stopped for bot @tbot id=42 - 'The "bot"'
+            dispatcher: Waiting up to 5 seconds for 1 update(s) to be handled
+            test: end 1
+            test: shutdown down
+            """
+    }
+}
+
+test "signals are left alone when told so" {
+    provide { World, Session.Scripted([], 0, ME) } {
+        let dp = aiogram.Dispatcher.new()
+        let bot = aiogram.Bot.new("42:TEST")?
+        scope {
+            let polling = fork { dp.start_polling([bot.clone()], aiogram.PollingOptions { handle_signals: false })? }
+            pause(1000)
+            assert !std.sys.Signals.Test.is_watching(.Term)
+            let stopped = (try dp.stop_polling()).is_ok()
+            assert std.tasks.Task.join(move polling) is .Ok(()) && stopped
+        }
+    }
+}
+
+test "shutdown waits for updates that are being handled" {
+    provide { World, Session.Scripted(["[${text_update(1, "slow")}]"], 0, ME) } {
+        let r = drive(aiogram.PollingOptions { tasks_shutdown_timeout: .Some(std.time.seconds(5)), tasks_concurrency_limit: .Some(1) }, ["42:TEST"], 1000)?
+        assert story(r.log) == """
+            test: start slow 1 bot=42
+            dispatcher: Polling stopped for bot @tbot id=42 - 'The "bot"'
+            dispatcher: Waiting up to 5 seconds for 1 update(s) to be handled
+            test: end 1
+            test: shutdown down
+            test: stop_polling returned
+            """
+        assert r.ms >= 3000 && r.ms < 3200
+    }
+}
+
+test "shutdown cancels what takes too long" {
+    provide { World, Session.Scripted(["[${text_update(1, "forever")},${text_update(2, "slow")}]"], 0, ME) } {
+        let r = drive(aiogram.PollingOptions { tasks_shutdown_timeout: .Some(std.time.millis(250)) }, ["42:TEST"], 2850)?
+        assert story(r.log) == """
+            test: start forever 1 bot=42
+            test: start slow 2 bot=42
+            dispatcher: Polling stopped for bot @tbot id=42 - 'The "bot"'
+            dispatcher: Waiting up to 0.25 seconds for 2 update(s) to be handled
+            test: end 2
+            dispatcher: 1 update(s) were not handled within 0.25 seconds, cancelling them
+            test: cancelled 1
+            test: shutdown down
+            test: stop_polling returned
+            """
+        assert r.ms < 3200
+    }
+}
+
+test "without a timeout shutdown doesn't wait, and the rest is cancelled after it" {
+    provide { World, Session.Scripted(["[${text_update(1, "forever")}]"], 0, ME) } {
+        let r = drive(aiogram.PollingOptions {}, ["42:TEST"], 1000)?
+        assert story(r.log) == """
+            test: start forever 1 bot=42
+            dispatcher: Polling stopped for bot @tbot id=42 - 'The "bot"'
+            test: shutdown down
+            test: cancelled 1
+            test: stop_polling returned
+            """
+        assert r.ms < 1200
+    }
+}
+
+test "one by one, an update waits for the last one and stops together with polling" {
+    provide { World, Session.Scripted(["[${text_update(1, "slow")},${text_update(2, "forever")},${text_update(3, "hi")}]"], 0, ME) } {
+        let r = drive(aiogram.PollingOptions { handle_as_tasks: false, tasks_shutdown_timeout: .Some(std.time.seconds(5)) }, ["42:TEST"], 5000)?
+        assert story(r.log) == """
+            test: start slow 1 bot=42
+            test: end 1
+            test: start forever 2 bot=42
+            test: cancelled 2
+            dispatcher: Polling stopped for bot @tbot id=42 - 'The "bot"'
+            test: shutdown down
+            test: stop_polling returned
+            """
+    }
+}
+
+test "the limit holds updates back for each bot" {
+    let batch = "[${text_update(1, "slow")},${text_update(2, "slow")},${text_update(3, "slow")},${text_update(4, "slow")},${text_update(5, "slow")}]"
+    provide { World, Session.Scripted([batch.clone()], 0, ME) } {
+        let r = drive(aiogram.PollingOptions { tasks_concurrency_limit: .Some(2) }, ["42:TEST"], 7000)?
+        // Two at a time: 1 and 2, then 3 and 4; the fifth starts after six seconds and is cut off at the
+        // seventh. Those that end together do so in any order.
+        let steps = only(r.log, ["test: start ", "test: end", "test: cancelled", "offset=6"]).split("\n")
+        assert steps.len() == 11
+        let starts = only(r.log, ["test: start "])
+        assert starts == "test: start slow 1 bot=42\ntest: start slow 2 bot=42\ntest: start slow 3 bot=42\ntest: start slow 4 bot=42\ntest: start slow 5 bot=42"
+        let running: i64 = 0
+        let most: i64 = 0
+        let ended: i64 = 0
+        let ended_before_confirming: i64 = 0
+        for s in steps {
+            if s.starts_with("test: start ") { running += 1 }
+            if s.starts_with("test: end") { running -= 1; ended += 1 }
+            if s.contains("offset=6") { ended_before_confirming = ended }
+            if running > most { most = running }
+        }
+        assert most == 2 && running == 1 && ended == 4
+        // The batch is confirmed once its last update has a place, which takes three to end.
+        assert ended_before_confirming >= 3 && steps[10] == "test: cancelled 5"
+    }
+}
+
+test "an update that waits for its turn when polling stops isn't handled" {
+    provide { World, Session.Scripted(["[${text_update(1, "slow")},${text_update(2, "hi")}]"], 0, ME) } {
+        let r = drive(aiogram.PollingOptions { tasks_concurrency_limit: .Some(1), tasks_shutdown_timeout: .Some(std.time.seconds(9)) }, ["42:TEST"], 1000)?
+        assert only(r.log, ["test: start ", "test: end"]) == "test: start slow 1 bot=42\ntest: end 1"
+        // And so it isn't confirmed either.
+        assert !r.log.contains("offset=3")
+    }
+}
+
+test "lost connections are retried with growing pauses" {
+    provide { World, Session.Scripted(["[${text_update(1, "stop")}]"], 2, ME) } {
+        let steady = aiogram.utils.backoff.BackoffConfig.new(1.0, 5.0, 1.5, 0.0)?
+        let r = drive(aiogram.PollingOptions { backoff: steady })?
+        assert only(r.log, ["Failed", "Sleep", "Connection", "HTTP", "test: start "]) == """
+            dispatcher: Failed to fetch updates - TelegramNetworkError: HTTP Client says - down
+            dispatcher: Sleep for 1.000000 seconds and try again... (tryings = 0, bot id = 42)
+            dispatcher: Failed to fetch updates - TelegramNetworkError: HTTP Client says - down
+            dispatcher: Sleep for 1.500000 seconds and try again... (tryings = 1, bot id = 42)
+            dispatcher: Connection established (tryings = 2, bot id = 42)
+            test: start stop 1 bot=42
+            """
+        assert r.ms >= 2500 && r.ms < 2600
+    }
+}
+
+test "a batch with an update that can't be read fails as a whole" {
+    provide { World, Session.Scripted(["[${text_update(1, "hi")},{\"update_id\":2,\"message\":5}]", "[${text_update(3, "stop")}]"], 0, ME) } {
+        let r = drive(aiogram.PollingOptions {})?
+        assert r.log.contains("Failed to fetch updates - ClientDecodeError: Failed to deserialize object")
+        assert only(r.log, ["test: start "]) == "test: start stop 3 bot=42"
+    }
+}
+
+test "a bot that can't say who it is stops everything" {
+    provide { World, Session.Scripted([], 0, "{}") } {
+        let r = drive(aiogram.PollingOptions {})?
+        assert r.error.starts_with("Failed to deserialize object")
+        assert only(r.log, ["Run polling", "Polling stopped", "shutdown"]) == "dispatcher: Polling stopped\ntest: shutdown down"
+    }
+}
+
+test "every bot polls and shutdown waits for the updates of all" {
+    provide { World, Session.Scripted(["[${text_update(1, "slow")}]"], 0, ME) } {
+        let r = drive(aiogram.PollingOptions { tasks_shutdown_timeout: .Some(std.time.seconds(5)) }, ["42:TEST", "43:TEST"], 1000)?
+        // The last bot is the one that startup and shutdown get.
+        assert r.log.contains("test: startup up bots=2 bot=43 k=none")
+        let all = story(r.log).split("\n")
+        assert std.text.join(all[0..2].to_vec(), "|") == "test: start slow 1 bot=42|test: start slow 1 bot=43"
+        assert r.log.contains("Polling stopped for bot @tbot id=42") && r.log.contains("Polling stopped for bot @tbot id=43")
+        assert std.text.join(all[4..all.len()].to_vec(), "|") == "dispatcher: Waiting up to 5 seconds for 2 update(s) to be handled|test: end 1|test: end 1|test: shutdown down|test: stop_polling returned"
+    }
+}
+
+test "answers returned by handlers are requested, and errors only logged" {
+    provide { World, Session.Scripted(["[${text_update(1, "answer")},${text_update(2, "bad answer")},${text_update(3, "boom")},${text_update(4, "stop")}]"], 0, ME) } {
+        let r = drive(aiogram.PollingOptions { handle_as_tasks: false })?
+        assert r.error == ""
+        assert only(r.log, ["test: call", "event: ", "Kaboom"]) == """
+            event: Update id=1 is handled. Duration 0 ms by bot id=42
+            test: call sendMessage by 42
+            event: Update id=2 is handled. Duration 0 ms by bot id=42
+            test: call sendDice by 42
+            event: Failed to make answer: TelegramBadRequest: Telegram server says - Bad Request: no
+            event: Update id=3 is not handled. Duration 0 ms by bot id=42
+            event: Cause exception while process update id=3 by bot id=42
+            RuntimeError: Kaboom!
+            event: Update id=4 is handled. Duration 0 ms by bot id=42
+            """
+    }
+}
+
+test "allowed_updates: the used ones, a list, or Telegram's choice" {
+    provide { World, Session.Scripted(["[${text_update(1, "stop")}]"], 0, ME) } {
+        assert drive(aiogram.PollingOptions { allowed_updates: .Only([]), polling_timeout: 3 })?.log.contains("allowed=[] wait=3 timeout=63")
+    }
+    provide { World, Session.Scripted(["[${text_update(1, "stop")}]"], 0, ME) } {
+        assert drive(aiogram.PollingOptions { allowed_updates: .Unset })?.log.contains("allowed=none wait=10")
+    }
+}
+
+/// The same on operating system threads and the real clock.
+priv layer Threads = { std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Sim, std.sys.Signals.Test, aiogram.fsm.EventIsolation.Disabled, Storage.Nothing, App.Busy }
+
+test "on threads: updates are handled at once, waited for, and a long request is cut off" {
+    provide { Threads, Session.Scripted(["[${text_update(1, "forever")},${text_update(2, "hi")},${text_update(3, "forever")}]"], 0, ME) } {
+        let timer = std.time.Timer.start()
+        let r = drive(aiogram.PollingOptions { tasks_shutdown_timeout: .Some(std.time.millis(200)) }, ["42:TEST", "43:TEST"], 300)?
+        let took = timer.elapsed_ms()
+        assert r.error == ""
+        assert took >= 500 && took < 5000
+        for step in ["start forever 1", "start hi 2", "end 2", "start forever 3", "cancelled 1", "cancelled 3"] {
+            assert only(r.log, [step.clone()]).split("\n").len() == 2
+        }
+        assert only(r.log, ["Waiting", "were not", "shutdown", "returned"]) == """
+            dispatcher: Waiting up to 0.2 seconds for 4 update(s) to be handled
+            dispatcher: 4 update(s) were not handled within 0.2 seconds, cancelling them
+            test: shutdown down
+            test: stop_polling returned
+            """
+    }
+}
+
+test "on threads: a handler stops polling, many times over" {
+    for _ in 0..20 {
+        provide { Threads, Session.Scripted(["[${text_update(1, "hi")},${text_update(2, "stop")},${text_update(3, "hi")}]"], 0, ME) } {
+            let r = drive(aiogram.PollingOptions { tasks_shutdown_timeout: .Some(std.time.seconds(5)) })?
+            assert r.error == ""
+            assert only(r.log, ["test: end"]).split("\n").len() == 3
+        }
+    }
+}

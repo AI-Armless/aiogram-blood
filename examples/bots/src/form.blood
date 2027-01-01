@@ -1,0 +1,89 @@
+/// finite_state_machine.py
+namespace bots.form
+
+fn form() -> aiogram.fsm.StatesGroup { aiogram.fsm.StatesGroup.new("Form", ["name", "like_bots", "language"]) }
+fn in_state(name: str) -> aiogram.Filter { aiogram.filters.state(aiogram.fsm.State.new("Form", name)) }
+fn text_is(word: str) -> aiogram.Filter { .Magic(aiogram.magic.F.path("text").casefold().eq(word.clone())) }
+
+layer App.Form: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage, std.sys.Clock, std.Log } {
+    fn routes(mut dp: aiogram.Router) {
+        let router = aiogram.Router.new("form")
+        router.message.register("start", [aiogram.filters.command_start()])
+        router.message.register("cancel", [aiogram.or_f(aiogram.filters.command("cancel"), text_is("cancel"))])
+        router.message.register("name", [in_state("name")])
+        router.message.register("dont_like", [in_state("like_bots"), text_is("no")])
+        router.message.register("like", [in_state("like_bots"), text_is("yes")])
+        router.message.register("unknown", [in_state("like_bots")])
+        router.message.register("language", [in_state("language")])
+        dp.include_router(move router)
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        let state = ctx.state ?? return .Unhandled
+        let message = ctx.message()?
+        let text = message.text.clone() ?? ""
+        match name {
+            "start" => {
+                state.set_state(.Some(form().state("name")?))?
+                say(ctx, "Hi there! What's your name?")?
+            },
+            "cancel" => {
+                let .Some(current) = state.get_state()? else { return .Done }
+                std.Log.info("Cancelling state '$current'")
+                state.clear()?
+                say(ctx, "Cancelled.")?
+            },
+            "name" => {
+                state.put("name", text)?
+                state.set_state(.Some(form().state("like_bots")?))?
+                let reply = message.answer("Nice to meet you, ${aiogram.HTML.quote(text)}!\nDid you like to write bots?")
+                let yes_no: Vec<Vec<aiogram.types.KeyboardButton>> = [[aiogram.types.KeyboardButton { text: "Yes" }, aiogram.types.KeyboardButton { text: "No" }]]
+                reply.reply_markup = .Some(aiogram.types.Ref.new(.ReplyKeyboardMarkup(aiogram.types.ReplyKeyboardMarkup { keyboard: move yes_no, resize_keyboard: .Some(true) })))
+                let _ = reply.emit(ctx.bot)?
+            },
+            "dont_like" => {
+                let data = state.get_data()?
+                state.clear()?
+                say(ctx, "Not bad not terrible.\nSee you soon.")?
+                summary(ctx, data, false)?
+            },
+            "like" => {
+                state.set_state(.Some(form().state("language")?))?
+                let reply = message.reply("Cool! I'm too!\nWhat programming language did you use for it?")
+                reply.reply_markup = no_keyboard()
+                let _ = reply.emit(ctx.bot)?
+            },
+            "unknown" => { let _ = message.reply("I don't understand you :(").emit(ctx.bot)? },
+            "language" => {
+                state.put("language", text)?
+                let data = state.get_data()?
+                state.clear()?
+                if std.text.ascii_lower_str(text) == "python" {
+                    let _ = message.reply("Python, you say? That's the language that makes my circuits light up! 😉").emit(ctx.bot)?
+                }
+                summary(ctx, data, true)?
+            },
+            _ => return .Unhandled,
+        }
+        .Done
+    }
+}
+
+fn no_keyboard() -> Option<aiogram.types.Ref<aiogram.types.ReplyMarkupUnion>> {
+    .Some(aiogram.types.Ref.new(.ReplyKeyboardRemove(aiogram.types.ReplyKeyboardRemove {})))
+}
+fn say(ctx: aiogram.Context, text: str) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let reply = ctx.message()?.answer(text.clone())
+    reply.reply_markup = no_keyboard()
+    let _ = reply.emit(ctx.bot)?
+}
+fn summary(ctx: aiogram.Context, data: Map<str, std.json.Value>, positive: bool) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let name = (data.get("name") ?? .Null).as_str() ?? ""
+    let language = (data.get("language") ?? .Null).as_str() ?? "<something unexpected>"
+
+    let rest = if positive { "you like to write bots with ${aiogram.HTML.quote(language)}." } else { "you don't like to write bots, so sad..." }
+    say(ctx, "I'll keep in mind that, ${aiogram.HTML.quote(name)}, $rest")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live, App.Form } { bots.poll() }
+}

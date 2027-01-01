@@ -1,0 +1,51 @@
+/// Ported from tests/test_utils/test_backoff.py.
+namespace aiogram.utils.backoff.tests
+
+test "a config must grow" {
+    for (min, max, factor) in [(1.0f64, 1.0f64, 2.0f64), (1.0, 1.0, 1.0), (1.0, 2.0, 0.5), (1.0, 2.0, 1.0), (2.0, 1.0, 2.0)] {
+        assert (try aiogram.utils.backoff.BackoffConfig.new(min, max, factor, 0.1)) is .Err(.Misuse { .. })
+    }
+    assert (try aiogram.utils.backoff.BackoffConfig.new(1.0, 1.0, 2.0, 0.1)) is .Err(.Misuse { message }) && message == "`max_delay` should be greater than `min_delay`"
+    assert (try aiogram.utils.backoff.BackoffConfig.new(1.0, 2.0, 1.0, 0.1)) is .Err(.Misuse { message }) && message == "`factor` should be greater than 1"
+    let c = aiogram.utils.backoff.BackoffConfig.new(1.0, 2.0, 1.2, 0.1)?
+    assert c.min_delay() == 1.0 && c.max_delay() == 2.0 && c.factor() == 1.2 && c.jitter() == 0.1
+}
+
+test "delays grow up to the limit" {
+    let b = aiogram.utils.backoff.Backoff.new(aiogram.utils.backoff.BackoffConfig.new(0.1, 1.0, 2.0, 0.0)?)
+    assert b.current_delay() == 0.0 && b.next_delay() == 0.1 && b.counter() == 0
+    let seen = [ b.next() for _ in 0..7 ]
+    assert seen == [0.1, 0.2, 0.4, 0.8, 1.0, 1.0, 1.0]
+    assert b.current_delay() == 1.0 && b.next_delay() == 1.0 && b.counter() == 7
+    assert b.to_text() == "Backoff(tryings=7, current_delay=1.0, next_delay=1.0)"
+    b.reset()
+    assert b.current_delay() == 0.0 && b.next_delay() == 0.1 && b.counter() == 0
+}
+
+test "jitter moves delays around the same mean" {
+    let config = aiogram.utils.backoff.BackoffConfig.new(1.0, 5.0, 1.3, 0.1)?
+    let b = aiogram.utils.backoff.Backoff.new(config, 7)
+    for _ in 0..50 { let _ = b.next() }
+    let n: f64 = 2000.0
+    let sum: f64 = 0.0
+    let squares: f64 = 0.0
+    for _ in 0..2000 {
+        let d = b.next()
+        sum += d
+        squares += (d - 5.0) * (d - 5.0)
+    }
+    assert sum / n > 4.98 && sum / n < 5.02
+    // The standard deviation is the jitter, not its variance.
+    assert squares / n > 0.008 && squares / n < 0.012
+    let fresh = aiogram.utils.backoff.Backoff.new(config, 1)
+    assert fresh.next() == 1.0
+}
+
+test "sleep waits and counts" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let b = aiogram.utils.backoff.Backoff.new(aiogram.utils.backoff.BackoffConfig.new(0.1, 1.0, 2.0, 0.0)?)
+        b.sleep()?
+        b.sleep()?
+        assert b.counter() == 2 && std.sys.Clock.now() == 300_000_000
+    }
+}

@@ -1,0 +1,56 @@
+namespace aiogram.user_context_tests
+
+priv const USER: str = r#"{"id":5,"is_bot":false,"first_name":"Test"}"#
+priv const CHAT: str = r#"{"id":1,"type":"private","title":"Test"}"#
+
+priv fn of(body: str) -> aiogram.EventContext fails { std.json.Bad } {
+    aiogram.EventContext.of_update(std.json.decode<aiogram.types.Update>("{\"update_id\":1,$body}")?)
+}
+
+test "only the sender of a premium boost is its user" {
+    for (source, user) in [("premium", Option<i64>.Some(5)), ("gift_code", .None), ("giveaway", .None)] {
+        let extra = if source == "giveaway" { ",\"giveaway_message_id\":1" } else { "" }
+        let c = of("\"chat_boost\":{\"chat\":$CHAT,\"boost\":{\"boost_id\":\"x\",\"add_date\":1,\"expiration_date\":2,\"source\":{\"source\":\"$source\",\"user\":$USER$extra}}}")?
+        assert c.user_id() == user && c.chat_id() == .Some(1)
+    }
+}
+
+test "a stopped generation belongs to the user of the private chat" {
+    let c = of(r#""stopped_message_generation":{"chat":{"id":42,"type":"private","first_name":"Test","last_name":"User","username":"testuser"},"draft_id":7,"message_thread_id":9}"#)?
+    assert aiogram.types.peek(c.user) is .Some(u) && u.id == 42 && !u.is_bot && u.first_name == "Test" && u.last_name == .Some("User") && u.username == .Some("testuser")
+    assert c.thread_id == .Some(9)
+    let bare = of(r#""stopped_message_generation":{"chat":{"id":42,"type":"private"},"draft_id":7}"#)?
+    assert aiogram.types.peek(bare.user) is .Some(u) && u.first_name == ""
+}
+
+test "widget queries" {
+    let body = "\"id\":\"1\",\"from\":$USER,\"data\":\"d\",\"type\":{\"type\":\"data\"}"
+    let c = of("\"widget_query\":{$body,\"chat_instance\":\"i\",\"chat\":$CHAT}")?
+    assert c.chat_id() == .Some(1) && c.user_id() == .Some(5)
+    assert of("\"widget_query\":{$body,\"chat_instance\":\"i\"}")?.chat is .None
+    let shared = of("\"shared_widget_query\":{$body,\"widget_id\":\"w\"}")?
+    assert shared.chat is .None && shared.user_id() == .Some(5)
+}
+
+test "guest messages are marked" {
+    let m = "{\"message_id\":1,\"date\":1,\"chat\":$CHAT,\"from\":$USER,\"guest_query_id\":\"gq\"}"
+    assert of("\"guest_message\":$m")?.is_guest && !of("\"message\":$m")?.is_guest
+}
+
+test "messages on behalf of a chat keep who it is" {
+    for kind in ["message", "edited_message", "business_message", "edited_business_message"] {
+        let c = of("\"$kind\":{\"message_id\":1,\"date\":1,\"chat\":$CHAT,\"from\":$USER,\"sender_chat\":{\"id\":-2001,\"type\":\"channel\",\"title\":\"C\"}}")?
+        assert aiogram.types.peek(c.sender_chat) is .Some(s) && s.id == -2001
+        assert c.user_id() == .Some(5)
+    }
+}
+
+test "a topic counts only in a forum" {
+    for (flag, thread) in [("true", Option<i64>.Some(3)), ("false", .None)] {
+        assert of("\"message\":{\"message_id\":1,\"date\":1,\"chat\":$CHAT,\"message_thread_id\":3,\"is_topic_message\":$flag}")?.thread_id == thread
+        let q = of("\"callback_query\":{\"id\":\"1\",\"from\":$USER,\"chat_instance\":\"i\",\"message\":{\"message_id\":1,\"date\":1,\"chat\":$CHAT,\"message_thread_id\":3,\"is_topic_message\":$flag,\"business_connection_id\":\"b\"}}")?
+        assert q.thread_id == thread && q.business_connection_id == .Some("b") && q.user_id() == .Some(5)
+    }
+    let old = of("\"callback_query\":{\"id\":\"1\",\"from\":$USER,\"chat_instance\":\"i\",\"message\":{\"message_id\":1,\"date\":0,\"chat\":$CHAT}}")?
+    assert old.chat_id() == .Some(1) && old.thread_id is .None && old.business_connection_id is .None
+}

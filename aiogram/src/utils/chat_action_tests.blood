@@ -1,0 +1,128 @@
+/// Ported from tests/test_utils/test_chat_action.py, in virtual time.
+namespace aiogram.utils.chat_action.tests
+
+layer Session.Actions(takes: std.time.Duration, refuse: bool): aiogram.client.Session needs { std.Log, std.sys.Clock, std.tasks.Tasks } {
+    fn send(_bot: aiogram.Bot, request: aiogram.client.Request, _timeout: std.time.Duration) -> aiogram.client.RawResponse {
+        let fields = [ "${f.0}=${aiogram.client.form_value(f.1)}" for f in request.fields ]
+        aiogram.engine_tests.say("${std.sys.Clock.now() / 1_000_000} ${std.text.join(fields, " ")}")
+        let _ = try std.tasks.sleep(takes)
+        if refuse { aiogram.client.RawResponse { status: 400, body: r#"{"ok":false,"description":"no"}"# } } else { aiogram.client.RawResponse { status: 200, body: r#"{"ok":true,"result":true}"# } }
+    }
+    fn stream(_url: str, _headers: [(str, str)], _timeout: std.time.Duration, _chunk_size: u64, _on_chunk: ([u8]) -> bool) {}
+}
+priv layer World = { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Sim }
+priv fn sleep(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+
+test "each action has its constructor" {
+    let all = [
+        aiogram.utils.chat_action.ChatActionSender.typing(.Id(42)), aiogram.utils.chat_action.ChatActionSender.upload_photo(.Id(42)),
+        aiogram.utils.chat_action.ChatActionSender.record_video(.Id(42)), aiogram.utils.chat_action.ChatActionSender.upload_video(.Id(42)),
+        aiogram.utils.chat_action.ChatActionSender.record_voice(.Id(42)), aiogram.utils.chat_action.ChatActionSender.upload_voice(.Id(42)),
+        aiogram.utils.chat_action.ChatActionSender.upload_document(.Id(42)), aiogram.utils.chat_action.ChatActionSender.choose_sticker(.Id(42)),
+        aiogram.utils.chat_action.ChatActionSender.find_location(.Id(42)), aiogram.utils.chat_action.ChatActionSender.record_video_note(.Id(42)),
+        aiogram.utils.chat_action.ChatActionSender.upload_video_note(.Id(42)),
+    ]
+    let names = [ s.action.clone() for s in all ]
+    assert names == ["typing", "upload_photo", "record_video", "upload_video", "record_voice", "upload_voice", "upload_document", "choose_sticker", "find_location", "record_video_note", "upload_video_note"]
+    for s in all { assert s.chat_id == .Id(42) && s.business_connection_id is .None && s.interval.ns == 5_000_000_000 && s.initial_sleep.ns == 0 }
+}
+
+test "the action is repeated until the work is done" {
+    provide { World, Session.Actions(std.time.millis(100), false) } {
+        let bot = aiogram.Bot.new("42:TEST")?
+        let s = aiogram.utils.chat_action.ChatActionSender { business_connection_id: .Some("BC1"), message_thread_id: .Some(7), ..aiogram.utils.chat_action.ChatActionSender.typing(.Id(1)) }
+        let answer = s.run(bot) { sleep(12_000); 42u64 }
+        assert answer == 42
+        // The interval counts from the start of a request, and the end doesn't wait for it.
+        assert std.sys.Clock.now() == 12_000_000_000
+        let rest = "chat_id=1 action=typing business_connection_id=BC1 message_thread_id=7"
+        assert aiogram.engine_tests.said() == "0 $rest\n5000 $rest\n10000 $rest"
+    }
+}
+
+test "the log" {
+    provide { World, Session.Actions(std.time.millis(0), false) } {
+        let bot = aiogram.Bot.new("42:TEST")?
+        aiogram.utils.chat_action.ChatActionSender.find_location(.Username("@c")).run(bot) { sleep(6000) }
+        let all: Vec<str> = []
+        for r in std.sim.Log.records() { if r.target == "aiogram.utils.chat_action" { all.push("${r.level.as_str()} ${r.msg}") } }
+        assert std.text.join(all, "\n") == """
+            debug Started chat action 'find_location' sender in chat_id=@c via bot id=42
+            debug Sent chat action 'find_location' to chat_id=@c via bot 42 (already sent actions 0)
+            debug Sent chat action 'find_location' to chat_id=@c via bot 42 (already sent actions 1)
+            debug Finished chat action 'find_location' sender in chat_id=@c via bot id=42
+            """
+    }
+}
+
+test "quick work with an initial sleep shows nothing" {
+    provide { World, Session.Actions(std.time.millis(0), false) } {
+        let bot = aiogram.Bot.new("42:TEST")?
+        let s = aiogram.utils.chat_action.ChatActionSender { initial_sleep: std.time.millis(500), ..aiogram.utils.chat_action.ChatActionSender.typing(.Id(1)) }
+        s.run(bot) { sleep(400) }
+        assert aiogram.engine_tests.said() == "" && std.sys.Clock.now() == 400_000_000
+        s.run(bot) { sleep(600) }
+        assert aiogram.engine_tests.said() == "900 chat_id=1 action=typing"
+    }
+}
+
+priv struct Broken { n: u64 }
+priv fn breaks() needs { std.tasks.Tasks } fails { Broken } {
+    sleep(100)
+    fail Broken { n: 3 }
+}
+
+test "a failure of the work comes through, a failure of sending doesn't" {
+    provide { World, Session.Actions(std.time.millis(0), true) } {
+        let bot = aiogram.Bot.new("42:TEST")?
+        let s = aiogram.utils.chat_action.ChatActionSender.typing(.Id(1))
+        let got = try { s.run(bot) { try breaks() }?; 0u64 } catch { Broken { n } => n }
+        assert got == 3
+        assert s.run(bot) { sleep(12_000); 1u64 } == 1
+        // It gives up after the first refusal.
+        assert aiogram.engine_tests.said() == "0 chat_id=1 action=typing\n100 chat_id=1 action=typing"
+    }
+}
+
+priv fn message(extra: str, flag: Option<str>) -> aiogram.Context fails { aiogram.Error, std.json.Bad } {
+    let raw = "{\"update_id\":1,\"message\":{\"message_id\":1,\"date\":1,\"chat\":{\"id\":42,\"type\":\"private\"}$extra}}"
+    let flags: Map<str, std.json.Value> = Map.new()
+    if flag is .Some(f) { flags.insert("chat_action", std.json.Value.parse(f)?) }
+    aiogram.Context {
+        bot: aiogram.Bot.new("42:TEST")?, update: std.json.decode(raw)?, raw: std.json.Value.parse(raw)?, event_type: "message",
+        handler: .Some(aiogram.HandlerInfo { name: "h", flags: move flags }),
+    }
+}
+priv fn described(ctx: aiogram.Context) -> str {
+    match aiogram.utils.chat_action.sender_for(ctx) {
+        .Some(s) => "${s.action} ${s.interval.ns / 1_000_000} ${s.initial_sleep.ns / 1_000_000} thread=${s.message_thread_id ?? 0} business=${s.business_connection_id ?? "-"}",
+        .None => "nothing",
+    }
+}
+
+test "the middleware reads the flag of the handler and the message" {
+    for (flag, want) in [
+        (Option<str>.None, "typing 5000 0"), (.Some("true"), "typing 5000 0"), (.Some("null"), "typing 5000 0"), (.Some("\"\""), "typing 5000 0"),
+        (.Some("\"sticker\""), "sticker 5000 0"), (.Some(r#"{"action":"upload_photo"}"#), "upload_photo 5000 0"),
+        (.Some(r#"{"interval":1,"initial_sleep":0.5}"#), "typing 1000 500"), (.Some(r#"{"interval":0,"action":""}"#), "typing 5000 0"),
+    ] {
+        assert described(message("", flag)?) == "$want thread=0 business=-"
+    }
+    assert described(message(r#","message_thread_id":9,"is_topic_message":true,"business_connection_id":"BC1""#, .None)?) == "typing 5000 0 thread=9 business=BC1"
+    assert described(message(r#","message_thread_id":9"#, .None)?) == "typing 5000 0 thread=0 business=-"
+    let other = message("", .None)?
+    other.event_type = "update"
+    assert described(other) == "nothing"
+}
+
+test "the middleware shows the action while the handler runs" {
+    provide { World, Session.Actions(std.time.millis(0), false) } {
+        let ctx = message("", .Some("\"upload_photo\""))?
+        assert aiogram.utils.chat_action.chat_action_middleware(mut ctx, { mut c => { sleep(7000); c.put("seen", true); .Value(.Str("OK")) } }) is .Value(.Str(v)) && v == "OK"
+        assert ctx.get<bool>("seen") == .Some(true)
+        assert aiogram.engine_tests.said() == "0 chat_id=42 action=upload_photo\n5000 chat_id=42 action=upload_photo"
+        ctx.event_type = "update"
+        assert aiogram.utils.chat_action.chat_action_middleware(mut ctx, { mut _c => .Done }) is .Done
+        assert aiogram.engine_tests.said() == ""
+    }
+}

@@ -1,0 +1,133 @@
+/// Ported from tests/test_utils/test_callback_answer.py.
+namespace aiogram.utils.callback_answer.tests
+
+priv fn open() -> aiogram.utils.callback_answer.CallbackAnswer { aiogram.utils.callback_answer.CallbackAnswer.new(false) }
+
+test "an open answer can be changed, a sent one can't" {
+    let a = open()
+    assert !a.answered() && !a.disabled() && a.text() is .None && a.show_alert() is .None && a.url() is .None && a.cache_time() is .None
+    a.set_text(.Some("test"))?
+    a.set_show_alert(.Some(false))?
+    a.set_url(.Some("https://example.com"))?
+    a.set_cache_time(.Some(0))?
+    assert a.to_text() == "CallbackAnswer(answered=False, disabled=False, text='test', show_alert=False, url='https://example.com', cache_time=0)"
+    a.set_text(.None)?
+    a.disable()?
+    assert a.text() is .None && a.disabled()
+    a.set_disabled(false)?
+    assert !a.disabled()
+
+    let sent = aiogram.utils.callback_answer.CallbackAnswer.new(true)
+    assert sent.to_text() == "CallbackAnswer(answered=True, disabled=False)"
+    assert (try sent.set_disabled(true)) is .Err(.Misuse { message }) && message == "Can't change disabled state after answer"
+    assert (try sent.disable()) is .Err(_)
+    assert (try sent.set_text(.None)) is .Err(.Misuse { message }) && message == "Can't change text after answer"
+    assert (try sent.set_show_alert(.None)) is .Err(.Misuse { message }) && message == "Can't change show_alert after answer"
+    assert (try sent.set_url(.None)) is .Err(.Misuse { message }) && message == "Can't change url after answer"
+    assert (try sent.set_cache_time(.None)) is .Err(.Misuse { message }) && message == "Can't change cache_time after answer"
+}
+
+priv fn full() -> aiogram.utils.callback_answer.CallbackAnswerMiddleware {
+    aiogram.utils.callback_answer.CallbackAnswerMiddleware {
+        text: .Some("test"), show_alert: .Some(true), url: .Some("https://example.com"), cache_time: .Some(5),
+    }
+}
+
+test "the flag goes over the settings of the middleware" {
+    let plain = aiogram.utils.callback_answer.CallbackAnswerMiddleware {}
+    assert plain.construct_callback_answer(.Some(.Bool(true))) == open() && plain.construct_callback_answer(.None) == open()
+    let pre = aiogram.utils.callback_answer.CallbackAnswerMiddleware { pre: true, ..full() }
+    let a = pre.construct_callback_answer(.Some(.Bool(true)))
+    assert a.answered() && a.text() == .Some("test") && a.show_alert() == .Some(true) && a.url() == .Some("https://example.com") && a.cache_time() == .Some(5)
+    let flag = std.json.Value.parse(r#"{"pre":true,"disabled":true,"text":"another test","show_alert":false,"url":null,"cache_time":10}"#)?
+    let b = full().construct_callback_answer(.Some(move flag))
+    assert b.answered() && b.disabled() && b.text() == .Some("another test") && b.show_alert() == .Some(false) && b.url() is .None && b.cache_time() == .Some(10)
+    let some = full().construct_callback_answer(.Some(std.json.Value.parse(r#"{"text":"x"}"#)?))
+    assert some.text() == .Some("x") && some.cache_time() == .Some(5) && !some.answered()
+}
+
+/// Logs requests, and refuses them when told to.
+layer Session.Logged(refuse: bool): aiogram.client.Session needs { std.Log } {
+    fn send(_bot: aiogram.Bot, request: aiogram.client.Request, _timeout: std.time.Duration) -> aiogram.client.RawResponse {
+        let fields = [ "${f.0}=${aiogram.client.form_value(f.1)}" for f in request.fields ]
+        aiogram.engine_tests.say("${request.method} ${std.text.join(fields, " ")}")
+        if refuse { aiogram.client.RawResponse { status: 400, body: r#"{"ok":false,"description":"no"}"# } } else { aiogram.client.RawResponse { status: 200, body: r#"{"ok":true,"result":true}"# } }
+    }
+    fn stream(_url: str, _headers: [(str, str)], _timeout: std.time.Duration, _chunk_size: u64, _on_chunk: ([u8]) -> bool) {}
+}
+
+priv fn query(flag: str) -> aiogram.Context fails { aiogram.Error, std.json.Bad } {
+    let raw = r#"{"update_id":1,"callback_query":{"id":"7","from":{"id":42,"is_bot":false,"first_name":"Test"},"chat_instance":"test"}}"#
+    let flags: Map<str, std.json.Value> = Map.new()
+    flags.insert("callback_answer", std.json.Value.parse(flag)?)
+    aiogram.Context {
+        bot: aiogram.Bot.new("42:TEST")?, update: std.json.decode(raw)?, raw: std.json.Value.parse(raw)?, event_type: "callback_query",
+        handler: .Some(aiogram.HandlerInfo { name: "h", flags: move flags }),
+    }
+}
+/// One run of the middleware around a handler that says so and may change the answer.
+priv fn around(m: aiogram.utils.callback_answer.CallbackAnswerMiddleware, mut ctx: aiogram.Context, text: Option<str> = .None) -> aiogram.Outcome
+    needs { std.Log, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error }
+{
+    m.run(mut ctx, { mut c =>
+        aiogram.engine_tests.say("handler")
+        // As in the engine, the handler works on a copy of `data`, but on this very answer.
+        aiogram.in_scope(mut c, { mut own =>
+            if text is .None { return .Done }
+            try { own.edit_callback_answer() { mut a => a.set_text(text)? }?; .Done } catch { e => .Failed(e) }
+        })
+    })?
+}
+
+test "the query is answered before or after the handler, or not at all" {
+    for (flag, want) in [
+        ("true", "handler\nanswerCallbackQuery callback_query_id=7"),
+        (r#"{"pre":true,"cache_time":3}"#, "answerCallbackQuery callback_query_id=7 cache_time=3\nhandler"),
+        (r#"{"disabled":true}"#, "handler"),
+        (r#"{"disabled":true,"pre":true}"#, "handler"),
+    ] {
+        provide { std.sys.Clock.Fixed, std.Log.Sim, Session.Logged(false) } {
+            let ctx = query(flag)?
+            assert around(aiogram.utils.callback_answer.CallbackAnswerMiddleware {}, mut ctx)? is .Done
+            assert aiogram.engine_tests.said() == want
+            assert ctx.callback_answer is .None
+        }
+    }
+}
+
+test "a handler changes its answer, unless it is sent" {
+    provide { std.sys.Clock.Fixed, std.Log.Sim, Session.Logged(false) } {
+        let ctx = query("true")?
+        assert around(full(), mut ctx, .Some("Saved"))? is .Done
+        let all = std.sim.Log.records()
+        assert all[1].target == "aiogram.middlewares" && all[1].msg == "Answer to callback query id=7"
+        assert aiogram.engine_tests.said() == "handler\nanswerCallbackQuery callback_query_id=7 text=Saved show_alert=true url=https://example.com cache_time=5"
+        let early = query(r#"{"pre":true}"#)?
+        assert around(full(), mut early, .Some("Saved"))? is .Failed(.Misuse { message }) && message == "Can't change text after answer"
+        assert (try early.edit_callback_answer() { mut a => a.set_text(.None)? }) is .Err(.Misuse { message }) && message.contains("no CallbackAnswerMiddleware")
+    }
+}
+
+test "failures: of the handler it still answers, of the answer itself it reports" {
+    provide { std.sys.Clock.Fixed, std.Log.Sim, Session.Logged(false) } {
+        let ctx = query("true")?
+        let result = aiogram.utils.callback_answer.CallbackAnswerMiddleware {}.run(mut ctx, { mut _c => .Failed(.Misuse { message: "boom" }) })?
+        assert result is .Failed(_) && aiogram.engine_tests.said() == "answerCallbackQuery callback_query_id=7"
+    }
+    provide { std.sys.Clock.Fixed, std.Log.Sim, Session.Logged(true) } {
+        let ctx = query("true")?
+        assert (try around(aiogram.utils.callback_answer.CallbackAnswerMiddleware {}, mut ctx)) is .Err(.Api(_))
+        let early = query(r#"{"pre":true}"#)?
+        let _ = aiogram.engine_tests.said()
+        assert (try around(aiogram.utils.callback_answer.CallbackAnswerMiddleware {}, mut early)) is .Err(.Api(_))
+        assert !aiogram.engine_tests.said().contains("handler")
+    }
+}
+
+test "other events pass through" {
+    provide { std.sys.Clock.Fixed, std.Log.Sim, Session.Logged(false) } {
+        let ctx = aiogram.engine_tests.message_context()?
+        assert around(full(), mut ctx)? is .Done
+        assert aiogram.engine_tests.said() == "handler"
+    }
+}

@@ -1,0 +1,287 @@
+/// Built from tests/test_dispatcher/test_dispatcher.py and tests/test_fsm/test_middleware.py.
+namespace aiogram.dispatcher_tests
+
+/// One state for every key, and a word about each call.
+layer Storage.Same(state: Option<str>): aiogram.fsm.Storage needs { std.Log } {
+    fn set_state(_key: aiogram.fsm.StorageKey, _state: Option<str>) {}
+    fn get_state(_key: aiogram.fsm.StorageKey) -> Option<str> {
+        aiogram.engine_tests.say("get_state")
+        state.clone()
+    }
+    fn set_data(_key: aiogram.fsm.StorageKey, _data: Map<str, std.json.Value>) {}
+    fn get_data(_key: aiogram.fsm.StorageKey) -> Map<str, std.json.Value> { Map.new() }
+    fn update_data(_key: aiogram.fsm.StorageKey, _data: Map<str, std.json.Value>) -> Map<str, std.json.Value> { Map.new() }
+    fn close() { aiogram.engine_tests.say("storage closed") }
+}
+layer EventIsolation.Noted: aiogram.fsm.EventIsolation needs { std.Log } {
+    fn lock(key: aiogram.fsm.StorageKey, mut ctx: aiogram.Context, body: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome {
+        aiogram.engine_tests.say("lock ${key.chat_id}:${key.user_id}")
+        let result = body(mut ctx)
+        aiogram.engine_tests.say("unlock")
+        move result
+    }
+    fn close() { aiogram.engine_tests.say("isolation closed") }
+}
+priv layer World = { aiogram.engine_tests.Quiet, EventIsolation.Noted }
+
+priv fn records() -> str needs { std.sim.Log } {
+    let all: Vec<str> = []
+    for r in std.sim.Log.drain() { if r.target != "test" { all.push("${r.level.as_str()} ${r.target}: ${r.msg}") } }
+    std.text.join(all, "\n")
+}
+priv fn bot() -> aiogram.Bot fails { aiogram.Error } { aiogram.Bot.new("42:TEST")? }
+priv fn one_handler(name: str) -> aiogram.Router {
+    let r = aiogram.Router.new("root")
+    r.message.register(name)
+    move r
+}
+priv const TEXT: str = r#"{"update_id":42,"message":{"message_id":42,"date":1,"text":"test","chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"brand_new":1}}"#
+
+test "workflow data" {
+    provide { aiogram.engine_tests.App.Named(aiogram.Router.new("x")), World, Storage.Same(.None) } {
+        let dp = aiogram.Dispatcher.new()
+        assert dp.update.handlers.len() == 1 && dp.update.handlers[0].name == aiogram.LISTEN_UPDATE
+        assert dp.get<i64>("foo") is .None
+        dp.put("foo", 1i64)
+        assert dp.get<i64>("foo") == .Some(1)
+        let _ = dp.data.remove("foo")
+        assert dp.get<i64>("foo") is .None
+    }
+}
+
+test "feed_update gives the handler's result, and data under the call's own" {
+    provide { World, Storage.Same(.None), aiogram.engine_tests.App.Named(one_handler("text.1")) } {
+        let dp = aiogram.Dispatcher.new()
+        dp.put("k", "dispatcher")
+        dp.put("own", true)
+        let data: Map<str, std.json.Value> = Map.new()
+        data.insert("k", .Str("call"))
+        data.insert("extra", .Null)
+        assert dp.feed_update(bot()?, aiogram.engine_tests.message_update("test")?, data) is .Value(.Str(text)) && text == "test"
+        let all = std.sim.Log.records()
+        assert all.len() == 5 && all[2].msg == "text.1(extra k own) in root"
+        assert all[4].target == "aiogram.event" && all[4].msg == "Update id=1 is handled. Duration 0 ms by bot id=42"
+    }
+}
+
+test "feed_raw_update keeps fields this version doesn't know" {
+    provide { World, Storage.Same(.None), App.Raw } {
+        let dp = aiogram.Dispatcher.new()
+        assert dp.feed_raw_update(bot()?, TEXT) is .Value(v) && v.as_i64() == .Some(1)
+    }
+}
+layer App.Raw: aiogram.App {
+    fn routes(mut dp: aiogram.Router) { dp.message.register("raw") }
+    fn handle(_name: str, mut ctx: aiogram.Context) -> aiogram.Outcome {
+        match ctx.event_value().get_view("brand_new") { .Some(v) => .Value(v.to_owned()), .None => .Unhandled }
+    }
+}
+
+test "the built-in middlewares go first, then those of the dispatcher, its filters and the routers" {
+    provide { World, Storage.Same(.None), aiogram.engine_tests.App.Named(one_handler("h")) } {
+        let dp = aiogram.Dispatcher.new()
+        dp.update.outer_middleware("outer")
+        dp.update.filter(.Custom("add.role"))
+        dp.update.middleware("inner")
+        assert dp.feed_update(bot()?, aiogram.engine_tests.message_update("x")?) is .Done
+        assert aiogram.engine_tests.said() == """
+            lock 42:42
+            get_state
+            +outer()
+            check add.role(from_outer)
+            +inner(from_outer role)
+            h(from_inner from_outer role) in root
+            -inner(from_inner from_outer role)
+            -outer(from_outer)
+            unlock
+            """
+        dp.update.filter(.Custom("fail.update"))
+        assert dp.feed_update(bot()?, aiogram.engine_tests.message_update("x")?) is .Unhandled
+        let all = std.sim.Log.records()
+        assert all[all.len() - 1].msg == "Update id=1 is not handled. Duration 0 ms by bot id=42"
+        assert !aiogram.engine_tests.said().contains("inner")
+    }
+}
+
+test "an error goes to the error handlers, the nearest to the root first, and comes back if nobody takes it" {
+    let tree = one_handler("boom.1")
+    provide { World, Storage.Same(.None), aiogram.engine_tests.App.Named(tree.clone()) } {
+        let dp = aiogram.Dispatcher.new()
+        let result = dp.feed_update(bot()?, aiogram.engine_tests.message_update("x")?)
+        assert result is .Failed(.Raised { message, .. }) && message == "KABOOM"
+        assert records() == "info aiogram.event: Update id=1 is not handled. Duration 0 ms by bot id=42"
+        // The raw way logs it too.
+        let _ = dp.feed_raw_update(bot()?, TEXT)
+        assert records() == """
+            info aiogram.event: Update id=42 is not handled. Duration 0 ms by bot id=42
+            error aiogram.event: Cause exception while process update id=42 by bot id=42
+            RuntimeError: KABOOM
+            """
+    }
+    let child = aiogram.Router.new("child")
+    child.error.register("value.child")
+    tree.include_router(move child)
+    provide { World, Storage.Same(.None), aiogram.engine_tests.App.Named(tree.clone()) } {
+        assert aiogram.Dispatcher.new().feed_update(bot()?, aiogram.engine_tests.message_update("x")?) is .Value(.Str(v)) && v == "value.child"
+    }
+    tree.error.register("error.root")
+    provide { World, Storage.Same(.None), aiogram.engine_tests.App.Named(move tree) } {
+        assert aiogram.Dispatcher.new().feed_update(bot()?, aiogram.engine_tests.message_update("x")?) is .Value(.Str(v)) && v == "KABOOM"
+    }
+}
+
+test "an update of an unknown type is for the handlers of the dispatcher itself" {
+    provide { World, Storage.Same(.None), aiogram.engine_tests.App.Named(one_handler("h")) } {
+        let dp = aiogram.Dispatcher.new()
+        let text = r#"{"update_id":7,"event_of_tomorrow":{}}"#
+        assert dp.feed_raw_update(bot()?, text) is .Unhandled
+        assert records() == """
+            warn aiogram.dispatcher: Detected unknown update type.
+            Seems like Telegram Bot API was updated and you have installed not latest version of aiogram framework
+            debug aiogram.event: Unknown update type: {"update_id":7,"event_of_tomorrow":{}}
+            info aiogram.event: Update id=7 is not handled. Duration 0 ms by bot id=42
+            """
+        dp.update.register("value.update")
+        assert dp.feed_raw_update(bot()?, text) is .Value(_)
+        // The warning comes once.
+        assert !records().contains("warn")
+        // What a router leaves unhandled doesn't get here.
+        let quiet = aiogram.Dispatcher.new()
+        quiet.router.message.handlers = []
+        quiet.update.register("value.update")
+        assert quiet.feed_raw_update(bot()?, TEXT) is .Unhandled
+    }
+}
+
+priv const BROKEN: str = r#"{"update_id":42,"message":{"message_id":1,"date":1,"chat":{"id":1,"type":"private"},"photo":[{},{}]}}"#
+
+test "an update that can't be read is skipped and reported" {
+    let only_errors = one_handler("h")
+    only_errors.error.register("error.1")
+    provide { World, Storage.Same(.None), aiogram.engine_tests.App.Named(move only_errors) } {
+        let dp = aiogram.Dispatcher.new()
+        dp.put("test", "PASS")
+        let data: Map<str, std.json.Value> = Map.new()
+        data.insert("extra", .Str("value"))
+        let _ = dp.feed_raw_update(bot()?, BROKEN, data)
+        let all = std.sim.Log.drain()
+        assert all.len() == 3
+        assert all[0].target == "aiogram.webhook" && all[0].level == .Error
+        assert all[0].msg == "Update id=42 is skipped because it can't be validated by bot id=42: 1 validation errors, first: missing at file_id"
+        assert all[1].msg == "Skipped update: $BROKEN"
+        assert all[2].msg == "error.1(extra test) in root"
+    }
+}
+
+test "without an update id there is nothing to report" {
+    let tree = aiogram.Router.new("root")
+    tree.error.register("error.1")
+    provide { World, Storage.Same(.None), aiogram.engine_tests.App.Named(move tree) } {
+        let dp = aiogram.Dispatcher.new()
+        for text in ["[]", r#"{"update_id":"x"}"#, r#"{"update_id":true,"message":[]}"#, "not json"] {
+            assert dp.feed_raw_update(bot()?, text) is .Unhandled
+            assert records().starts_with("error aiogram.webhook: Update id=None is skipped")
+        }
+        assert aiogram.engine_tests.said() == ""
+    }
+}
+
+test "a failing error handler doesn't make a skipped update fail" {
+    let tree = aiogram.Router.new("root")
+    tree.error.register("boom.1")
+    provide { World, Storage.Same(.None), aiogram.engine_tests.App.Named(move tree) } {
+        assert aiogram.Dispatcher.new().feed_raw_update(bot()?, r#"{"update_id":42,"message":[]}"#) is .Unhandled
+        assert records().contains("error aiogram.event: Error handler failed for skipped update id=42 by bot id=42\nRuntimeError: KABOOM")
+    }
+}
+
+test "a request that Telegram refuses after the answer is only logged" {
+    provide { World, Storage.Same(.None), aiogram.engine_tests.App.Named(one_handler("h")) } {
+        let b = bot()?
+        let request = b.build_request(aiogram.methods.SendMessage { chat_id: .Some(.Id(42)), text: "test" })?
+        aiogram.silent_call_request(b, request)?
+        assert records() == "error aiogram.event: Failed to make answer: TelegramNetworkError: HTTP Client says - the session is offline"
+    }
+}
+
+test "startup and shutdown go down the tree; the storage closes before the callbacks" {
+    let root = aiogram.Router.new("root")
+    root.startup.push("1")
+    root.shutdown.push("1")
+    let child = aiogram.Router.new("child")
+    child.startup.push("2")
+    child.shutdown.push("2")
+    root.include_router(move child)
+    let broken = root.clone()
+    provide { World, Storage.Same(.None), aiogram.engine_tests.App.Named(move root) } {
+        let dp = aiogram.Dispatcher.new()
+        dp.put("k", 1i64)
+        dp.emit_startup([bot()?])?
+        assert aiogram.engine_tests.said() == "startup 1 in root with 1\nstartup 2 in child with 1"
+        dp.emit_shutdown([bot()?])?
+        assert aiogram.engine_tests.said() == "storage closed\nisolation closed\nshutdown 1 in root with 1\nshutdown 2 in child with 1"
+    }
+    broken.startup = ["boom"]
+    provide { World, Storage.Same(.None), aiogram.engine_tests.App.Named(move broken) } {
+        let dp = aiogram.Dispatcher.new()
+        assert (try dp.emit_startup([bot()?])) is .Err(.Raised { message, .. }) && message == "KABOOM"
+        assert aiogram.engine_tests.said() == "startup boom in root with 0"
+    }
+}
+
+// The FSM context
+
+test "which record an update gets" {
+    let channel: Option<i64> = .Some(-1001234567890)
+    // A chat-wide strategy does without the user, the others don't.
+    for strategy in [aiogram.fsm.Strategy.Chat, .ChatTopic] {
+        let key = aiogram.FsmConfig { strategy: strategy.clone() }.resolve_key(1, channel, .None, .Some(42))
+        assert key is .Some(k) && k.chat_id == -1001234567890 && k.user_id == -1001234567890 && k.thread_id == (if strategy is .ChatTopic { .Some(42) } else { .None })
+    }
+    for strategy in [aiogram.fsm.Strategy.UserInChat, .GlobalUser, .UserInTopic] {
+        assert aiogram.FsmConfig { strategy: strategy.clone() }.resolve_key(1, channel, .None, .Some(42)) is .None
+    }
+    let plain = aiogram.FsmConfig {}
+    assert plain.resolve_key(1, .None, .Some(7)) is .Some(k) && k.chat_id == 7 && k.user_id == 7
+    assert plain.resolve_key(1, .None, .None) is .None
+    assert plain.resolve_key(1, .Some(1), .Some(2)) is .Some(k) && !k.is_guest && k.destiny == "default"
+    assert plain.resolve_key(1, .Some(1), .Some(2), .None, .None, "default", true) is .Some(k) && k.is_guest
+}
+
+test "key_on_sender_chat tells the chats behind a placeholder user apart" {
+    for (enabled, chat, sender, want) in [
+        (false, (-1001i64, "supergroup"), Option<i64>.Some(-2001), Option<i64>.Some(136817688)),
+        (true, (-1001i64, "supergroup"), .Some(-2001), .Some(-2001)),
+        (true, (-1001i64, "supergroup"), .Some(-1001), .Some(-1001)),
+        (true, (-1001i64, "supergroup"), .None, .Some(136817688)),
+        (true, (-1001234567890i64, "channel"), .Some(-2001), .None),
+    ] {
+        let event = aiogram.EventContext {
+            chat: .Some(aiogram.types.Ref.new(aiogram.types.Chat { id: chat.0, r#type: chat.1.clone() })),
+            user: if chat.1 == "channel" { .None } else { .Some(aiogram.types.Ref.new(aiogram.types.User { id: 136817688, is_bot: true, first_name: "Channel" })) },
+            sender_chat: match sender { .Some(id) => .Some(aiogram.types.Ref.new(aiogram.types.Chat { id, r#type: "channel" })), .None => .None },
+        }
+        let found = aiogram.FsmConfig { key_on_sender_chat: enabled }.resolve_event_context(42, event)
+        match want {
+            .Some(user) => { assert found is .Some(c) && c.key.user_id == user && c.key.chat_id == chat.0 && c.key.bot_id == 42 },
+            .None => { assert found is .None },
+        }
+    }
+}
+
+test "handlers get the state, and no lock is taken without FSM" {
+    provide { aiogram.engine_tests.Quiet, EventIsolation.Noted, Storage.Same(.Some("Form:age")), aiogram.engine_tests.App.Named(one_handler("state.1")) } {
+        let dp = aiogram.Dispatcher.new(aiogram.DispatcherOptions { fsm: aiogram.FsmConfig { key_on_sender_chat: true } })
+        let update = aiogram.engine_tests.message_update("x")?
+        assert dp.feed_update(bot()?, update.clone()) is .Value(.Str(v)) && v == "42:42"
+        assert aiogram.engine_tests.said() == "lock 42:42\nget_state\nstate.1() in root\nunlock"
+        let off = aiogram.Dispatcher.new(aiogram.DispatcherOptions { fsm: aiogram.FsmConfig { disabled: true } })
+        assert off.feed_update(bot()?, move update) is .Value(.Str(v)) && v == "none"
+        assert aiogram.engine_tests.said() == "state.1() in root"
+    }
+}
+
+test "stop_polling is for updates that came from polling" {
+    let ctx = aiogram.engine_tests.message_context()?
+    assert (try ctx.stop_polling()) is .Err(.Raised { message, .. }) && message == "Polling is not started"
+}

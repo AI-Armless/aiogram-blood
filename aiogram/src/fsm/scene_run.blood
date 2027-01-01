@@ -1,0 +1,414 @@
+namespace aiogram.fsm
+
+/// Target of the log lines of scenes (`aiogram.loggers.scene`).
+priv const LOGGER: str = "aiogram.scene"
+priv fn note(text: () -> str) needs { std.Log } { if std.Log.enabled(.Debug, LOGGER) { std.Log.log(.Debug, LOGGER, text()) } }
+
+/// How many scenes back a user can go.
+pub const HISTORY_SIZE: u64 = 10
+pub const HISTORY_DESTINY: str = "scenes_history"
+
+/// Remembers the states and data a user left behind (`HistoryManager`), in the data of a record
+/// with a destiny of its own: `{"history": [{"state": "first", "data": {..}}, ..]}`.
+@derive(Eq)
+pub struct HistoryManager {
+    priv state: FSMContext,
+    priv history: FSMContext,
+    priv size: u64,
+}
+pub fn HistoryManager.new(state: FSMContext, destiny: str = HISTORY_DESTINY, size: u64 = HISTORY_SIZE) -> HistoryManager {
+    HistoryManager {
+        state: state.clone(), history: FSMContext { key: StorageKey { destiny: destiny.clone(), ..state.key.clone() } }, size,
+    }
+}
+
+priv fn HistoryManager.read(h: HistoryManager) -> Vec<Record> needs { Storage } fails { aiogram.Error } {
+    let out: Vec<Record> = []
+    if h.history.get_data()?.get_view("history") is .Some(.List(items)) {
+        for i in 0..items.len() {
+            out.push(Record {
+                state: match items[i].get_view("state") { .Some(s) => s.as_str(), .None => .None },
+                data: match items[i].get_view("data") { .Some(d) => from_object(d), .None => Map.new() },
+            })
+        }
+    }
+    move out
+}
+priv fn HistoryManager.write(h: HistoryManager, records: [Record]) needs { Storage } fails { aiogram.Error } {
+    let items: Vec<std.json.Value> = []
+    for r in records {
+        let keys: Vec<str> = ["state", "data"]
+        let values: Vec<std.json.Value> = [match r.state { .Some(s) => .Str(s.clone()), .None => .Null }, to_object(r.data)]
+        items.push(.Object { keys: move keys.items, values: move values.items })
+    }
+    let change: Map<str, std.json.Value> = Map.new()
+    change.insert("history", .List(move items.items))
+    let _ = h.history.update_data(change)?
+}
+
+/// Adds a record, forgetting the oldest beyond the size.
+pub fn HistoryManager.push(h: HistoryManager, state: Option<str>, data: Map<str, std.json.Value>) needs { Storage, std.Log } fails { aiogram.Error } {
+    let all = h.read()?
+    all.push(Record { state: state.clone(), data: data.clone() })
+    let from = if all.len() > h.size { all.len() - h.size } else { 0 }
+    note() { "Push state=${state ?? "None"} data=${json_dumps(data)} to history" }
+    h.write(all.view_of()[from..])?
+}
+/// Takes the last record out.
+pub fn HistoryManager.pop(h: HistoryManager) -> Option<Record> needs { Storage, std.Log } fails { aiogram.Error } {
+    let all = h.read()?
+    let last = all.pop() catch { _ => return .None }
+    if all.is_empty() { h.history.set_data(Map.new())? } else { h.write(all)? }
+    note() { "Pop state=${last.state ?? "None"} data=${json_dumps(last.data)} from history" }
+    .Some(move last)
+}
+/// The last record.
+pub fn HistoryManager.get(h: HistoryManager) -> Option<Record> needs { Storage } fails { aiogram.Error } {
+    let all = h.read()?
+    if all.is_empty() { .None } else { all.get_cloned(all.len() - 1) }
+}
+/// Every record, the oldest first.
+pub fn HistoryManager.all(h: HistoryManager) -> Vec<Record> needs { Storage } fails { aiogram.Error } { h.read()? }
+pub fn HistoryManager.clear(h: HistoryManager) needs { Storage, std.Log } fails { aiogram.Error } {
+    note() { "Clear history" }
+    h.history.set_data(Map.new())?
+}
+/// Remembers the state and data the user has now.
+pub fn HistoryManager.snapshot(h: HistoryManager) needs { Storage, std.Log } fails { aiogram.Error } {
+    let state = h.state.get_state()?
+    let data = h.state.get_data()?
+    h.push(state, data)?
+}
+/// Puts the last record back and returns its state; without one the user has no state and no data.
+pub fn HistoryManager.rollback(h: HistoryManager) -> Option<str> needs { Storage, std.Log } fails { aiogram.Error } {
+    let found = h.pop()?
+    if found is .Some(r) { note() { "Rollback to state=${r.state ?? "None"} data=${json_dumps(r.data)}" } }
+    let previous = (move found) ?? Record {}
+    h.state.set_raw_state(previous.state)?
+    h.state.set_data(previous.data)?
+    previous.state.clone()
+}
+
+/// The scenes as one update sees them (`data["scenes"]`). Use it through [[aiogram.fsm.scenes]]
+/// and [[aiogram.fsm.wizard]].
+pub struct ScenesManager {
+    priv scenes: Vec<SceneConfig>,
+    /// What the actions of a scene that is entered find in `ctx.data`.
+    priv data: Map<str, std.json.Value>,
+    /// The scene whose handler or action runs now.
+    priv wizard: Option<Wizard>,
+}
+/// One scene at work (`SceneWizard`).
+priv struct Wizard { priv scene: SceneConfig, priv data: Map<str, std.json.Value> }
+
+priv fn merged(base: Map<str, std.json.Value>, over: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+    let out = base.clone()
+    over.for_each { k, v => { out.insert(k.clone(), v.clone()) } }
+    move out
+}
+
+priv fn missing_key(name: str) -> aiogram.Error {
+    scene_error("Scene context key '$name' is not available. Ensure FSM is enabled and pipeline is intact.")
+}
+priv fn state_of(ctx: aiogram.Context) -> FSMContext fails { aiogram.Error } {
+    match ctx.state { .Some(s) => s.clone(), .None => fail missing_key("state") }
+}
+/// The scene with this state, `.None` when it isn't registered.
+priv fn find_scene(ctx: aiogram.Context, state: Option<str>) -> Option<SceneConfig> fails { aiogram.Error } {
+    match ctx.scenes {
+        .Some(m) => {
+            for s in m.scenes { if s.state == state { return .Some(s.clone()) } }
+            .None
+        },
+        .None => fail missing_key("scenes"),
+    }
+}
+priv fn manager_data(ctx: aiogram.Context) -> Map<str, std.json.Value> { match ctx.scenes { .Some(m) => m.data.clone(), .None => Map.new() } }
+/// Takes the manager out, changes it and puts it back.
+priv fn change_manager(mut ctx: aiogram.Context, f: (mut ScenesManager) -> ()) {
+    let m: Option<ScenesManager> = std.mem.replace(mut ctx.scenes, .None)
+    if move m is .Some(found) {
+        f(mut found)
+        ctx.scenes = .Some(move found)
+    }
+}
+
+/// `ScenesManager.enter`.
+priv fn enter_scene(mut ctx: aiogram.Context, state: Option<str>, check_active: bool, data: Map<str, std.json.Value>)
+    needs { aiogram.App, Storage, std.Log } fails { aiogram.Error }
+{
+    let current = state_of(ctx)?
+    if data.len() > 0 { change_manager(mut ctx, { mut m => m.data = merged(m.data, data) }) }
+    if check_active { close_scene(mut ctx, data)? }
+    match find_scene(ctx, state)? {
+        .Some(scene) => {
+            let w = Wizard { scene: move scene, data: manager_data(ctx) }
+            enter_wizard(mut ctx, w, data)?
+        },
+        .None => {
+            if state is .Some(_) { fail unknown_scene(state) }
+            current.set_state(.None)?
+        },
+    }
+}
+/// `ScenesManager.close`.
+priv fn close_scene(mut ctx: aiogram.Context, data: Map<str, std.json.Value>) needs { aiogram.App, Storage, std.Log } fails { aiogram.Error } {
+    let now = state_of(ctx)?.get_state()?
+    if find_scene(ctx, now)? is .Some(scene) {
+        let w = Wizard { scene: scene.clone(), data: manager_data(ctx) }
+        exit_wizard(mut ctx, w, data)?
+    }
+}
+
+priv fn history_of(ctx: aiogram.Context) -> HistoryManager fails { aiogram.Error } { HistoryManager.new(state_of(ctx)?) }
+
+priv fn enter_wizard(mut ctx: aiogram.Context, w: Wizard, data: Map<str, std.json.Value>) needs { aiogram.App, Storage, std.Log } fails { aiogram.Error } {
+    note() { "Entering scene ${repr_state(w.scene.state)}" }
+    let state = state_of(ctx)?
+    if w.scene.reset_data_on_enter == .Some(true) { state.set_data(Map.new())? }
+    if w.scene.reset_history_on_enter == .Some(true) { history_of(ctx)?.clear()? }
+    state.set_raw_state(w.scene.state)?
+    act(mut ctx, w, .Enter, data)?
+}
+priv fn leave_wizard(mut ctx: aiogram.Context, w: Wizard, with_history: bool, data: Map<str, std.json.Value>) needs { aiogram.App, Storage, std.Log } fails { aiogram.Error } {
+    note() { "Leaving scene ${repr_state(w.scene.state)}" }
+    if with_history { history_of(ctx)?.snapshot()? }
+    act(mut ctx, w, .Leave, data)?
+}
+priv fn exit_wizard(mut ctx: aiogram.Context, w: Wizard, data: Map<str, std.json.Value>) needs { aiogram.App, Storage, std.Log } fails { aiogram.Error } {
+    note() { "Exiting scene ${repr_state(w.scene.state)}" }
+    history_of(ctx)?.clear()?
+    act(mut ctx, w, .Exit, data)?
+    enter_scene(mut ctx, .None, false, data)?
+}
+priv fn back_wizard(mut ctx: aiogram.Context, w: Wizard, data: Map<str, std.json.Value>) needs { aiogram.App, Storage, std.Log } fails { aiogram.Error } {
+    note() { "Back to previous scene from scene ${w.scene.state ?? "None"}" }
+    leave_wizard(mut ctx, w, false, data)?
+    let previous = history_of(ctx)?.rollback()?
+    enter_scene(mut ctx, previous, false, data)?
+}
+priv fn goto_wizard(mut ctx: aiogram.Context, w: Wizard, state: str, data: Map<str, std.json.Value>) needs { aiogram.App, Storage, std.Log } fails { aiogram.Error } {
+    leave_wizard(mut ctx, w, true, data)?
+    enter_scene(mut ctx, .Some(state.clone()), false, data)?
+}
+
+/// Runs the scene's handler of `action` for this type of update, when there is one (`_on_action`).
+/// What the handler returns is ignored, as in Python.
+priv fn act(mut ctx: aiogram.Context, w: Wizard, action: SceneAction, data: Map<str, std.json.Value>) needs { aiogram.App, std.Log } fails { aiogram.Error } {
+    let scene = repr_state(w.scene.state)
+    note() { "Call action '$action' in scene $scene" }
+    let event_type = ctx.update.event_type() ?? ""
+    let any = false
+    let handler: Option<str> = .None
+    for a in w.scene.actions {
+        if a.action != action { continue }
+        any = true
+        if a.event_type == event_type { handler = .Some(a.handler.clone()) }
+    }
+    let Option.Some(name) = handler else {
+        if any { note() { "Action '$action' for event '$event_type' not found in scene $scene" } }
+        else { note() { "Action '$action' not found in scene $scene" } }
+        return
+    }
+    let result = with_wizard(mut ctx, w, merged(w.data, data), name)
+    match move result {
+        .Failed(e) => fail e,
+        // These are exceptions in Python. They travel as errors up to the handler, where
+        // `App.Scenes` turns them back.
+        .Skip => fail .Raised { class: SKIP.clone(), message: "" },
+        .Cancel => fail .Raised { class: CANCEL.clone(), message: "" },
+        _ => {},
+    }
+}
+priv const SKIP: str = "SkipHandler"
+priv const CANCEL: str = "CancelHandler"
+
+/// Runs the handler `name` as a part of the scene, with `data` as its `ctx.data`.
+priv fn with_wizard(mut ctx: aiogram.Context, w: Wizard, move data: Map<str, std.json.Value>, name: str) -> aiogram.Outcome needs { aiogram.App } {
+    let data_before = std.mem.replace(mut ctx.data, move data)
+    let outer: Option<Wizard> = .None
+    change_manager(mut ctx, { mut m => outer = std.mem.replace(mut m.wizard, .Some(w.clone())) })
+    let result = aiogram.App.handle(name, mut ctx) catch { e => .Failed(e) }
+    ctx.data = move data_before
+    change_manager(mut ctx, { mut m => m.wizard = outer.clone() })
+    move result
+}
+
+priv fn current_wizard(ctx: aiogram.Context) -> Wizard fails { aiogram.Error } {
+    let _ = state_of(ctx)?
+    let Option.Some(m) = ctx.scenes.view_of() else { fail missing_key("scenes") }
+    match m.wizard { .Some(w) => w.clone(), .None => fail scene_error("Scene is not initialized") }
+}
+
+/// The FSM context of the user; fails with a `SceneException` when the update has none.
+pub fn aiogram.Context.fsm(c: aiogram.Context) -> FSMContext fails { aiogram.Error } { state_of(c)? }
+
+/// Python's `ScenesManager`: entering and closing scenes from any handler.
+namespace aiogram.fsm.scenes
+
+/// Enters the scene with the state `scene`; the one the user is in exits first
+/// (`await scenes.enter(Quiz, **data)`).
+///
+/// `data` reaches the actions that run on the way in `ctx.data`. Fails with a `SceneException` when
+/// there is no such scene.
+pub fn enter(mut ctx: aiogram.Context, scene: str, data: Map<str, std.json.Value> = Map.new()) needs { aiogram.App, aiogram.fsm.Storage, std.Log } fails { aiogram.Error } {
+    aiogram.fsm.enter_scene(mut ctx, .Some(scene.clone()), true, data)?
+}
+/// Enters the scene without a state, or drops the state when there is none (`scenes.enter(None)`).
+pub fn enter_default(mut ctx: aiogram.Context, data: Map<str, std.json.Value> = Map.new()) needs { aiogram.App, aiogram.fsm.Storage, std.Log } fails { aiogram.Error } {
+    aiogram.fsm.enter_scene(mut ctx, .None, true, data)?
+}
+/// Exits the scene the user is in, if any (`await scenes.close()`).
+pub fn close(mut ctx: aiogram.Context, data: Map<str, std.json.Value> = Map.new()) needs { aiogram.App, aiogram.fsm.Storage, std.Log } fails { aiogram.Error } {
+    aiogram.fsm.close_scene(mut ctx, data)?
+}
+/// What the user can go back to.
+pub fn history(ctx: aiogram.Context) -> aiogram.fsm.HistoryManager fails { aiogram.Error } { aiogram.fsm.history_of(ctx)? }
+
+/// Python's `self.wizard`: moves between scenes from the handlers and actions of a scene. Called
+/// anywhere else, everything here fails with a `SceneException`.
+///
+/// `data` reaches the actions that run on the way in `ctx.data`. State data is in `ctx.fsm()?`.
+namespace aiogram.fsm.wizard
+
+/// Makes this scene the user's state and runs its `enter` action.
+pub fn enter(mut ctx: aiogram.Context, data: Map<str, std.json.Value> = Map.new()) needs { aiogram.App, aiogram.fsm.Storage, std.Log } fails { aiogram.Error } {
+    let w = aiogram.fsm.current_wizard(ctx)?
+    aiogram.fsm.enter_wizard(mut ctx, w, data)?
+}
+/// Runs the `leave` action, remembering the state and data in the history first unless told not to.
+pub fn leave(mut ctx: aiogram.Context, with_history: bool = true, data: Map<str, std.json.Value> = Map.new()) needs { aiogram.App, aiogram.fsm.Storage, std.Log } fails { aiogram.Error } {
+    let w = aiogram.fsm.current_wizard(ctx)?
+    aiogram.fsm.leave_wizard(mut ctx, w, with_history, data)?
+}
+/// Forgets the history, runs the `exit` action and leaves scenes for no state at all. The data stays.
+pub fn exit(mut ctx: aiogram.Context, data: Map<str, std.json.Value> = Map.new()) needs { aiogram.App, aiogram.fsm.Storage, std.Log } fails { aiogram.Error } {
+    let w = aiogram.fsm.current_wizard(ctx)?
+    aiogram.fsm.exit_wizard(mut ctx, w, data)?
+}
+/// Returns to the scene before this one, with the state and data it was left with.
+pub fn back(mut ctx: aiogram.Context, data: Map<str, std.json.Value> = Map.new()) needs { aiogram.App, aiogram.fsm.Storage, std.Log } fails { aiogram.Error } {
+    let w = aiogram.fsm.current_wizard(ctx)?
+    aiogram.fsm.back_wizard(mut ctx, w, data)?
+}
+/// Leaves this scene and enters it again.
+pub fn retake(mut ctx: aiogram.Context, data: Map<str, std.json.Value> = Map.new()) needs { aiogram.App, aiogram.fsm.Storage, std.Log } fails { aiogram.Error } {
+    let w = aiogram.fsm.current_wizard(ctx)?
+    let Option.Some(state) = w.scene.state.clone() else { fail .Raised { class: "AssertionError", message: "Scene state is not specified" } }
+    aiogram.fsm.goto_wizard(mut ctx, w, state, data)?
+}
+/// Leaves this scene for the one with the state `scene`. The `leave` action has run already when
+/// there turns out to be no such scene.
+pub fn goto(mut ctx: aiogram.Context, scene: str, data: Map<str, std.json.Value> = Map.new()) needs { aiogram.App, aiogram.fsm.Storage, std.Log } fails { aiogram.Error } {
+    let w = aiogram.fsm.current_wizard(ctx)?
+    aiogram.fsm.goto_wizard(mut ctx, w, scene, data)?
+}
+
+namespace aiogram
+
+/// Makes scenes work: list it after the program's own [[App]].
+///
+/// It includes the routers of the registry's scenes, prepares every event for them and does what a
+/// scene's handler asks for after it. All other names go to the program's layer as they are.
+pub layer App.Scenes(registry: fsm.SceneRegistry): App needs { App, fsm.Storage, std.Log } {
+    fn routes(mut dp: Router) {
+        App.routes(mut dp)
+        fsm.attach_scenes(registry, mut dp)
+    }
+    fn handle(name: str, mut ctx: Context) -> Outcome fails { Error } { fsm.handle_scene(registry, name, mut ctx) }
+    fn check(name: str, mut ctx: Context) -> bool fails { Error } {
+        match fsm.check_scene_state(name, ctx) { .Some(passed) => passed, .None => App.check(name, mut ctx)? }
+    }
+    fn around(name: str, mut ctx: Context, next: (mut Context) -> Outcome) -> Outcome fails { Error } {
+        if fsm.is_scene_middleware(name) {
+            registry.prepare(mut ctx)
+            let result = next(mut ctx)
+            return move result
+        }
+        let result = App.around(name, mut ctx, { mut c => next(mut c) })?
+        move result
+    }
+    ..
+}
+
+namespace aiogram.fsm
+
+/// Name of the outer middleware that puts [[aiogram.Context.scenes]] in place.
+priv const MIDDLEWARE: str = "SceneRegistry"
+
+/// Includes the scenes in `dp` and prepares every event for them.
+priv fn attach_scenes(r: SceneRegistry, mut dp: aiogram.Router) {
+    for event_type in aiogram.event_types() {
+        // First of all: Python does this around the whole update.
+        let _ = on_observer(mut dp, event_type, { mut o =>
+            let all: Vec<str> = [MIDDLEWARE.clone()]
+            for m in o.outer_middlewares { all.push(m.clone()) }
+            o.outer_middlewares = move all
+        })
+    }
+    for s in r.scenes { if s.router is .Some(router) { dp.include_router(router.clone()) } }
+}
+
+/// `ctx.scenes` for an update that has an FSM context (`SceneRegistry._middleware`).
+priv fn SceneRegistry.prepare(r: SceneRegistry, mut ctx: aiogram.Context) {
+    if ctx.state is .None { return }
+    ctx.scenes = .Some(ScenesManager { scenes: [ s.config.clone() for s in r.scenes ], data: ctx.data.clone(), wizard: .None })
+}
+
+priv fn is_scene_middleware(name: str) -> bool { name == MIDDLEWARE }
+/// Whether the user is in the scene of this filter; `.None` when the filter isn't one of scenes.
+priv fn check_scene_state(name: str, ctx: aiogram.Context) -> Option<bool> {
+    if !name.starts_with(STATE) { return .None }
+    .Some(name[STATE.len()..] == repr_state(ctx.raw_state))
+}
+
+/// `App.handle` of [[aiogram.App.Scenes]].
+priv fn handle_scene(r: SceneRegistry, name: str, mut ctx: aiogram.Context) -> aiogram.Outcome needs { aiogram.App, Storage, std.Log } {
+    let result = handle_scene_or_fail(r, name, mut ctx) catch { e => .Failed(e) }
+    // What an action returned to stop the handler that ran it, see `act`.
+    match result {
+        .Failed(.Raised { class, .. }) if class == SKIP => .Skip,
+        .Failed(.Raised { class, .. }) if class == CANCEL => .Cancel,
+        _ => move result,
+    }
+}
+priv fn handle_scene_or_fail(r: SceneRegistry, name: str, mut ctx: aiogram.Context) -> aiogram.Outcome needs { aiogram.App, Storage, std.Log } fails { aiogram.Error } {
+    if name.starts_with(ENTER) {
+        // `Scene.as_handler`.
+        let job = json_loads(name[ENTER.len()..]).ok() ?? Map.new()
+        let state: Option<str> = match job.get_view("state") { .Some(v) => v.as_str(), .None => .None }
+        let given = match job.get_view("data") { .Some(v) => from_object(v), .None => Map.new() }
+        let data = merged(given, ctx.data)
+        enter_scene(mut ctx, state, true, data)?
+        return .Done
+    }
+    if !name.starts_with("scene ") { return aiogram.App.handle(name, mut ctx)? }
+    for s in r.scenes {
+        // `scene 'quiz' #0 quiz.answer`, see `handler_name`.
+        let prefix = "scene ${repr_state(s.config.state)} #"
+        if !name.starts_with(prefix) { continue }
+        let rest = name[prefix.len()..].clone()
+        let i = std.num.parse_u64(rest[0..rest.find(" ") ?? rest.len()]) ?? s.handlers.len()
+        if i < s.handlers.len() { return run_handler(s.config, s.handlers[i], mut ctx)? }
+    }
+    fail scene_error("The scene of handler '$name' is not registered")
+}
+/// A handler of a scene with its `after` (`SceneHandlerWrapper`).
+priv fn run_handler(scene: SceneConfig, h: SceneHandler, mut ctx: aiogram.Context) -> aiogram.Outcome needs { aiogram.App, Storage, std.Log } fails { aiogram.Error } {
+    let _ = state_of(ctx)?
+    if ctx.scenes is .None { fail missing_key("scenes") }
+    let own = ctx.data.clone()
+    change_manager(mut ctx, { mut m => m.data = merged(m.data, own) })
+    let w = Wizard { scene: scene.clone(), data: own.clone() }
+    let result: aiogram.Outcome = if h.handler.is_empty() { .Done } else { with_wizard(mut ctx, w, own, h.handler) }
+    if result is .Failed(_) | .Skip | .Cancel { return move result }
+    let nothing: Map<str, std.json.Value> = Map.new()
+    match h.after {
+        .Some(.Exit) => exit_wizard(mut ctx, w, nothing)?,
+        .Some(.Back) => back_wizard(mut ctx, w, nothing)?,
+        .Some(.Leave) => leave_wizard(mut ctx, w, true, nothing)?,
+        .Some(.Goto(state)) => goto_wizard(mut ctx, w, state, nothing)?,
+        .None => {},
+    }
+    move result
+}

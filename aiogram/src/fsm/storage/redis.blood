@@ -1,0 +1,418 @@
+namespace aiogram.fsm
+
+/// Everything a Redis connection of the FSM needs from the host.
+pub layer RedisHost = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+
+/// Where Redis is, and how many connections to keep to it (`redis.asyncio.ConnectionPool`).
+pub struct RedisConfig {
+    pub connection: redis.Config = redis.Config { host: "localhost", protocol: .Resp2, connect_timeout_ms: 0 },
+    /// Certificates to trust instead of the system's.
+    pub roots: Option<tls.TrustStore> = .None,
+    /// Requests that need one more connection than this fail.
+    pub max_connections: u64 = 2_147_483_648,
+}
+
+/// Reads a URL with the options of redis-py: `redis://user:password@host:port/db?socket_timeout=5`.
+///
+/// Options: `db`, `protocol`, `client_name`, `max_connections`, `socket_timeout` and
+/// `socket_connect_timeout` (seconds), `username`, `password`. Ones that only tune the Python
+/// client (`socket_keepalive`, `retry_on_timeout`, `health_check_interval`, `decode_responses`,
+/// `encoding`) are accepted and do nothing. TLS always checks the certificate: a URL that turns
+/// this off is refused, and certificates of your own go into [[RedisConfig.roots]].
+pub fn RedisConfig.from_url(url: str) -> RedisConfig fails { aiogram.Error } {
+    let whole = with_host(url)
+    let parsed = std.url.parse_view(whole) catch { _ => fail .Raised { class: "ValueError", message: "invalid Redis URL" } }
+    let secure = std.text.eq_ignore_ascii_case(parsed.scheme, "rediss")
+    if std.text.eq_ignore_ascii_case(parsed.scheme, "unix") {
+        fail .Raised { class: "ValueError", message: "unix:// sockets are not supported, use redis://" }
+    }
+    let out = RedisConfig {}
+    if secure { out.connection.tls = .Require }
+    let db: Option<u32> = .None
+    let connect_timeout: Option<u64> = .None
+    let seen: Set<str> = []
+    let at: u64 = 0
+    let query = match parsed.query { .Some(q) => q.to_owned(), .None => "" }
+    loop {
+        let param = std.url.next_param(query, mut at) catch {
+            NotFound { .. } => break,
+            std.Malformed { .. } => fail .Raised { class: "ValueError", message: "invalid escape in the Redis URL" },
+        }
+        // The first value of an option counts, and empty ones don't.
+        if param.value.is_empty() || !seen.insert(param.key.clone()) { continue }
+        match param.key {
+            "db" => db = .Some(std.num.parse_u32(param.value) catch { _ => fail bad_option("db") }),
+            "protocol" => match param.value {
+                "2" => out.connection.protocol = .Resp2,
+                "3" => out.connection.protocol = .Resp3,
+                _ => fail .Raised { class: "ValueError", message: "protocol must be either 2 or 3" },
+            },
+            "client_name" => out.connection.client_name = param.value.clone(),
+            "username" => out.connection.username = param.value.clone(),
+            "password" => out.connection.password = param.value.clone(),
+            "max_connections" => out.max_connections = std.num.parse_u64(param.value) catch { _ => fail bad_option("max_connections") },
+            "socket_timeout" => {
+                let ms = option_ms(param)?
+                out.connection.read_timeout_ms = ms
+                out.connection.write_timeout_ms = ms
+            },
+            "socket_connect_timeout" => connect_timeout = .Some(option_ms(param)?),
+            "socket_keepalive" | "retry_on_timeout" | "health_check_interval" | "decode_responses" | "encoding" => {},
+            "ssl_cert_reqs" if param.value == "required" => {},
+            "ssl_check_hostname" if std.text.eq_ignore_ascii_case(param.value, "true") || param.value == "1" => {},
+            _ => fail .Raised { class: "ValueError", message: "option '${param.key}' of the Redis URL is not supported" },
+        }
+    }
+    if !secure && !std.text.eq_ignore_ascii_case(parsed.scheme, "redis") {
+        fail .Raised { class: "ValueError", message: "Redis URL must specify one of the following schemes (redis://, rediss://, unix://)" }
+    }
+    if out.max_connections == 0 { out.max_connections = RedisConfig {}.max_connections }
+    out.connection.connect_timeout_ms = connect_timeout ?? out.connection.read_timeout_ms
+    let colon = parsed.userinfo.find(":") ?? parsed.userinfo.len()
+    if colon > 0 { out.connection.username = percent_decoded(parsed.userinfo[0..colon])? }
+    if colon + 1 < parsed.userinfo.len() { out.connection.password = percent_decoded(parsed.userinfo[colon + 1..])? }
+    if !parsed.host.is_empty() { out.connection.host = percent_decoded(std.text.lower(parsed.host))?.replace("[", "").replace("]", "") }
+    if parsed.port is .Some(p) && p != 0 { out.connection.port = p }
+    // redis-py drops the slashes and ignores a path that isn't a number.
+    out.connection.db = db ?? (std.num.parse_u32(percent_decoded(parsed.path.to_owned())?.replace("/", "")) ?? 0)
+    move out
+}
+/// `redis://user@/0` names no host; Blood's URL parser wants one after a user.
+priv fn with_host(url: str) -> str {
+    let from = (url.find("://") ?? return url.clone()) + 3
+    let end = from
+    while end < url.len() && !(url.byte(end) is '/' | '?' | '#') { end += 1 }
+    if end > from && url.byte(end - 1) == '@' { "${url[0..end]}localhost${url[end..]}" } else { url.clone() }
+}
+priv fn bad_option(name: str) -> aiogram.Error { .Raised { class: "ValueError", message: "Invalid value for '$name' in connection URL." } }
+priv fn option_ms(p: std.url.Param) -> u64 fails { aiogram.Error } {
+    let seconds = std.num.parse_f64(p.value) catch { _ => fail bad_option(p.key) }
+    if !(seconds >= 0.0) { fail bad_option(p.key) }
+    (seconds * 1000.0).to_u64()
+}
+priv fn percent_decoded(raw: str) -> str fails { aiogram.Error } {
+    let out = ""
+    std.enc.push_percent_decode(mut out, raw) catch { _ => fail .Raised { class: "ValueError", message: "invalid escape in the URL" } }
+    move out
+}
+
+/// Connections to one Redis, opened as they are needed and shared by everything that uses the
+/// pool: a [[Storage.Redis]] and an [[EventIsolation.Redis]], for example.
+///
+/// ```blood
+/// let pool = aiogram.fsm.RedisPool.from_url("redis://localhost:6379/0")?
+/// defer pool.close()
+/// provide { aiogram.fsm.Storage.Redis(pool, .{}), aiogram.fsm.EventIsolation.Redis(pool, .{}) } { .. }
+/// ```
+pub struct RedisPool {
+    priv config: RedisConfig,
+    priv state: std.sync.Shared<std.sync.Mutex<RedisState>>,
+}
+priv struct RedisState {
+    /// Connections nobody uses, the last used one on top.
+    priv idle: Vec<redis.Client>,
+    /// Idle ones and those in use.
+    priv open: u64,
+}
+
+pub fn RedisPool.new(move config: RedisConfig) -> RedisPool {
+    RedisPool { config: move config, state: std.sync.Shared.new_mutex(RedisState { idle: Vec.new_linear<redis.Client>(), open: 0 }) }
+}
+pub fn RedisPool.from_url(url: str) -> RedisPool fails { aiogram.Error } { RedisPool.new(RedisConfig.from_url(url)?) }
+
+/// Closes the connections nobody is using. The pool stays usable and opens new ones on demand.
+pub fn RedisPool.disconnect(p: RedisPool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let idle = std.sync.Shared.with_mutex(p.state) { mut s =>
+        s.open -= s.idle.len_linear()
+        std.mem.replace(mut s.idle, Vec.new_linear<redis.Client>())
+    }
+    Vec.drain_with(move idle) { move c => c.close() }
+}
+/// Closes every connection. Nothing may use the pool any more.
+pub fn RedisPool.close(move p: RedisPool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    p.disconnect()
+    let RedisPool { state, .. } = move p
+    std.sync.Shared.release_mutex_with(move state) { move s =>
+        let RedisState { idle, .. } = move s
+        Vec.drain_with(move idle) { move c => c.close() }
+    }
+}
+
+/// Runs `command` on a connection of the pool, for requests of your own:
+/// `pool.with_client { mut c => try c.incr("visits") }?`.
+///
+/// A connection that was idle may have been closed by the server meanwhile. redis-py looks at the
+/// socket before it uses one; here the command is tried again on the next connection, and on a new
+/// one in the end.
+pub fn RedisPool.with_client<R>(p: RedisPool, command: (mut redis.Client) -> Result<R, redis.Error>) -> R
+    needs { RedisHost } fails { aiogram.Error }
+{
+    loop {
+        let (client, reused) = p.checkout()?
+        let result = command(mut client)
+        let broken = client.is_closed()
+        if broken {
+            std.sync.Shared.with_mutex(p.state) { mut s => s.open -= 1 }
+            client.close()
+        } else {
+            std.sync.Shared.with_mutex(p.state) { mut s => s.idle.push_linear(move client) }
+        }
+        match move result {
+            .Ok(r) => return move r,
+            .Err(e) => if !(broken && reused && e is .Io(_) | .Closed | .Protocol(_)) { fail redis_error(e) },
+        }
+    }
+}
+/// A connection, and whether it was used before.
+priv fn RedisPool.checkout(p: RedisPool) -> (redis.Client, bool) needs { RedisHost } fails { aiogram.Error } {
+    let idle = std.sync.Shared.with_mutex(p.state) { mut s => s.idle.try_pop() }
+    if move idle is .Some(c) { return (move c, true) }
+    let allowed = std.sync.Shared.with_mutex(p.state) { mut s =>
+        let free = s.open < p.config.max_connections
+        if free { s.open += 1 }
+        free
+    }
+    if !allowed { fail .Raised { class: "MaxConnectionsError", message: "Too many connections", bases: ["ConnectionError", "RedisError"] } }
+    let fresh = match p.config.roots {
+        .Some(roots) => try redis.Client.connect_with_roots(p.config.connection, roots.clone()),
+        .None => try redis.Client.connect(p.config.connection),
+    }
+    match move fresh {
+        .Ok(c) => (move c, false),
+        .Err(e) => {
+            std.sync.Shared.with_mutex(p.state) { mut s => s.open -= 1 }
+            fail redis_error(e)
+        },
+    }
+}
+
+/// The class and text of the exception redis-py raises for it.
+priv fn redis_error(e: redis.Error) -> aiogram.Error {
+    let (name, message): (str, str) = match e {
+        .Config(m) | .Unsupported(m) => ("ValueError", m.clone()),
+        .Io(m) | .Tls(m) => ("ConnectionError", m.clone()),
+        .Closed => ("ConnectionError", "Connection closed by server."),
+        .Timeout(m) => ("TimeoutError", m.clone()),
+        .Protocol(p) => ("InvalidResponse", "Protocol Error: $p"),
+        .Auth(m) => ("AuthenticationError", m.clone()),
+        .TypeMismatch { expected, got } => ("InvalidResponse", "expected $expected, got $got"),
+        .BufferLimit(m) => ("InvalidResponse", m.clone()),
+        .Server(s) => {
+            let code = s.code()
+            let class = match code {
+                "ERR" => "ResponseError", "OOM" => "OutOfMemoryError", "LOADING" => "BusyLoadingError",
+                "NOSCRIPT" => "NoScriptError", "READONLY" => "ReadOnlyError", "NOPERM" => "NoPermissionError",
+                "NOAUTH" | "WRONGPASS" => "AuthenticationError", "MOVED" => "MovedError", "ASK" => "AskError",
+                "TRYAGAIN" => "TryAgainError", "CLUSTERDOWN" => "ClusterDownError", "MASTERDOWN" => "MasterDownError",
+                // Other codes stay in the text.
+                _ => return .Raised { class: "ResponseError", message: if code.is_empty() { s.message() } else { "$code ${s.message()}" }, bases: ["RedisError"] },
+            }
+            (class, s.message())
+        },
+    }
+    .Raised { class: move name, message: move message, bases: ["RedisError"] }
+}
+
+/// Parameters of [[Storage.Redis]], those of Python's `RedisStorage`.
+pub struct RedisOptions {
+    /// Names the records. Scenes need `DefaultKeyBuilder { with_destiny: true }`.
+    pub key_builder: DefaultKeyBuilder = DefaultKeyBuilder {},
+    /// How long a state lives, in whole seconds; forever when not set.
+    pub state_ttl: Option<std.time.Duration> = .None,
+    /// How long data lives, in whole seconds; forever when not set.
+    pub data_ttl: Option<std.time.Duration> = .None,
+}
+
+/// Keeps states and data in Redis: the state as text, the data as JSON (`RedisStorage`).
+///
+/// A Python bot with the same key builder reads and writes the same records.
+pub layer Storage.Redis(pool: RedisPool, options: RedisOptions): Storage needs { RedisHost } {
+    fn set_state(key: StorageKey, state: Option<str>) fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { redis_set_state(pool, key, state, options.state_ttl)? }
+    }
+    fn get_state(key: StorageKey) -> Option<str> fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { redis_get_state(pool, key)? }
+    }
+    fn set_data(key: StorageKey, data: Map<str, std.json.Value>) fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { redis_set_data(pool, key, data, options.data_ttl)? }
+    }
+    fn get_data(key: StorageKey) -> Map<str, std.json.Value> fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { redis_get_data(pool, key)? }
+    }
+    fn close() { pool.disconnect() }
+}
+/// [[Storage.Redis]] with connections of its own (`RedisStorage.from_url`).
+pub layer Storage.RedisUrl(url: str, options: RedisOptions): Storage needs { RedisHost } fails { aiogram.Error } {
+    let pool: RedisPool = RedisPool.from_url(url)?
+    defer RedisPool.close(move pool)
+
+    fn set_state(key: StorageKey, state: Option<str>) fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { redis_set_state(pool, key, state, options.state_ttl)? }
+    }
+    fn get_state(key: StorageKey) -> Option<str> fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { redis_get_state(pool, key)? }
+    }
+    fn set_data(key: StorageKey, data: Map<str, std.json.Value>) fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { redis_set_data(pool, key, data, options.data_ttl)? }
+    }
+    fn get_data(key: StorageKey) -> Map<str, std.json.Value> fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { redis_get_data(pool, key)? }
+    }
+    fn close() { pool.disconnect() }
+}
+/// [[Storage.Redis]] whose records are named and written by a [[RecordFormat]] of your own.
+pub layer Storage.RedisWith(pool: RedisPool, state_ttl: Option<std.time.Duration>, data_ttl: Option<std.time.Duration>): Storage needs { RedisHost, RecordFormat } {
+    fn set_state(key: StorageKey, state: Option<str>) fails { aiogram.Error } { redis_set_state(pool, key, state, state_ttl)? }
+    fn get_state(key: StorageKey) -> Option<str> fails { aiogram.Error } { redis_get_state(pool, key)? }
+    fn set_data(key: StorageKey, data: Map<str, std.json.Value>) fails { aiogram.Error } { redis_set_data(pool, key, data, data_ttl)? }
+    fn get_data(key: StorageKey) -> Map<str, std.json.Value> fails { aiogram.Error } { redis_get_data(pool, key)? }
+    fn close() { pool.disconnect() }
+}
+
+priv fn redis_set_state(pool: RedisPool, key: StorageKey, state: Option<str>, ttl: Option<std.time.Duration>) needs { RedisHost, RecordFormat } fails { aiogram.Error } {
+    let name = RecordFormat.build(key, .Some(.State))?
+    match state {
+        .Some(text) => redis_set(pool, name, text, ttl)?,
+        .None => redis_delete(pool, name)?,
+    }
+}
+priv fn redis_get_state(pool: RedisPool, key: StorageKey) -> Option<str> needs { RedisHost, RecordFormat } fails { aiogram.Error } {
+    redis_get(pool, RecordFormat.build(key, .Some(.State))?)?
+}
+priv fn redis_set_data(pool: RedisPool, key: StorageKey, data: Map<str, std.json.Value>, ttl: Option<std.time.Duration>) needs { RedisHost, RecordFormat } fails { aiogram.Error } {
+    let name = RecordFormat.build(key, .Some(.Data))?
+    if data.len() == 0 { redis_delete(pool, name)? } else { redis_set(pool, name, RecordFormat.dumps(data), ttl)? }
+}
+priv fn redis_get_data(pool: RedisPool, key: StorageKey) -> Map<str, std.json.Value> needs { RedisHost, RecordFormat } fails { aiogram.Error } {
+    match redis_get(pool, RecordFormat.build(key, .Some(.Data))?)? { .Some(text) => RecordFormat.loads(text)?, .None => Map.new() }
+}
+priv fn redis_get(pool: RedisPool, name: str) -> Option<str> needs { RedisHost } fails { aiogram.Error } {
+    pool.with_client { mut c => try c.get_str(name) }?
+}
+priv fn redis_delete(pool: RedisPool, name: str) needs { RedisHost } fails { aiogram.Error } {
+    let _ = pool.with_client { mut c => try c.del(name) }?
+}
+priv fn redis_set(pool: RedisPool, name: str, text: str, ttl: Option<std.time.Duration>) needs { RedisHost } fails { aiogram.Error } {
+    let _ = pool.with_client { mut c =>
+        match ttl {
+            // Any whole number goes to the server, which refuses what makes no sense.
+            .Some(d) => try c.cmd_strs(["SET", name.clone(), text.clone(), "EX", "${d.ns / 1_000_000_000}"]),
+            .None => try c.cmd_strs(["SET", name.clone(), text.clone()]),
+        }
+    }?
+}
+
+/// Parameters of redis-py's `Lock` (`lock_kwargs`).
+@derive(Copy, Eq, Show)
+pub struct RedisLockOptions {
+    /// After this time Redis drops the lock, even when the handler still runs; `.None` is never.
+    pub timeout: Option<std.time.Duration> = .Some(std.time.seconds(60)),
+    /// Pause between attempts to take a lock that somebody holds.
+    pub sleep: std.time.Duration = std.time.millis(100),
+    /// Wait for the lock. Without it a taken lock fails at once.
+    pub blocking: bool = true,
+    /// How long to wait for the lock; `.None` is forever.
+    pub blocking_timeout: Option<std.time.Duration> = .None,
+    /// Fail when the lock was lost before the handler ended.
+    pub raise_on_release_error: bool = true,
+}
+
+pub struct RedisIsolationOptions {
+    pub key_builder: DefaultKeyBuilder = DefaultKeyBuilder {},
+    pub lock: RedisLockOptions = RedisLockOptions {},
+}
+
+/// A lock for each key in Redis, for bots that run in several processes (`RedisEventIsolation`).
+///
+/// It is the lock of redis-py, so a Python bot can share it. Those who wait ask again every
+/// [[RedisLockOptions.sleep]], in no particular order.
+pub layer EventIsolation.Redis(pool: RedisPool, options: RedisIsolationOptions): EventIsolation needs { RedisHost, std.Log } {
+    fn lock(key: StorageKey, mut ctx: aiogram.Context, body: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome fails { aiogram.Error } {
+        let name = options.key_builder.build(key, .Some(.Lock))?
+        let token = redis_acquire(pool, name, options.lock)?
+        // In a `defer` the release also runs when the task is cancelled meanwhile.
+        defer redis_release(pool, name, token, options.lock)?
+        let result = body(mut ctx)
+        move result
+    }
+}
+/// [[EventIsolation.Redis]] with connections of its own (`RedisEventIsolation.from_url`).
+pub layer EventIsolation.RedisUrl(url: str, options: RedisIsolationOptions): EventIsolation needs { RedisHost, std.Log } fails { aiogram.Error } {
+    let pool: RedisPool = RedisPool.from_url(url)?
+    defer RedisPool.close(move pool)
+
+    fn lock(key: StorageKey, mut ctx: aiogram.Context, body: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome fails { aiogram.Error } {
+        let name = options.key_builder.build(key, .Some(.Lock))?
+        let token = redis_acquire(pool, name, options.lock)?
+        defer redis_release(pool, name, token, options.lock)?
+        let result = body(mut ctx)
+        move result
+    }
+}
+/// [[EventIsolation.Redis]] whose locks are named by a [[RecordFormat]] of your own.
+pub layer EventIsolation.RedisWith(pool: RedisPool, lock: RedisLockOptions): EventIsolation needs { RedisHost, RecordFormat, std.Log } {
+    fn lock(key: StorageKey, mut ctx: aiogram.Context, body: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome fails { aiogram.Error } {
+        let name = RecordFormat.build(key, .Some(.Lock))?
+        let token = redis_acquire(pool, name, lock)?
+        defer redis_release(pool, name, token, lock)?
+        let result = body(mut ctx)
+        move result
+    }
+}
+
+/// Takes the lock and returns its token.
+priv fn redis_acquire(pool: RedisPool, name: str, lock: RedisLockOptions) -> str needs { RedisHost } fails { aiogram.Error } {
+    let token = hex(std.sys.Random.bytes(16) catch { e => fail .Raised { class: "OSError", message: "$e" } })
+    let started = std.sys.Clock.now()
+    loop {
+        if redis_try_acquire(pool, name, token, lock)? { return move token }
+        let waited = (std.sys.Clock.now() - started).to_i64() + lock.sleep.ns
+        let late = match lock.blocking_timeout { .Some(d) => waited > d.ns, .None => false }
+        if !lock.blocking || late { fail .Raised { class: "LockError", message: "Unable to acquire lock within the time specified", bases: ["RedisError", "ValueError"] } }
+        std.time.sleep(lock.sleep)
+        if std.tasks.scope_cancelled() { fail .Raised { class: "CancelledError", message: "cancelled while waiting for the lock of a key" } }
+    }
+}
+priv fn hex(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes {
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    move out
+}
+priv fn redis_try_acquire(pool: RedisPool, name: str, token: str, lock: RedisLockOptions) -> bool needs { RedisHost } fails { aiogram.Error } {
+    let tries: u64 = 0
+    pool.with_client { mut c =>
+        tries += 1
+        try {
+            let ms = match lock.timeout { .Some(d) => d.ns / 1_000_000, .None => 0 }
+            let answer = if ms > 0 { c.cmd_strs(["SET", name.clone(), token.clone(), "NX", "PX", "$ms"])? } else { c.cmd_strs(["SET", name.clone(), token.clone(), "NX"])? }
+            // Tried again after a broken connection, the command may find its own lock.
+            !answer.is_null() || (tries > 1 && c.get_str(name)? == .Some(token.clone()))
+        }
+    }?
+}
+
+/// redis-py's script: deletes the lock only when it still holds our token.
+priv const RELEASE_SCRIPT: str = "\n        local token = redis.call('get', KEYS[1])\n        if not token or token ~= ARGV[1] then\n            return 0\n        end\n        redis.call('del', KEYS[1])\n        return 1\n    "
+
+priv fn redis_release(pool: RedisPool, name: str, token: str, lock: RedisLockOptions) needs { RedisHost, std.Log } fails { aiogram.Error } {
+    let released = pool.with_client { mut c =>
+        try {
+            let sha = hex(std.crypto.sha1(RELEASE_SCRIPT))
+            let run = ["EVALSHA", sha, "1", name.clone(), token.clone()]
+            let answer = c.cmd_strs(run) catch {
+                redis.Error.Server(e) if e.is_noscript() => {
+                    let _ = c.cmd_strs(["SCRIPT", "LOAD", RELEASE_SCRIPT])?
+                    c.cmd_strs(run)?
+                },
+                e => fail e,
+            }
+            answer.into_i64()? != 0
+        }
+    }?
+    if released { return }
+    if lock.raise_on_release_error { fail .Raised { class: "LockNotOwnedError", message: "Cannot release a lock that's no longer owned", bases: ["LockError", "RedisError", "ValueError"] } }
+    std.Log.log(.Warn, "redis.lock", "Lock was unlocked or no longer owned when exiting context manager.")
+}

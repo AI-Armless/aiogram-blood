@@ -1,0 +1,27 @@
+namespace aiogram.fsm
+
+/// How states are shared between users, chats and topics (`FSMStrategy`).
+@derive(Copy, Eq, Show)
+pub enum Strategy {
+    /// A state for each user in each chat.
+    UserInChat,
+    /// A state for each chat, shared by its users.
+    Chat,
+    /// One state for each user everywhere.
+    GlobalUser,
+    /// A state for each user in each topic.
+    UserInTopic,
+    /// A state for each topic, shared by its users.
+    ChatTopic,
+}
+
+/// `(chat_id, user_id, thread_id)` of the record to use (`apply_strategy`).
+pub fn Strategy.apply(s: Strategy, chat_id: i64, user_id: i64, thread_id: Option<i64>) -> (i64, i64, Option<i64>) {
+    match s {
+        .Chat => (chat_id, chat_id, .None),
+        .GlobalUser => (user_id, user_id, .None),
+        .UserInTopic => (chat_id, user_id, thread_id),
+        .ChatTopic => (chat_id, chat_id, thread_id),
+        .UserInChat => (chat_id, user_id, .None),
+    }
+}

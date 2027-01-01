@@ -1,0 +1,130 @@
+namespace aiogram.fsm
+
+/// Doesn't isolate anything (`DisabledEventIsolation`).
+pub layer EventIsolation.Disabled: EventIsolation {
+    fn lock(_key: StorageKey, mut ctx: aiogram.Context, body: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome {
+        let result = body(mut ctx)
+        move result
+    }
+}
+
+/// A lock for each key in the memory of this process (`SimpleEventIsolation`).
+///
+/// Updates of one key are handled in the order they came. A lock is forgotten as soon as nobody
+/// holds or wants it. Waiting ends with an error when the task is cancelled.
+pub layer EventIsolation.Simple: EventIsolation {
+    let table: std.sync.Mutex<LockTable> = std.sync.Mutex.new(new_lock_table())
+    defer close_lock_table(move table)
+
+    fn lock(key: StorageKey, mut ctx: aiogram.Context, body: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome fails { aiogram.Error } {
+        let Entered { line, waiter } = table.with { mut t => lock_enter(mut t, key) }
+        if move waiter is .Some(w) {
+            let Waiter { id, flag } = move w
+            let granted = std.sync.Shared.with(flag) { f => f.wait_cancel(.None) }
+            std.sync.Shared.release(move flag)
+            // The lock may have been handed over between the cancellation and this call.
+            let owned = table.with { mut t => lock_stop_waiting(mut t, line, id) }
+            if !granted {
+                if owned { table.with { mut t => lock_leave(mut t, line) } }
+                fail .Raised { class: "CancelledError", message: "cancelled while waiting for the lock of a key" }
+            }
+        }
+        defer table.with { mut t => lock_leave(mut t, line) }
+        let result = body(mut ctx)
+        move result
+    }
+    /// Forgets every lock: later updates don't wait for those being handled now, as in Python.
+    fn close() { table.with { mut t => t.by_key = Map.new() } }
+}
+
+priv struct Waiter { priv id: u64, priv flag: std.sync.Shared<std.sync.WaitFlag> }
+
+/// One lock. It exists while somebody holds it.
+priv struct LockLine {
+    priv key: StorageKey,
+    /// Ids of those who wait, first come first.
+    priv waiting: std.VecDeque<u64>,
+}
+
+priv struct LockTable {
+    priv by_key: Map<StorageKey, u64>,
+    priv lines: Map<u64, LockLine>,
+    /// Flags of everyone who waits, by ascending id.
+    priv flags: Vec<Waiter>,
+    priv last_id: u64,
+}
+priv struct Entered {
+    priv line: u64,
+    /// `.None` when the lock was free and is now held.
+    priv waiter: Option<Waiter>,
+}
+
+priv fn new_lock_table() -> LockTable {
+    LockTable { by_key: Map.new(), lines: Map.new(), flags: Vec.new_linear<Waiter>(), last_id: 0 }
+}
+priv fn close_lock_table(move table: std.sync.Mutex<LockTable>) {
+    let LockTable { flags, .. } = std.sync.Mutex.into_inner(move table)
+    Vec.drain_with(move flags) { move w => release_waiter(move w) }
+}
+priv fn release_waiter(move w: Waiter) {
+    let Waiter { flag, .. } = move w
+    std.sync.Shared.release(move flag)
+}
+
+/// Takes the lock of `key`, or a place in its line.
+priv fn lock_enter(mut t: LockTable, key: StorageKey) -> Entered {
+    t.last_id += 1
+    let id = t.last_id
+    if t.by_key.lookup(key) is .Some(line) {
+        let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+        t.flags.push_linear(Waiter { id, flag: flag.share() })
+        let current = t.lines.remove(line) ?? LockLine { key: key.clone(), waiting: std.VecDeque.new() }
+        current.waiting.push_back(id)
+        t.lines.insert(line, move current)
+        return Entered { line, waiter: .Some(Waiter { id, flag: move flag }) }
+    }
+    t.by_key.insert(key.clone(), id)
+    t.lines.insert(id, LockLine { key: key.clone(), waiting: std.VecDeque.new() })
+    Entered { line: id, waiter: .None }
+}
+
+/// Ends the wait of `id`. Returns whether the lock was handed to it.
+priv fn lock_stop_waiting(mut t: LockTable, line: u64, id: u64) -> bool {
+    let owned = false
+    if lock_flag_index(t, id) is .Some(i) {
+        if (try Vec.remove(mut t.flags, i)) is .Ok(w) {
+            owned = std.sync.Shared.with(w.flag) { f => f.is_set() }
+            release_waiter(move w)
+        }
+    }
+    if !owned && t.lines.remove(line) is .Some(current) {
+        let rest: std.VecDeque<u64> = std.VecDeque.new()
+        while current.waiting.pop_front() is .Some(other) { if other != id { rest.push_back(other) } }
+        t.lines.insert(line, LockLine { key: current.key.clone(), waiting: move rest })
+    }
+    owned
+}
+
+/// Hands the lock to the first who waits, or forgets it.
+priv fn lock_leave(mut t: LockTable, line: u64) {
+    let Option.Some(current) = t.lines.remove(line) else { return }
+    if current.waiting.pop_front() is .Some(next) {
+        t.lines.insert(line, move current)
+        if lock_flag_index(t, next) is .Some(i) {
+            std.sync.Shared.with(t.flags.view_linear()[i].flag) { f => f.notify_all() }
+        }
+        return
+    }
+    if t.by_key.lookup(current.key) == .Some(line) { let _ = t.by_key.remove(current.key) }
+}
+
+priv fn lock_flag_index(t: LockTable, id: u64) -> Option<u64> {
+    let all = t.flags.view_linear()
+    let lo: u64 = 0
+    let hi = t.flags.len_linear()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if all[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < t.flags.len_linear() && all[lo].id == id { .Some(lo) } else { .None }
+}

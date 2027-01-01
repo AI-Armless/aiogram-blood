@@ -1,0 +1,101 @@
+/// Which addresses may send updates (`aiogram.webhook.security`).
+namespace aiogram.webhook
+
+/// The networks Telegram sends updates from.
+pub const DEFAULT_TELEGRAM_NETWORKS: [str; 2] = ["149.154.160.0/20", "91.108.4.0/22"]
+
+/// A set of IPv4 addresses.
+pub struct IPFilter {
+    /// Ranges of addresses, both ends included.
+    priv ranges: Vec<(u32, u32)>,
+}
+
+/// Lets in the given addresses and networks; see [[IPFilter.allow]].
+pub fn IPFilter.new(ips: [str] = []) -> IPFilter fails { aiogram.Error } {
+    let f = IPFilter { ranges: [] }
+    for ip in ips { f.allow(ip)? }
+    move f
+}
+/// Lets in Telegram only (`IPFilter.default`).
+pub fn IPFilter.telegram() -> IPFilter { IPFilter.new(DEFAULT_TELEGRAM_NETWORKS) ?? IPFilter { ranges: [] } }
+
+/// Lets in an address, such as `127.0.0.1`, or the hosts of a network, such as `10.0.0.0/8` or
+/// `10.0.0.0/255.0.0.0`. The first and the last address of a network aren't hosts, unless it has one or
+/// two addresses. Fails with `ValueError` when it is neither.
+pub fn IPFilter.allow(mut f: IPFilter, ip: str) fails { aiogram.Error } {
+    let slash = ip.find("/") catch { _ => {
+        let one = address(ip)?
+        f.ranges.push((one, one))
+        return
+    } }
+    let first = address(ip[0..slash])?
+    let size = network_size(ip[slash + 1..ip.len()], ip)?
+    if first.to_u64() % size != 0 { fail wrong(ip, "has host bits set") }
+    let last = (first.to_u64() + size - 1).to_u32()
+    f.ranges.push(if size <= 2 { (first, last) } else { (first + 1, last - 1) })
+}
+
+/// Whether `ip` may come in; fails with `ValueError` when it isn't an IPv4 address.
+pub fn IPFilter.check(f: IPFilter, ip: str) -> bool fails { aiogram.Error } {
+    let a = address(ip)?
+    for r in f.ranges { if a >= r.0 && a <= r.1 { return true } }
+    false
+}
+
+priv fn wrong(ip: str, why: str) -> aiogram.Error { .Raised { class: "ValueError", message: "${aiogram.utils.quoted(ip)} $why" } }
+
+/// An address as strictly as Python reads it: four decimal numbers without leading zeros.
+priv fn address(ip: str) -> u32 fails { aiogram.Error } {
+    let parts = ip.split(".")
+    if parts.len() != 4 { fail wrong(ip, "does not appear to be an IPv4 address") }
+    let out: u32 = 0
+    for p in parts {
+        let n = decimal(p)
+        if n is .None || p.len() > 3 || (p.len() > 1 && p.starts_with("0")) || n == .Some(0) && p != "0" { fail wrong(ip, "does not appear to be an IPv4 address") }
+        if n is .Some(x) {
+            if x > 255 { fail wrong(ip, "does not appear to be an IPv4 address") }
+            out = (out << 8) | x.to_u32()
+        }
+    }
+    out
+}
+priv fn decimal(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 9 { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+/// How many addresses `/20`, `/255.255.240.0` and `/0.0.15.255` stand for.
+priv fn network_size(mask: str, ip: str) -> u64 fails { aiogram.Error } {
+    let all: u64 = 4_294_967_296
+    if decimal(mask) is .Some(bits) {
+        if bits > 32 { fail wrong(ip, "does not appear to be an IPv4 network") }
+        return all >> bits
+    }
+    let m = address(mask)?.to_u64()
+    // A netmask is ones and then zeros, a host mask zeros and then ones.
+    let of_net = all - m
+    if m != 0 && of_net & (of_net - 1) == 0 { return of_net }
+    if (m + 1) & m == 0 { return m + 1 }
+    fail wrong(ip, "does not appear to be an IPv4 network")
+}
+
+/// The address a request came from and whether `filter` lets it in (`check_ip`). Behind proxies it is the
+/// left-most one of `X-Forwarded-For`, otherwise `peer`. Fails with `ValueError` when that isn't an IPv4
+/// address.
+pub fn check_ip(filter: IPFilter, forwarded_for: Option<str>, peer: Option<str>) -> (str, bool) fails { aiogram.Error } {
+    let header = forwarded_for.clone() ?? ""
+    if !header.is_empty() {
+        let first = header.split(",")[0].clone()
+        let accepted = filter.check(first)?
+        return (move first, accepted)
+    }
+    match peer {
+        .Some(p) => (p.clone(), filter.check(p)?),
+        .None => ("", false),
+    }
+}

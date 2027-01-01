@@ -1,0 +1,35 @@
+/// What every example shares: the layers of a real bot and the settings from the environment.
+namespace bots
+
+/// A bot on the real network: AWS-LC for TLS, state in memory.
+pub layer Live = {
+    std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, aiogram.client.Session.Http,
+    aiogram.fsm.Storage.Memory, aiogram.fsm.EventIsolation.Disabled,
+}
+
+/// `BOT_TOKEN` is the bot. `BOT_API` is the base URL of a Bot API server of your own.
+pub fn bot() -> aiogram.Bot needs { std.sys.Env } fails { aiogram.Error } {
+    let server = match std.sys.Env.var("BOT_API") {
+        .Some(base) => aiogram.client.TelegramAPIServer.from_base(base),
+        .None => aiogram.client.TelegramAPIServer.production(),
+    }
+    let default = aiogram.client.DefaultBotProperties { parse_mode: .Some(aiogram.enums.ParseMode.HTML) }
+    aiogram.Bot.new(std.sys.Env.var("BOT_TOKEN") ?? "", aiogram.BotOptions { server: move server, default: move default })?
+}
+
+/// Plain HTTP and local addresses only for a server of your own.
+pub fn client_config() -> http.ClientReactorConfig needs { std.sys.Env } {
+    let own = std.sys.Env.var("BOT_API") is .Some(_)
+    http.ClientReactorConfig { allow_http: own, allow_private_ips: own }
+}
+
+/// Runs the provided [[aiogram.App]] until Ctrl+C.
+pub fn poll() -> u8 needs {
+    aiogram.App, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation,
+    std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Log,
+} {
+    try {
+        aiogram.Dispatcher.new().run_polling([bot()?])?
+        0
+    } catch { e => { std.sys.Stdio.eprintln("$e"); 1 } }
+}

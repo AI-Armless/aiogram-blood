@@ -1,0 +1,45 @@
+/// Updates per second through a small bot without a network: `bench FILE ROUNDS`, one update a line.
+namespace diffhost.bench
+
+layer App.Bench: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) {
+        dp.message.register("start", [aiogram.filters.command_start()])
+        dp.message.register("hello", [.Magic(aiogram.magic.F.path("text").lower().eq("hello"))])
+        let child = aiogram.Router.new("child")
+        child.callback_query.register("tap", [.Magic(aiogram.magic.F.path("data").startswith("tap:"))])
+        child.message.register("echo", [.Magic(aiogram.magic.F.path("text"))])
+        dp.include_router(move child)
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        match name {
+            "tap" => { let _ = ctx.callback_query()?.answer().emit(ctx.bot)? },
+            _ => { let _ = ctx.message()?.answer(name.clone()).emit(ctx.bot)? },
+        }
+        .Done
+    }
+}
+layer Session.Ok: aiogram.client.Session {
+    fn send(_bot: aiogram.Bot, request: aiogram.client.Request, _timeout: std.time.Duration) -> aiogram.client.RawResponse {
+        aiogram.client.RawResponse { status: 200, body: if request.method == "sendMessage" {
+            r#"{"ok":true,"result":{"message_id":7,"date":1700000000,"chat":{"id":42,"type":"private","first_name":"A"},"from":{"id":5,"is_bot":true,"first_name":"B"},"text":"hi"}}"#
+        } else { r#"{"ok":true,"result":true}"# } }
+    }
+    fn stream(_url: str, _headers: [(str, str)], _timeout: std.time.Duration, _chunk_size: u64, _on_chunk: ([u8]) -> bool) {}
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let text = std.sys.Fs.read_text(args[0]) catch { _ => return 1 }
+    let lines = text.lines()
+    let rounds = std.num.parse_u64(args[1]) ?? 1
+    provide { std.Log.Null, Session.Ok, aiogram.fsm.Storage.Memory, aiogram.fsm.EventIsolation.Disabled, App.Bench } {
+        let bot = aiogram.Bot.new("42:TEST") catch { _ => return 1 }
+        let dp = aiogram.Dispatcher.new()
+        let done: u64 = 0
+        let t = std.time.Timer.start()
+        for _ in 0..rounds { for line in lines { if dp.feed_raw_update(bot, line).is_handled() { done += 1 } } }
+        let ns = t.elapsed_ns()
+        std.sys.Stdio.eprintln("$done handled, ${done * 1_000_000_000 / ns} updates/s")
+    }
+    0
+}

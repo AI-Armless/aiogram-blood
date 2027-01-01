@@ -1,0 +1,79 @@
+/// What Python's class based handlers offer as `self.<name>`, as methods of [[Context]].
+///
+/// A class based handler is an ordinary handler here: a name that [[App.handle]] runs. `self.bot`,
+/// `self.update` and `self.data` are the fields of the same names, and `self.event` is
+/// [[Context.message]], [[Context.callback_query]] and so on.
+namespace aiogram
+
+/// Who caused the event (`from_user`); `.None` for messages without a sender, such as channel
+/// posts, and for events that have none.
+pub fn Context.from_user(c: Context) -> Option<view types.User> from { c } {
+    match c.event_type {
+        "callback_query" => match types.peek(c.update.callback_query) { .Some(e) => .Some(e.from_user), .None => .None },
+        "inline_query" => match types.peek(c.update.inline_query) { .Some(e) => .Some(e.from_user), .None => .None },
+        "chosen_inline_result" => match types.peek(c.update.chosen_inline_result) { .Some(e) => .Some(e.from_user), .None => .None },
+        "shipping_query" => match types.peek(c.update.shipping_query) { .Some(e) => .Some(e.from_user), .None => .None },
+        "pre_checkout_query" => match types.peek(c.update.pre_checkout_query) { .Some(e) => .Some(e.from_user), .None => .None },
+        "my_chat_member" => match types.peek(c.update.my_chat_member) { .Some(e) => .Some(e.from_user), .None => .None },
+        "chat_member" => match types.peek(c.update.chat_member) { .Some(e) => .Some(e.from_user), .None => .None },
+        "chat_join_request" => match types.peek(c.update.chat_join_request) { .Some(e) => .Some(e.from_user), .None => .None },
+        "purchased_paid_media" => match types.peek(c.update.purchased_paid_media) { .Some(e) => .Some(e.from_user), .None => .None },
+        "widget_query" => match types.peek(c.update.widget_query) { .Some(e) => .Some(e.from_user), .None => .None },
+        "shared_widget_query" => match types.peek(c.update.shared_widget_query) { .Some(e) => .Some(e.from_user), .None => .None },
+        _ => {
+            let m = c.message() catch { _ => return .None }
+            types.peek(m.from_user)
+        },
+    }
+}
+/// Chat of a message or of a change of a chat member (`MessageHandler.chat`); fails with `.Misuse`
+/// for other events.
+pub fn Context.chat(c: Context) -> view types.Chat from { c } fails { Error } {
+    if c.event_type == "my_chat_member" || c.event_type == "chat_member" { return c.chat_member_updated()?.chat }
+    c.message()?.chat
+}
+
+/// Data of the button (`CallbackQueryHandler.callback_data`). [[filters.CallbackQueryFilter]] has
+/// put it into `ctx.data` under the same name when it was packed by a callback data factory.
+pub fn Context.callback_data(c: Context) -> Option<view str> from { c } fails { Error } { c.callback_query()?.data.view_of() }
+/// The message with the button (`CallbackQueryHandler.message`), which may be too old to see.
+pub fn Context.callback_message(c: Context) -> Option<view types.MaybeInaccessibleMessageUnion> from { c } fails { Error } {
+    types.peek(c.callback_query()?.message)
+}
+/// What the user typed after the bot's name (`InlineQueryHandler.query`, `ChosenInlineResultHandler.query`).
+pub fn Context.query(c: Context) -> view str from { c } fails { Error } {
+    if c.event_type == "chosen_inline_result" {
+        let chosen = c.chosen_inline_result()?
+        return chosen.query
+    }
+    let asked = c.inline_query()?
+    asked.query
+}
+/// `PollHandler.question`.
+pub fn Context.question(c: Context) -> view str from { c } fails { Error } {
+    let poll = c.poll()?
+    poll.question
+}
+/// `PollHandler.options`.
+pub fn Context.options(c: Context) -> [types.PollOption] from { c } fails { Error } {
+    let poll = c.poll()?
+    poll.options
+}
+
+/// Class of the exception an error handler is called for (`ErrorHandler.exception_name`), with its
+/// name in Python; fails with `.Misuse` in other handlers.
+pub fn Context.exception_name(c: Context) -> str fails { Error } {
+    match failure_of(c)? {
+        .Api(a) => a.kind.class_name(),
+        .Decode { .. } => "ClientDecodeError",
+        .Token { .. } => "TokenValidationError",
+        .File { .. } => "OSError",
+        .Misuse { .. } => "AssertionError",
+        .Raised { class, .. } => class.clone(),
+    }
+}
+/// Its text, `str(exception)` (`ErrorHandler.exception_message`).
+pub fn Context.exception_message(c: Context) -> str fails { Error } { failure_of(c)?.to_text() }
+priv fn failure_of(c: Context) -> view Error from { c } fails { Error } {
+    match types.peek(c.error) { .Some(e) => e, .None => fail .Misuse { message: "the event is `${c.event_type}`, not an exception" } }
+}
