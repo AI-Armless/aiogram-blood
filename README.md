@@ -1,5 +1,6 @@
 # aiogram-blood
 
+[![CI](https://github.com/AI-Armless/aiogram-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/AI-Armless/aiogram-blood/actions/workflows/ci.yml)
 [![aiogram 3.34.0](https://img.shields.io/badge/aiogram-3.34.0-2CA5E0)](https://github.com/aiogram/aiogram/tree/v3.34.0)
 [![Telegram Bot API 10.5](https://img.shields.io/badge/Telegram%20Bot%20API-10.5-2CA5E0?logo=telegram)](https://core.telegram.org/bots/api)
 [![Blood 0.0.30](https://img.shields.io/badge/Blood-0.0.30-B3001B)](https://blood-lang.org)
@@ -30,6 +31,7 @@ inputs; known differences are listed in [PARITY.md](PARITY.md). A bot compiles t
 - [Documentation](#documentation)
 - [Development](#development)
 - [Contributing](#contributing)
+- [Security](#security)
 - [License](#license)
 
 ## Features
@@ -257,12 +259,11 @@ notice it. `tools/fuzz.py` and `tools/fuzz_webhook.py` look for inputs that cras
 
 ## Contributing
 
-Issues and pull requests are welcome.
+Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) tells how to set up, test and compare with Python.
 
-- Report a difference from Python with the smallest code that shows it in both languages.
-- Behaviour follows aiogram 3.34.0, its quirks included. If Blood forces a difference, write it down in [PARITY.md](PARITY.md).
-- Files that start with `// Code generated` are changed through their generator in `tools/`, never by hand.
-- Add a test, and run `blood check`, `blood test aiogram` and the comparison tools of the modules you touched.
+## Security
+
+Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes, not in a public issue.
 
 ## License
 
