@@ -182,7 +182,7 @@ pub fn ChatState.add_derived(mut c: ChatState, original: aiogram.types.Message, 
 /// Takes a message and its pin away.
 pub fn ChatState.delete_message(mut c: ChatState, message_id: i64) fails { ApiRejection } {
     let i = c.require_message(message_id)?
-    let _ = try c.messages.remove(i)
+    drop_at(mut c.messages, i)
     c.deleted_message_ids.insert(message_id)
     let _ = c.unpin(message_id)
 }
@@ -190,7 +190,7 @@ pub fn ChatState.delete_message(mut c: ChatState, message_id: i64) fails { ApiRe
 pub fn ChatState.unpin(mut c: ChatState, message_id: i64) -> bool {
     for i in 0..c.pinned_message_ids.len() {
         if c.pinned_message_ids[i] == message_id {
-            let _ = try c.pinned_message_ids.remove(i)
+            drop_at(mut c.pinned_message_ids, i)
             return true
         }
     }
@@ -265,7 +265,7 @@ pub fn ChatState.delete_ephemeral_message(mut c: ChatState, receiver_id: i64, ep
     let found = false
     c.sent_ephemeral.modify(receiver_id) { sent =>
         if ephemeral_in(sent.view_of(), ephemeral_id) is .Some(i) {
-            let _ = try sent.remove(i)
+            drop_at(mut sent, i)
             found = true
         }
     }

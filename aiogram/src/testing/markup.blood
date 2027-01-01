@@ -107,7 +107,7 @@ priv fn after(s: str, sep: str) -> str {
 priv fn whole_number(s: str) -> Option<i64> {
     let digits = if s.starts_with("-") { s[1..] } else { s[0..] }
     if !is_ascii_digits(digits) { return .None }
-    let n = std.num.parse_i64(s) catch { _ => return .None }
+    let n = std.num.parse_i64(s) catch { std.Malformed { .. } => return .None, std.Overflow {} => return .None }
     if "$n" == s { .Some(n) } else { .None }
 }
 

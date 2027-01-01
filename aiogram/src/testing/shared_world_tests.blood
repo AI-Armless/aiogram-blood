@@ -106,6 +106,10 @@ test "the call the world sees has the bot's defaults" {
         // `.None` isn't sent, so it reads back as `.Default`: the request doesn't say which it was.
         assert explicit.parse_mode == .Value("MarkdownV2") && explicit.protect_content == .Default
         let media = aiogram.types.InputMediaPhoto { media: .Str("file-id") }
+        let rules = aiogram.testing.OverrideRegistry.new()
+        rules.declare(aiogram.testing.on<aiogram.methods.SendMessage>().field("parse_mode", "HTML")?.returns("caught"))
+        let inherited = bot.build_request(aiogram.methods.SendMessage { chat_id: .Some(.Id(1)), text: "x" })?
+        assert rules.take(inherited, { v => v.clone() }, { _, _ => false }) is .Some(_)
         let album = aiogram.testing.decode_call<aiogram.methods.SendMediaGroup>(bot.build_request(aiogram.methods.SendMediaGroup { chat_id: .Id(1), media: [.Photo(move media)] })?)?
         assert match album.media[0] { .Photo(p) => p.parse_mode == .Value("HTML") && p.show_caption_above_media == .Value(true), _ => false }
     }

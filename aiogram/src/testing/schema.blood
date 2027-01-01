@@ -133,7 +133,7 @@ priv fn pair_value(pairs: [(str, std.json.Value)], key: str) -> std.json.Value {
 priv fn set_pair(mut pairs: Vec<(str, std.json.Value)>, key: str, move value: std.json.Value) {
     let index = pair_index(pairs, key)
     if value.is_null() {
-        if index is .Some(i) { let _ = try pairs.remove(i) }
+        if index is .Some(i) { drop_at(mut pairs, i) }
         return
     }
     match index {

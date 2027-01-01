@@ -219,7 +219,7 @@ pub fn OverrideRegistry.add(mut r: OverrideRegistry, move matcher: MethodMatcher
 pub fn OverrideRegistry.remove(mut r: OverrideRegistry, id: u64) {
     for i in 0..r.rules.len() {
         if r.rules[i].id == id {
-            let _ = try r.rules.remove(i)
+            drop_at(mut r.rules, i)
             return
         }
     }
@@ -252,7 +252,7 @@ pub fn OverrideRegistry.answer(mut r: OverrideRegistry, found: Option<u64>) -> O
     let i: u64 = 0
     while i < r.rules.len() {
         if r.rules[i].outcome.exhausted() {
-            let _ = try r.rules.remove(i)
+            drop_at(mut r.rules, i)
             continue
         }
         if found != .Some(r.rules[i].id) {
@@ -262,7 +262,7 @@ pub fn OverrideRegistry.answer(mut r: OverrideRegistry, found: Option<u64>) -> O
         r.rules[i].fired += 1
         if r.rules[i].outcome.remaining is .Some(n) { r.rules[i].outcome.remaining = .Some(n - 1) }
         let outcome = r.rules[i].outcome.clone()
-        if outcome.exhausted() { let _ = try r.rules.remove(i) }
+        if outcome.exhausted() { drop_at(mut r.rules, i) }
         return .Some(move outcome)
     }
     .None

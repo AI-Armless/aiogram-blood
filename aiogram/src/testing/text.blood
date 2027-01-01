@@ -66,6 +66,12 @@ priv fn strip_prefix(s: str, prefix: str) -> str {
     s[from..].clone()
 }
 
+/// Takes out an element that is there and keeps the order of the others.
+priv fn drop_at<T>(mut items: Vec<T>, i: u64) {
+    for at in i..items.len() - 1 { items.swap(at, at + 1) }
+    items.truncate(items.len() - 1)
+}
+
 /// The class a method's request has in Python: `SendMessage` for `sendMessage`.
 pub fn class_name(api_method: str) -> str {
     if api_method.is_empty() { return "" }

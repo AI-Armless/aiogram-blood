@@ -1,0 +1,83 @@
+/// Tests of this part of the toolkit that the Python suite keeps beside other features.
+namespace aiogram.testing
+
+priv fn lookup_error(r: Result<u64, WorldLookupError>) -> str { match r { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+test "offsets run on across a long text" {
+    let found = bot_command_entities(std.text.join(["😀 /go" for _ in 0..200], " "))
+    assert found.len() == 200 && found[0].offset == 3 && found[199].offset == 199 * 7 + 3 && found[199].length == 3
+}
+
+test "every scope has a key of its own" {
+    let scopes: Vec<aiogram.types.BotCommandScopeUnion> = [
+        .Default(aiogram.types.BotCommandScopeDefault {}), .AllPrivateChats(aiogram.types.BotCommandScopeAllPrivateChats {}),
+        .AllGroupChats(aiogram.types.BotCommandScopeAllGroupChats {}), .AllChatAdministrators(aiogram.types.BotCommandScopeAllChatAdministrators {}),
+        .Chat(aiogram.types.BotCommandScopeChat { chat_id: .Id(5) }), .ChatAdministrators(aiogram.types.BotCommandScopeChatAdministrators { chat_id: .Id(5) }),
+        .ChatMember(aiogram.types.BotCommandScopeChatMember { chat_id: .Id(5), user_id: 7 }),
+    ]
+    let keys: Set<str> = Set.new()
+    for s in scopes {
+        keys.insert(scope_key(.Some(s.clone())))
+        keys.insert(scope_key(.Some(s.clone()), .Some("ru")))
+    }
+    assert keys.len() == 14
+}
+
+test "synthesized values are valid ones" {
+    let ctx = SynthesisContext {}
+    let first: aiogram.types.Sticker = from_value(synthesize("Sticker", mut ctx)?)?
+    let second: aiogram.types.Sticker = from_value(synthesize("Sticker", mut ctx)?)?
+    assert first.file_id != second.file_id && first.r#type == "regular"
+    let paid: aiogram.types.PaidMediaInfo = from_value(synthesize("PaidMediaInfo", mut ctx)?)?
+    let giveaway: aiogram.types.Giveaway = from_value(synthesize("Giveaway", mut ctx)?)?
+    assert paid.star_count > 0 && giveaway.winner_count > 0
+    assert accepts("@RichTextUnion", "RichTextBold") && !accepts("@RichTextUnion", "Sticker")
+}
+
+test "a declared quiz keeps its answer" {
+    let b = Blueprint.new()
+    let chat = b.add_private_chat(b.add_user("Alice")?)?
+    b.add_poll(chat, "2 + 2?", ["3", "4"], poll_type: .Some("quiz"), correct_option_ids: .Some([1]), explanation: .Some("Arithmetic"))?
+    let world = b.build_at(BASE_TIME)?
+    let stored = world.poll(b.polls[0].poll_id ?? "")?
+    assert stored.correct_option_ids == .Some([1]) && stored.explanation == .Some("Arithmetic") && stored.as_poll().correct_option_id == .Some(1)
+    let wrong = (try b.add_poll(chat, "2 + 2?", ["3", "4"], poll_type: .Some("quiz"), correct_option_ids: .Some([2]))).err()
+    assert match wrong { .Some(e) => e.message == "correct_option_ids [2] are not options of a 2-option poll", .None => false }
+}
+
+test "bots are declared with what botfather set" {
+    let b = Blueprint.new(bot_to_bot_mode: true, bot_group_privacy: false)
+    let other = b.add_user("Other", is_bot: true, bot_to_bot_mode: true)?
+    let world = b.build_at(BASE_TIME)?
+    assert world.user(other)?.is_bot && world.user(other)?.bot_to_bot_mode && world.bot_user.bot_to_bot_mode && !world.bot_group_privacy
+    let plain = Blueprint.new()
+    let usual = plain.build_at(BASE_TIME)?
+    assert !usual.bot_user.bot_to_bot_mode && usual.bot_group_privacy && usual.default_wait_timeout == 5.0
+}
+
+test "a retraction lowers the count" {
+    let poll = PollState { id: "1", question: "Q", options: ["a", "b"] }
+    poll.votes.insert(7, [0])
+    poll.votes.insert(8, [0])
+    let _ = poll.votes.shift_remove(7)
+    assert poll.as_poll().options[0].voter_count == 1 && poll.as_poll().total_voter_count == 1
+}
+
+test "an undeclared creator fails the build" {
+    let b = Blueprint.new()
+    let chat = b.add_supergroup("Forum")?
+    b.add_topic(chat, "Topic", creator: .Some(999))
+    let text = try { let w = b.build_at(BASE_TIME)?; w.bot_user.first_name.clone() } catch { WorldLookupError { message } => message, ApiRejection { description, .. } => description }
+    assert text == "User 999 is not declared in the blueprint"
+}
+
+test "a topic is numbered by its service message and remembered when deleted" {
+    let chat = ChatState { id: -100 }
+    assert lookup_error(try chat.topic_at(.Some(5))).contains("It has no topics.")
+    let t = chat.create_topic("Support", BASE_DATE)
+    assert chat.is_forum && chat.topics[t].message_thread_id == .Some(chat.messages[0].message_id) && chat.messages[0].from_user is .None
+    assert match aiogram.types.peek(chat.messages[0].forum_topic_created) { .Some(c) => c.name == "Support", .None => false }
+    drop_at(mut chat.topics, t)
+    chat.deleted_topic_ids.insert(1)
+    assert lookup_error(try chat.topic_at(.Some(1))).starts_with("Topic 1 was deleted by deleteForumTopic in chat -100.")
+}

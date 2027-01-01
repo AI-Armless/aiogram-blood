@@ -198,6 +198,13 @@ test "rules that never matched are named" {
     assert r.describe_unfired() == "1 declared override(s) never matched a call, which is the usual reason a bot behaved as if they were not there:\n  SendMessage(chat_id=1)"
     answered(mut r, message_to(1, "x"))
     assert r.describe_unfired() == ""
+    // A cancelled rule is gone, and a rule of your own beside a block still counts.
+    let cancelled = r.declare(on<aiogram.methods.SendMessage>().field("chat_id", 2i64)?.raises())
+    r.cancel(cancelled)
+    r.block_chat(3)
+    assert r.describe_unfired() == ""
+    r.declare(on<aiogram.methods.SendMessage>().field("chat_id", 4i64)?.raises())
+    assert r.unfired() == ["SendMessage(chat_id=4)"]
 }
 
 test "a declared result goes through the production decoder" {
