@@ -32,7 +32,8 @@ One section per module: what maps to what, and every difference. Filled in by wh
 - `BaseSession(json_loads, json_dumps)` has no counterpart: the JSON codec is fixed. `limit` (100 connections in all) is `ClientReactorConfig.max_conns_per_host`: for each host, and unlimited by default.
 - `http.ClientReactorConfig` refuses `http://` and private addresses unless it gets `allow_http` and `allow_private_ips`, and aiohttp takes both. This concerns a Bot API server of your own, and
   every `URLInputFile` with such an address. TLS trusts the certificates of the system, not those of `certifi`.
-- URLs are written as yarl writes them (`%XX`, Punycode, `user:password@` as a header), but escapes that are there already stay as they are, and so does `..` in a path. Redirects are followed as aiohttp does, up to nine in a row.
+- URLs are written as yarl writes them (`%XX`, Punycode, `user:password@` as a header), but escapes that are there already stay as they are, and so does `..` in a path. Redirects are followed as aiohttp does, up to nine in a row; the time limit counts
+  for each of them, not for all.
 - No `Accept-Encoding` is sent (aiohttp asks for gzip and deflate), and what a server compresses without being asked arrives compressed. Listing `http.Client.Decompress(max_bytes)` between the client and `Session.Http` gives both.
 - Downloads: `download_file` and `download` give the bytes instead of a `BytesIO`; with a path they are `download_file_to` and `download_to`; in place of a file object of your own (and `seek`) `bot.stream_file` hands each
   chunk to a closure. `download` takes a `file_id`, not the object that has it. A file without `file_path` (too big for bots) is an `AssertionError` at once; Python asks for the path `None` and gets a 404.
@@ -108,7 +109,7 @@ One section per module: what maps to what, and every difference. Filled in by wh
 - `AiogramWarning` and `Recommendation` are categories for Python's `warnings`, which has no counterpart.
 
 ## How these sections were checked
-`tools/diff_text.py [cases] [seed] [op ..]` sends random inputs through Python and the port (`diff_text/`), 22 kinds of them; `BREAK=1` spoils one answer of each kind to show that it is noticed. The signature check needs Python's `cryptography` (`PYLIB=dir`).
+`tools/diff_text.py [cases] [seed] [op ..]` sends random inputs through Python and the port (`diff_text/`), 25 kinds of them (three are of the client: redaction of tokens, URLs, paths of a local server); `BREAK=1` spoils one answer of each kind to show that it is noticed. The signature check needs Python's `cryptography` (`PYLIB=dir`).
 Classes and texts of errors are compared, except where only the class is: errors of loading catalogues, pydantic's errors outside of Web App data, and broken UTF-8. Plural forms that divide by zero are only known to fail. The row in "too long" is masked. Catalogues whose plural form divides by zero aren't generated, and a `c` format that gives half of a surrogate pair is expected to fail.
 
 Tests of `tests/test_utils` for these modules and of the hand-written methods are ported to `*_tests.blood`. Not ported: tests of `class_attrs_resolver` and `mixins`; of the keyboard those of wrong types; and checks of Python signatures and object identity.
@@ -230,6 +231,8 @@ Differences
 - `Withheld.reason` and the hints spell the port's functions (`deliver: false`, `rights: .Some(..)`).
 - An entity list set to `.Some([])` keeps a command unmarked; `None` in Python's `fields` can't be told from not setting the field.
 - `follow_deep_link`: a URL that Python's `urlsplit` raises `ValueError` for (`http://[`) isn't a Telegram link here.
+- What Python's environment has for its own use isn't a method here: `adopt`, `as_views`, `dispose`, `fail`, `rate_clock`, `resolve_addressing`, `synthesis_context`; so is `raise_api_error`. A refusal of your own is
+  `env.declare(on<SendMessage>().raises(..))`.
 - Nothing like `pytest_assertrepr_compare`: `assert a == b` shows both sides, and `chat.describe_messages()` lists a chat.
 
 Checked against Python with `tools/diff_actors.py LIVES SEED ACTS` (host: `diff_modeling.actors.main`): the same small bot on both sides, whose handlers do what a script in `data` says (calls, states,
@@ -349,7 +352,8 @@ Differences
 - Values in `data` are JSON, so they are copied from level to level; a list that a handler changes doesn't change for the middleware around it.
   Exactly as in Python, what a middleware adds is seen by the other middlewares of its chain. A middleware that replaces `ctx.update` or `ctx.bot` puts them back itself.
 - Without an equivalent: `parent_router`, `chain_head`, `chain_tail`
-  (including a router moves it, so it can't be attached twice or in a circle), `include_routers(a, b)` (call `include_router` for each), decorators, sync callbacks, inspection of keyword arguments.
+  (including a router moves it, so it can't be attached twice or in a circle), `include_routers(a, b)` (call `include_router` for each), decorators, sync callbacks, inspection of keyword arguments
+  (so no `UnsupportedKeywordArgument`).
 - Updates in log lines are JSON, not `repr`; records have no traceback. An update that can't be read gives Python's log line (number of errors, kind and path of the first) and its error event.
 - The warnings about an unknown update type and a slow webhook are log records, once per dispatcher or queue.
 - Polling ends with everything it started. Without `tasks_shutdown_timeout` the updates still being handled are cancelled after the shutdown callbacks,

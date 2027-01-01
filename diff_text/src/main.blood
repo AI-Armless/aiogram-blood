@@ -62,6 +62,12 @@ priv fn run(bot: aiogram.Bot, op: str, arg: str) -> str needs { std.sys.Clock, s
         "repr" => aiogram.utils.pyrepr.text(std.json.decode<str>(arg)?),
         "album" => album(arg)?,
         "dump" => dump(arg)?,
+        "redact" => aiogram.client.redact(std.json.decode<str>(arg)?),
+        "address" => aiogram.client.requoted(std.json.decode<str>(arg)?),
+        "place" => {
+            let a = std.json.decode<Vec<str>>(arg)?
+            aiogram.client.FilesPathWrapper.Simple { server_path: a[0].clone(), local_path: a[1].clone() }.to_local(a[2])?
+        },
         _ => "?unknown op $op",
     }
 }
