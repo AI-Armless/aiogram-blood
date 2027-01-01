@@ -1,0 +1,43 @@
+// Ported from tests/test_utils/test_auth_widget.py.
+namespace aiogram.utils.auth_widget
+
+priv const TOKEN: str = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
+priv fn login() -> Map<str, std.json.Value> {
+    let d: Map<str, std.json.Value> = Map.new()
+    d.insert("id", .Str("42"))
+    d.insert("first_name", .Str("John"))
+    d.insert("last_name", .Str("Smith"))
+    d.insert("username", .Str("username"))
+    d.insert("photo_url", .Str("https://t.me/i/userpic/320/picname.jpg"))
+    d.insert("auth_date", .Str("1565810688"))
+    d.insert("hash", .Str("c303db2b5a06fe41d23a9b14f7c545cfc11dcc7473c07c9c5034ae60062461ce"))
+    move d
+}
+
+test "check_integrity accepts only the data that was signed" {
+    provide { crypto.Unaudited } {
+        let data = login()
+        assert check_integrity(TOKEN, data)?
+        // The id may also come as a number.
+        data.insert("id", std.json.Value.from_i64(42))
+        assert check_integrity(TOKEN, data)?
+        let _ = data.shift_remove("username")
+        assert !check_integrity(TOKEN, data)?
+    }
+}
+test "a strange hash is a wrong one" {
+    provide { crypto.Unaudited } {
+        for hash in ["é".repeat(64), "日本語", "🙂".repeat(32), "${"0".repeat(63)}é", ""] {
+            let data = login()
+            data.insert("hash", .Str(hash.clone()))
+            assert !check_integrity(TOKEN, data)?
+        }
+    }
+}
+test "data without a hash is an error" {
+    provide { crypto.Unaudited } {
+        let data = login()
+        let _ = data.shift_remove("hash")
+        assert (try check_integrity(TOKEN, data)) is .Err(e) && e.to_text().contains("'hash'")
+    }
+}

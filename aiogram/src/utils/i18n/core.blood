@@ -5,7 +5,7 @@
 ///
 /// ```blood
 /// layer App.Mine: aiogram.App needs { aiogram.client.Session, std.sys.Clock, std.sys.Fs } fails { aiogram.Error } {
-///     let i18n = aiogram.utils.i18n.I18n.load("locales")?
+///     let i18n: aiogram.utils.i18n.I18n = aiogram.utils.i18n.I18n.load("locales")?
 ///     fn routes(mut dp: aiogram.Router) {
 ///         aiogram.utils.i18n.setup(mut dp, "i18n")
 ///         dp.message.register("hello")
