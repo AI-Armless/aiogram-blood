@@ -1,0 +1,543 @@
+/// Hand-written methods of the Bot API types; the rest of the types is generated.
+namespace aiogram.types
+
+/// What [[Message.as_reply_parameters]] can add to the identifiers of the message.
+pub struct ReplyOptions {
+    pub allow_sending_without_reply: Def<bool> = .Default,
+    /// The part of the message to quote.
+    pub r#quote: Option<str> = .None,
+    pub quote_parse_mode: Def<str> = .Default,
+    pub quote_entities: Option<Vec<MessageEntity>> = .None,
+    pub quote_position: Option<i64> = .None,
+}
+
+/// Parameters of a reply to this message: `m.as_reply_parameters(r#quote: .Some("this"))`.
+pub fn Message.as_reply_parameters(m: Message, move options: ReplyOptions = ReplyOptions {}) -> ReplyParameters {
+    // An ephemeral message is addressed by `ephemeral_message_id`: its `message_id` is always 0.
+    // `chat_id` isn't supported for ephemeral messages, messages sent on behalf of a business account
+    // and messages from channel direct messages chats (a business reply with `chat_id` is silently
+    // delivered as a plain message).
+    let ephemeral = m.ephemeral_message_id is .Some(_)
+    let omit_chat = ephemeral || m.business_connection_id is .Some(_) || m.chat.is_direct_messages == .Some(true)
+    reply_parameters(
+        if ephemeral { .None } else { .Some(m.message_id) }, if omit_chat { .None } else { .Some(.Id(m.chat.id)) }, m.ephemeral_message_id, move options,
+    )
+}
+/// Parameters of a reply to this message.
+pub fn InaccessibleMessage.as_reply_parameters(m: InaccessibleMessage, move options: ReplyOptions = ReplyOptions {}) -> ReplyParameters {
+    reply_parameters(.Some(m.message_id), .Some(.Id(m.chat.id)), .None, move options)
+}
+priv fn reply_parameters(message_id: Option<i64>, move chat_id: Option<ChatIdUnion>, ephemeral_message_id: Option<i64>, move o: ReplyOptions) -> ReplyParameters {
+    ReplyParameters {
+        message_id, chat_id: move chat_id, ephemeral_message_id, allow_sending_without_reply: move o.allow_sending_without_reply,
+        r#quote: move o.r#quote, quote_parse_mode: move o.quote_parse_mode, quote_entities: move o.quote_entities, quote_position: o.quote_position,
+    }
+}
+
+/// What a message doesn't know about the callback query it is answered for.
+pub struct EphemeralOptions {
+    pub callback_query_id: Option<str> = .None,
+    pub replace_callback_query_message: Option<bool> = .None,
+}
+/// Whom to address a reply to, when this message is ephemeral. A reply to an ephemeral message must
+/// be ephemeral too; for any other message the result is `.None`.
+pub fn Message.as_ephemeral_message_parameters(m: Message, move options: EphemeralOptions = EphemeralOptions {}) -> Option<Ref<EphemeralMessageParameters>> {
+    if (m.ephemeral_message_id ?? 0) == 0 { return .None }
+    match peek(m.from_user) {
+        .Some(user) => .Some(Ref.new(EphemeralMessageParameters {
+            receiver_user_id: .Some(user.id), callback_query_id: move options.callback_query_id,
+            replace_callback_query_message: options.replace_callback_query_message,
+        })),
+        .None => .None,
+    }
+}
+
+priv fn Message.with_markup<D: aiogram.utils.text_decorations.TextDecoration>(m: Message, d: D) -> str fails { aiogram.Error } {
+    let text = if filled(m.text) { m.text ?? "" } else { m.caption ?? "" }
+    let empty: Vec<MessageEntity> = []
+    let entities = if m.entities is .Some(e) && e.len() > 0 { e.clone() } else { m.caption_entities.clone() ?? move empty }
+    aiogram.utils.text_decorations.unparse<D>(d, text, entities)?
+}
+/// Text or caption of the message as HTML. Fails only when its entities are broken.
+pub fn Message.html_text(m: Message) -> str fails { aiogram.Error } { m.with_markup(aiogram.utils.text_decorations.HTML)? }
+/// Text or caption of the message as MarkdownV2. Fails only when its entities are broken.
+pub fn Message.md_text(m: Message) -> str fails { aiogram.Error } { m.with_markup(aiogram.utils.text_decorations.MARKDOWN)? }
+
+priv fn filled(s: Option<str>) -> bool { s is .Some(x) && x.len() > 0 }
+
+/// Link to the message. There is none in private chats and basic groups, and for ephemeral and
+/// scheduled messages.
+///
+/// A public chat gives `https://t.me/username/42`; a private one, or any with `force_private`, gives
+/// `https://t.me/c/1234567890/42`. With `include_thread_id` the topic goes before the message.
+pub fn Message.get_url(m: Message, force_private: bool = false, include_thread_id: bool = false) -> Option<str> {
+    if m.chat.r#type is "private" | "group" || m.message_id == 0 { return .None }
+    let chat = if !filled(m.chat.username) || force_private { "c/${m.chat.shifted_id()}" } else { m.chat.username.clone() ?? "" }
+    let thread = m.message_thread_id ?? 0
+    let topic = if include_thread_id && thread != 0 && m.is_topic_message == .Some(true) { "$thread/" } else { "" }
+    .Some("https://t.me/$chat/$topic${m.message_id}")
+}
+
+/// Chat id without the `-100` prefix and the sign, as private links like `t.me/c/<id>/42` have it.
+pub fn Chat.shifted_id(c: Chat) -> i64 {
+    // IDs of supergroups have 10 digits after the prefix today and may get 11, so the digits that
+    // are left are counted.
+    let short = "${c.id}".replace("-100", "")
+    let shift: i64 = 1
+    for _i in 0..short.len() + 2 { shift = std.i64.checked_mul(shift, 10) ?? return 0 }
+    0 - shift - c.id
+}
+/// Title of the chat, or the name of the user in a private one.
+pub fn Chat.full_name(c: Chat) -> str {
+    if c.title is .Some(t) { return t.clone() }
+    // Python prints a missing name this way too.
+    let first = c.first_name.clone() ?? "None"
+    match c.last_name { .Some(last) => "$first $last", .None => move first }
+}
+priv fn joined_name(first: str, last: Option<str>) -> str { if last is .Some(l) && l.len() > 0 { "$first $l" } else { first.clone() } }
+pub fn Contact.full_name(c: Contact) -> str { joined_name(c.first_name, c.last_name) }
+
+pub fn User.full_name(u: User) -> str { joined_name(u.first_name, u.last_name) }
+/// `tg://user?id=<id>`.
+pub fn User.url(u: User) -> str { user_url(u.id) }
+/// A mention in MarkdownV2, under `name` or the user's own.
+pub fn User.mention_markdown(u: User, name: Option<str> = .None) -> str { aiogram.utils.markdown.link(name.clone() ?? u.full_name(), u.url()) }
+/// A mention in HTML, under `name` or the user's own.
+pub fn User.mention_html(u: User, name: Option<str> = .None) -> str { aiogram.utils.markdown.hlink(name.clone() ?? u.full_name(), u.url()) }
+priv fn user_url(id: i64) -> str { aiogram.utils.link.create_tg_link("user", query: [("id", "$id")]) }
+
+pub fn BotFullInfo.full_name(b: BotFullInfo) -> str { b.first_name.clone() }
+/// `tg://user?id=<id>`.
+pub fn BotFullInfo.url(b: BotFullInfo) -> str { user_url(b.id) }
+/// A mention in MarkdownV2, under `name` or the bot's own.
+pub fn BotFullInfo.mention_markdown(b: BotFullInfo, name: Option<str> = .None) -> str { aiogram.utils.markdown.link(name.clone() ?? b.full_name(), b.url()) }
+/// A mention in HTML, under `name` or the bot's own.
+pub fn BotFullInfo.mention_html(b: BotFullInfo, name: Option<str> = .None) -> str { aiogram.utils.markdown.hlink(name.clone() ?? b.full_name(), b.url()) }
+
+/// The part of `text` the entity covers. Fails when the entity cuts a surrogate pair.
+pub fn MessageEntity.extract_from(e: MessageEntity, text: str) -> str fails { aiogram.Error } {
+    let units = aiogram.utils.text_decorations.add_surrogates(text)
+    aiogram.utils.text_decorations.remove_surrogates(
+        aiogram.utils.text_decorations.slice_units(units, e.offset, aiogram.utils.text_decorations.entity_end(e.offset, e.length)),
+    )?
+}
+
+/// Parameters of [[Message.send_copy]] besides the chat.
+pub struct CopyOptions {
+    pub disable_notification: Option<bool> = .None,
+    /// The message to reply to; ignored when `reply_parameters` is given.
+    pub reply_to_message_id: Option<i64> = .None,
+    pub reply_parameters: Option<Ref<ReplyParameters>> = .None,
+    /// Replaces the keyboard of the message.
+    pub reply_markup: Option<Ref<ReplyMarkupUnion>> = .None,
+    pub allow_sending_without_reply: Option<bool> = .None,
+    pub message_thread_id: Option<i64> = .None,
+    /// Required to copy a checklist, which can be sent only on behalf of a connected business account.
+    pub business_connection_id: Option<str> = .None,
+    /// No parse mode is used by default, because the entities of the message are sent as they are.
+    pub parse_mode: Option<str> = .None,
+    /// Replaces the effect of the message.
+    pub message_effect_id: Option<str> = .None,
+    /// For a text message only; replaces its own options.
+    pub link_preview_options: Option<Ref<LinkPreviewOptions>> = .None,
+    /// Required if the message is sent to a direct messages chat. Ignored for polls and checklists.
+    pub direct_messages_topic_id: Option<i64> = .None,
+    /// For direct messages chats only. Ignored for polls and checklists.
+    pub suggested_post_parameters: Option<Ref<SuggestedPostParameters>> = .None,
+}
+
+/// The request that [[Message.send_copy]] chose for the kind of the message. Send it with
+/// [[CopyRequest.emit]], or `match` it to change something first.
+@derive(Eq)
+pub enum CopyRequest {
+    ForwardMessage(aiogram.methods.ForwardMessage),
+    SendAnimation(aiogram.methods.SendAnimation),
+    SendAudio(aiogram.methods.SendAudio),
+    SendChecklist(aiogram.methods.SendChecklist),
+    SendContact(aiogram.methods.SendContact),
+    SendDocument(aiogram.methods.SendDocument),
+    SendLivePhoto(aiogram.methods.SendLivePhoto),
+    SendLocation(aiogram.methods.SendLocation),
+    SendMessage(aiogram.methods.SendMessage),
+    SendPhoto(aiogram.methods.SendPhoto),
+    SendPoll(aiogram.methods.SendPoll),
+    SendDice(aiogram.methods.SendDice),
+    SendRichMessage(aiogram.methods.SendRichMessage),
+    SendSticker(aiogram.methods.SendSticker),
+    SendVenue(aiogram.methods.SendVenue),
+    SendVideo(aiogram.methods.SendVideo),
+    SendVideoNote(aiogram.methods.SendVideoNote),
+    SendVoice(aiogram.methods.SendVoice),
+}
+impl aiogram.methods.TelegramMethod for CopyRequest {
+    fn api_method(x: Self) -> str {
+        match x {
+            .ForwardMessage(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.ForwardMessage>(r),
+            .SendAnimation(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendAnimation>(r),
+            .SendAudio(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendAudio>(r),
+            .SendChecklist(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendChecklist>(r),
+            .SendContact(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendContact>(r),
+            .SendDocument(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendDocument>(r),
+            .SendLivePhoto(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendLivePhoto>(r),
+            .SendLocation(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendLocation>(r),
+            .SendMessage(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendMessage>(r),
+            .SendPhoto(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendPhoto>(r),
+            .SendPoll(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendPoll>(r),
+            .SendDice(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendDice>(r),
+            .SendRichMessage(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendRichMessage>(r),
+            .SendSticker(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendSticker>(r),
+            .SendVenue(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendVenue>(r),
+            .SendVideo(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendVideo>(r),
+            .SendVideoNote(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendVideoNote>(r),
+            .SendVoice(r) => aiogram.methods.TelegramMethod.api_method<aiogram.methods.SendVoice>(r),
+        }
+    }
+    fn prepared(move x: Self, mut p: Prepare) -> Self {
+        match move x {
+            .ForwardMessage(r) => .ForwardMessage(aiogram.methods.TelegramMethod.prepared<aiogram.methods.ForwardMessage>(move r, mut p)),
+            .SendAnimation(r) => .SendAnimation(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendAnimation>(move r, mut p)),
+            .SendAudio(r) => .SendAudio(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendAudio>(move r, mut p)),
+            .SendChecklist(r) => .SendChecklist(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendChecklist>(move r, mut p)),
+            .SendContact(r) => .SendContact(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendContact>(move r, mut p)),
+            .SendDocument(r) => .SendDocument(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendDocument>(move r, mut p)),
+            .SendLivePhoto(r) => .SendLivePhoto(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendLivePhoto>(move r, mut p)),
+            .SendLocation(r) => .SendLocation(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendLocation>(move r, mut p)),
+            .SendMessage(r) => .SendMessage(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendMessage>(move r, mut p)),
+            .SendPhoto(r) => .SendPhoto(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendPhoto>(move r, mut p)),
+            .SendPoll(r) => .SendPoll(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendPoll>(move r, mut p)),
+            .SendDice(r) => .SendDice(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendDice>(move r, mut p)),
+            .SendRichMessage(r) => .SendRichMessage(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendRichMessage>(move r, mut p)),
+            .SendSticker(r) => .SendSticker(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendSticker>(move r, mut p)),
+            .SendVenue(r) => .SendVenue(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendVenue>(move r, mut p)),
+            .SendVideo(r) => .SendVideo(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendVideo>(move r, mut p)),
+            .SendVideoNote(r) => .SendVideoNote(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendVideoNote>(move r, mut p)),
+            .SendVoice(r) => .SendVoice(aiogram.methods.TelegramMethod.prepared<aiogram.methods.SendVoice>(move r, mut p)),
+        }
+    }
+}
+// Written like the request inside; the JSON doesn't tell which one it was, so it can't be read.
+impl std.Json for CopyRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .ForwardMessage(r) => std.Json.to_json(r, mut out, mut at),
+            .SendAnimation(r) => std.Json.to_json(r, mut out, mut at),
+            .SendAudio(r) => std.Json.to_json(r, mut out, mut at),
+            .SendChecklist(r) => std.Json.to_json(r, mut out, mut at),
+            .SendContact(r) => std.Json.to_json(r, mut out, mut at),
+            .SendDocument(r) => std.Json.to_json(r, mut out, mut at),
+            .SendLivePhoto(r) => std.Json.to_json(r, mut out, mut at),
+            .SendLocation(r) => std.Json.to_json(r, mut out, mut at),
+            .SendMessage(r) => std.Json.to_json(r, mut out, mut at),
+            .SendPhoto(r) => std.Json.to_json(r, mut out, mut at),
+            .SendPoll(r) => std.Json.to_json(r, mut out, mut at),
+            .SendDice(r) => std.Json.to_json(r, mut out, mut at),
+            .SendRichMessage(r) => std.Json.to_json(r, mut out, mut at),
+            .SendSticker(r) => std.Json.to_json(r, mut out, mut at),
+            .SendVenue(r) => std.Json.to_json(r, mut out, mut at),
+            .SendVideo(r) => std.Json.to_json(r, mut out, mut at),
+            .SendVideoNote(r) => std.Json.to_json(r, mut out, mut at),
+            .SendVoice(r) => std.Json.to_json(r, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(_bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } { fail json_bad_tag(at, "method", "a request of a known type") }
+    fn absent() -> Self fails { std.json.Bad } { fail json_missing("CopyRequest") }
+}
+/// Sends the copy through `bot`.
+pub fn CopyRequest.emit(move r: CopyRequest, bot: aiogram.Bot) -> Message needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    aiogram.Bot.call<CopyRequest, Message>(bot, move r)?
+}
+
+priv fn explicit(move s: Option<str>) -> Def<str> { match move s { .Some(x) => .Value(move x), .None => .None } }
+
+/// A request that sends the same content to `chat_id`: `m.send_copy(.Id(1)).emit(bot)?`.
+///
+/// It is like the Bot API method `copyMessage`, but the answer is the sent [[Message]] and not only
+/// its id. Fails for a checklist without `business_connection_id` and for messages that can't be
+/// copied, such as service messages.
+pub fn Message.send_copy(m: Message, move chat_id: ChatIdUnion, move options: CopyOptions = CopyOptions {}) -> CopyRequest fails { aiogram.Error } {
+    let o = move options
+    if o.reply_to_message_id is .Some(id) && o.reply_parameters is .None {
+        // Not every target method declares the legacy `reply_to_message_id`.
+        o.reply_parameters = .Some(Ref.new(ReplyParameters {
+            message_id: .Some(id), allow_sending_without_reply: match o.allow_sending_without_reply { .Some(b) => .Value(b), .None => .None },
+        }))
+    }
+    if o.reply_markup is .None && peek(m.reply_markup) is .Some(own) { o.reply_markup = .Some(Ref.new(.InlineKeyboardMarkup(own.to_owned()))) }
+    if !filled(o.message_effect_id) { o.message_effect_id = m.effect_id.clone() }
+    // Otherwise the bot's default stays in force.
+    let above: Def<bool> = if m.show_caption_above_media == .Some(true) { .Value(true) } else { .Default }
+
+    if filled(m.text) {
+        let preview: Option<Ref<LinkPreviewOptions>> = if o.link_preview_options is .Some(p) { .Some(p.clone()) } else { m.link_preview_options.clone() }
+        return .SendMessage(aiogram.methods.SendMessage {
+            text: m.text.clone() ?? "", entities: m.entities.clone(),
+            link_preview_options: match move preview { .Some(p) => .Value(move p), .None => .None },
+            chat_id: .Some(move chat_id), reply_markup: move o.reply_markup, disable_notification: o.disable_notification,
+            reply_parameters: move o.reply_parameters, message_thread_id: o.message_thread_id,
+            business_connection_id: move o.business_connection_id, direct_messages_topic_id: o.direct_messages_topic_id,
+            suggested_post_parameters: move o.suggested_post_parameters,
+            allow_sending_without_reply: o.allow_sending_without_reply, parse_mode: explicit(move o.parse_mode),
+            message_effect_id: move o.message_effect_id,
+        })
+    }
+    if peek(m.audio) is .Some(a) {
+        return .SendAudio(aiogram.methods.SendAudio {
+            audio: .Str(a.file_id.clone()), title: a.title.clone(), performer: a.performer.clone(), duration: .Some(a.duration),
+            caption: m.caption.clone(), caption_entities: m.caption_entities.clone(),
+            chat_id: .Some(move chat_id), reply_markup: move o.reply_markup, disable_notification: o.disable_notification,
+            reply_parameters: move o.reply_parameters, message_thread_id: o.message_thread_id,
+            business_connection_id: move o.business_connection_id, direct_messages_topic_id: o.direct_messages_topic_id,
+            suggested_post_parameters: move o.suggested_post_parameters,
+            allow_sending_without_reply: o.allow_sending_without_reply, parse_mode: explicit(move o.parse_mode),
+            message_effect_id: move o.message_effect_id,
+        })
+    }
+    if peek(m.animation) is .Some(a) {
+        return .SendAnimation(aiogram.methods.SendAnimation {
+            animation: .Str(a.file_id.clone()), caption: m.caption.clone(), caption_entities: m.caption_entities.clone(),
+            has_spoiler: m.has_media_spoiler, show_caption_above_media: above,
+            chat_id: .Some(move chat_id), reply_markup: move o.reply_markup, disable_notification: o.disable_notification,
+            reply_parameters: move o.reply_parameters, message_thread_id: o.message_thread_id,
+            business_connection_id: move o.business_connection_id, direct_messages_topic_id: o.direct_messages_topic_id,
+            suggested_post_parameters: move o.suggested_post_parameters,
+            allow_sending_without_reply: o.allow_sending_without_reply, parse_mode: explicit(move o.parse_mode),
+            message_effect_id: move o.message_effect_id,
+        })
+    }
+    if peek(m.document) is .Some(d) {
+        return .SendDocument(aiogram.methods.SendDocument {
+            document: .Str(d.file_id.clone()), caption: m.caption.clone(), caption_entities: m.caption_entities.clone(),
+            chat_id: .Some(move chat_id), reply_markup: move o.reply_markup, disable_notification: o.disable_notification,
+            reply_parameters: move o.reply_parameters, message_thread_id: o.message_thread_id,
+            business_connection_id: move o.business_connection_id, direct_messages_topic_id: o.direct_messages_topic_id,
+            suggested_post_parameters: move o.suggested_post_parameters,
+            allow_sending_without_reply: o.allow_sending_without_reply, parse_mode: explicit(move o.parse_mode),
+            message_effect_id: move o.message_effect_id,
+        })
+    }
+    if peek(m.live_photo) is .Some(l) {
+        let still = largest(m.photo)
+        if still is .None { still = largest(l.photo) }
+        if still is .Some(photo) {
+            return .SendLivePhoto(aiogram.methods.SendLivePhoto {
+                live_photo: .Str(l.file_id.clone()), photo: .Str(photo.clone()), caption: m.caption.clone(), caption_entities: m.caption_entities.clone(),
+                has_spoiler: m.has_media_spoiler, show_caption_above_media: above,
+                chat_id: .Some(move chat_id), reply_markup: move o.reply_markup, disable_notification: o.disable_notification,
+                reply_parameters: move o.reply_parameters, message_thread_id: o.message_thread_id,
+                business_connection_id: move o.business_connection_id, direct_messages_topic_id: o.direct_messages_topic_id,
+                suggested_post_parameters: move o.suggested_post_parameters, parse_mode: explicit(move o.parse_mode),
+                message_effect_id: move o.message_effect_id,
+            })
+        }
+    }
+    if largest(m.photo) is .Some(photo) {
+        return .SendPhoto(aiogram.methods.SendPhoto {
+            photo: .Str(photo.clone()), caption: m.caption.clone(), caption_entities: m.caption_entities.clone(),
+            has_spoiler: m.has_media_spoiler, show_caption_above_media: above,
+            chat_id: .Some(move chat_id), reply_markup: move o.reply_markup, disable_notification: o.disable_notification,
+            reply_parameters: move o.reply_parameters, message_thread_id: o.message_thread_id,
+            business_connection_id: move o.business_connection_id, direct_messages_topic_id: o.direct_messages_topic_id,
+            suggested_post_parameters: move o.suggested_post_parameters,
+            allow_sending_without_reply: o.allow_sending_without_reply, parse_mode: explicit(move o.parse_mode),
+            message_effect_id: move o.message_effect_id,
+        })
+    }
+    if peek(m.sticker) is .Some(s) {
+        return .SendSticker(aiogram.methods.SendSticker {
+            sticker: .Str(s.file_id.clone()),
+            chat_id: .Some(move chat_id), reply_markup: move o.reply_markup, disable_notification: o.disable_notification,
+            reply_parameters: move o.reply_parameters, message_thread_id: o.message_thread_id,
+            business_connection_id: move o.business_connection_id, direct_messages_topic_id: o.direct_messages_topic_id,
+            suggested_post_parameters: move o.suggested_post_parameters,
+            allow_sending_without_reply: o.allow_sending_without_reply, message_effect_id: move o.message_effect_id,
+        })
+    }
+    if peek(m.video) is .Some(v) {
+        return .SendVideo(aiogram.methods.SendVideo {
+            video: .Str(v.file_id.clone()), caption: m.caption.clone(), caption_entities: m.caption_entities.clone(),
+            has_spoiler: m.has_media_spoiler, show_caption_above_media: above,
+            chat_id: .Some(move chat_id), reply_markup: move o.reply_markup, disable_notification: o.disable_notification,
+            reply_parameters: move o.reply_parameters, message_thread_id: o.message_thread_id,
+            business_connection_id: move o.business_connection_id, direct_messages_topic_id: o.direct_messages_topic_id,
+            suggested_post_parameters: move o.suggested_post_parameters,
+            allow_sending_without_reply: o.allow_sending_without_reply, parse_mode: explicit(move o.parse_mode),
+            message_effect_id: move o.message_effect_id,
+        })
+    }
+    if peek(m.video_note) is .Some(v) {
+        return .SendVideoNote(aiogram.methods.SendVideoNote {
+            video_note: .Str(v.file_id.clone()),
+            chat_id: .Some(move chat_id), reply_markup: move o.reply_markup, disable_notification: o.disable_notification,
+            reply_parameters: move o.reply_parameters, message_thread_id: o.message_thread_id,
+            business_connection_id: move o.business_connection_id, direct_messages_topic_id: o.direct_messages_topic_id,
+            suggested_post_parameters: move o.suggested_post_parameters,
+            allow_sending_without_reply: o.allow_sending_without_reply, message_effect_id: move o.message_effect_id,
+        })
+    }
+    if peek(m.voice) is .Some(v) {
+        return .SendVoice(aiogram.methods.SendVoice {
+            voice: .Str(v.file_id.clone()), caption: m.caption.clone(), caption_entities: m.caption_entities.clone(),
+            chat_id: .Some(move chat_id), reply_markup: move o.reply_markup, disable_notification: o.disable_notification,
+            reply_parameters: move o.reply_parameters, message_thread_id: o.message_thread_id,
+            business_connection_id: move o.business_connection_id, direct_messages_topic_id: o.direct_messages_topic_id,
+            suggested_post_parameters: move o.suggested_post_parameters,
+            allow_sending_without_reply: o.allow_sending_without_reply, parse_mode: explicit(move o.parse_mode),
+            message_effect_id: move o.message_effect_id,
+        })
+    }
+    if peek(m.contact) is .Some(c) {
+        return .SendContact(aiogram.methods.SendContact {
+            phone_number: c.phone_number.clone(), first_name: c.first_name.clone(), last_name: c.last_name.clone(), vcard: c.vcard.clone(),
+            chat_id: .Some(move chat_id), reply_markup: move o.reply_markup, disable_notification: o.disable_notification,
+            reply_parameters: move o.reply_parameters, message_thread_id: o.message_thread_id,
+            business_connection_id: move o.business_connection_id, direct_messages_topic_id: o.direct_messages_topic_id,
+            suggested_post_parameters: move o.suggested_post_parameters,
+            allow_sending_without_reply: o.allow_sending_without_reply, message_effect_id: move o.message_effect_id,
+        })
+    }
+    if peek(m.venue) is .Some(v) {
+        return .SendVenue(aiogram.methods.SendVenue {
+            latitude: v.location.latitude, longitude: v.location.longitude, title: v.title.clone(), address: v.address.clone(),
+            foursquare_id: v.foursquare_id.clone(), foursquare_type: v.foursquare_type.clone(),
+            google_place_id: v.google_place_id.clone(), google_place_type: v.google_place_type.clone(),
+            chat_id: .Some(move chat_id), reply_markup: move o.reply_markup, disable_notification: o.disable_notification,
+            reply_parameters: move o.reply_parameters, message_thread_id: o.message_thread_id,
+            business_connection_id: move o.business_connection_id, direct_messages_topic_id: o.direct_messages_topic_id,
+            suggested_post_parameters: move o.suggested_post_parameters,
+            allow_sending_without_reply: o.allow_sending_without_reply, message_effect_id: move o.message_effect_id,
+        })
+    }
+    if peek(m.location) is .Some(l) {
+        return .SendLocation(aiogram.methods.SendLocation {
+            latitude: l.latitude, longitude: l.longitude, horizontal_accuracy: l.horizontal_accuracy,
+            chat_id: .Some(move chat_id), reply_markup: move o.reply_markup, disable_notification: o.disable_notification,
+            reply_parameters: move o.reply_parameters, message_thread_id: o.message_thread_id,
+            business_connection_id: move o.business_connection_id, direct_messages_topic_id: o.direct_messages_topic_id,
+            suggested_post_parameters: move o.suggested_post_parameters,
+            allow_sending_without_reply: o.allow_sending_without_reply, message_effect_id: move o.message_effect_id,
+        })
+    }
+    if peek(m.poll) is .Some(poll) {
+        // A quiz can be recreated only when its correct options are known.
+        let quiz = poll.r#type == "quiz" && poll.correct_option_ids is .Some(_)
+        let choices: Vec<InputPollOptionUnion> = []
+        for c in poll.options {
+            choices.push(.InputPollOption(InputPollOption { text: c.text.clone(), text_entities: c.text_entities.clone(), text_parse_mode: .None }))
+        }
+        return .SendPoll(aiogram.methods.SendPoll {
+            question: poll.question.clone(), question_parse_mode: .None, question_entities: poll.question_entities.clone(), options: move choices,
+            allows_multiple_answers: .Some(poll.allows_multiple_answers), allows_revoting: .Some(poll.allows_revoting),
+            r#type: if quiz { .Some("quiz") } else { .None }, correct_option_ids: if quiz { poll.correct_option_ids.clone() } else { .None },
+            explanation: if quiz { poll.explanation.clone() } else { .None }, explanation_parse_mode: .None,
+            explanation_entities: if quiz { poll.explanation_entities.clone() } else { .None },
+            description: poll.description.clone(), description_parse_mode: .None, description_entities: poll.description_entities.clone(),
+            chat_id: move chat_id, reply_markup: move o.reply_markup, disable_notification: o.disable_notification,
+            reply_parameters: move o.reply_parameters, message_thread_id: o.message_thread_id,
+            business_connection_id: move o.business_connection_id, allow_sending_without_reply: o.allow_sending_without_reply,
+            message_effect_id: move o.message_effect_id,
+        })
+    }
+    if peek(m.dice) is .Some(d) {
+        // The value of a dice can't be controlled.
+        return .SendDice(aiogram.methods.SendDice {
+            emoji: .Some(d.emoji.clone()),
+            chat_id: move chat_id, reply_markup: move o.reply_markup, disable_notification: o.disable_notification,
+            reply_parameters: move o.reply_parameters, message_thread_id: o.message_thread_id,
+            business_connection_id: move o.business_connection_id, direct_messages_topic_id: o.direct_messages_topic_id,
+            suggested_post_parameters: move o.suggested_post_parameters,
+            allow_sending_without_reply: o.allow_sending_without_reply, message_effect_id: move o.message_effect_id,
+        })
+    }
+    if m.story is .Some(_) {
+        return .ForwardMessage(aiogram.methods.ForwardMessage {
+            from_chat_id: .Id(m.chat.id), message_id: m.message_id,
+            chat_id: move chat_id, disable_notification: o.disable_notification, message_thread_id: o.message_thread_id,
+            direct_messages_topic_id: o.direct_messages_topic_id, suggested_post_parameters: move o.suggested_post_parameters,
+            message_effect_id: move o.message_effect_id,
+        })
+    }
+    if peek(m.checklist) is .Some(list) {
+        if !filled(o.business_connection_id) {
+            fail .Misuse { message: "Checklist messages can't be copied without business_connection_id: checklists can be sent only on behalf of a connected business account." }
+        }
+        let keyboard: Option<Ref<InlineKeyboardMarkup>> = .None
+        if peek(o.reply_markup) is .Some(markup) {
+            match markup {
+                .InlineKeyboardMarkup(k) => { keyboard = .Some(Ref.new(k.clone())) },
+                _ => fail .Misuse { message: "reply_markup of a checklist can only be an InlineKeyboardMarkup" },
+            }
+        }
+        let tasks: Vec<InputChecklistTask> = []
+        for t in list.tasks { tasks.push(InputChecklistTask { id: t.id, text: t.text.clone(), parse_mode: .None, text_entities: t.text_entities.clone() }) }
+        return .SendChecklist(aiogram.methods.SendChecklist {
+            checklist: InputChecklist {
+                title: list.title.clone(), parse_mode: .None, title_entities: list.title_entities.clone(), tasks: move tasks,
+                others_can_add_tasks: list.others_can_add_tasks, others_can_mark_tasks_as_done: list.others_can_mark_tasks_as_done,
+            },
+            business_connection_id: o.business_connection_id.clone() ?? "", reply_markup: move keyboard,
+            chat_id: move chat_id, disable_notification: o.disable_notification, reply_parameters: move o.reply_parameters,
+            message_effect_id: move o.message_effect_id,
+        })
+    }
+    if peek(m.rich_message) is .Some(rich) {
+        return .SendRichMessage(aiogram.methods.SendRichMessage {
+            rich_message: to_input_rich_message(rich)?,
+            chat_id: .Some(move chat_id), reply_markup: move o.reply_markup, disable_notification: o.disable_notification,
+            reply_parameters: move o.reply_parameters, message_thread_id: o.message_thread_id,
+            business_connection_id: move o.business_connection_id, direct_messages_topic_id: o.direct_messages_topic_id,
+            suggested_post_parameters: move o.suggested_post_parameters, message_effect_id: move o.message_effect_id,
+        })
+    }
+    fail .Misuse { message: "This type of message can't be copied." }
+}
+priv fn largest(sizes: Option<Vec<PhotoSize>>) -> Option<str> {
+    match sizes { .Some(all) => if all.len() > 0 { .Some(all[all.len() - 1].file_id.clone()) } else { .None }, .None => .None }
+}
+
+/// The received rich message as one to send: media become references by `file_id`.
+pub fn to_input_rich_message(rich: RichMessage) -> InputRichMessage fails { aiogram.Error } {
+    let received = std.json.encode(rich)
+    try { std.json.decode<InputRichMessage>(std.json.encode(to_input(std.json.Value.parse(received)?)?))? } catch {
+        aiogram.Error.Misuse { message } => fail .Misuse { message: message.clone() },
+        aiogram.Error.Decode { message, original, data } => fail .Decode { message: message.clone(), original: original.clone(), data: data.clone() },
+        std.json.Bad { at, field, expected, found } => fail .Decode {
+            message: "Failed to convert the rich message", original: "bad at $at ${field ?? ""}: expected $expected, found $found", data: move received,
+        },
+        _ => ?,
+    }
+}
+// Received RichBlock* differ from InputRichBlock* only by media payloads, which are sent back as
+// InputMedia* by `file_id`, and by the read-only label of list items.
+priv fn to_input(v: std.json.Value) -> std.json.Value fails { aiogram.Error } {
+    match v {
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(to_input(items[i])?) }
+            .List(move out.items)
+        },
+        .Object { keys, values } => {
+            let kind = match v.get_view("type") { .Some(.Str(s)) => s.clone(), _ => "" }
+            let media = kind is "animation" | "audio" | "document" | "photo" | "video" | "voice_note" && v.get_view(kind) is .Some(_)
+            let has_blocks = v.get_view("blocks") is .Some(_)
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                let key = keys[i]
+                if values[i].is_null() || (has_blocks && key == "label") || (media && key == "has_spoiler") { continue }
+                if media && key == kind { out.push(key, media_reference(values[i], v.get_view("has_spoiler"))?) } else { out.push(key, to_input(values[i])?) }
+            }
+            std.json.ObjectBuilder.finish(move out)
+        },
+        _ => v.clone(),
+    }
+}
+priv fn media_reference(payload: std.json.Value, has_spoiler: Option<view std.json.Value>) -> std.json.Value fails { aiogram.Error } {
+    let file = match payload {
+        .List(sizes) => if sizes.len() > 0 { sizes[sizes.len() - 1].get_view("file_id") } else { fail .Misuse { message: "list index out of range" } },
+        _ => payload.get_view("file_id"),
+    }
+    let out = std.json.object()
+    match file { .Some(id) => out.push("media", id), .None => fail .Misuse { message: "'file_id'" } }
+    if has_spoiler is .Some(s) && !s.is_null() { out.push("has_spoiler", s) }
+    std.json.ObjectBuilder.finish(move out)
+}
