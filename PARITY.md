@@ -99,12 +99,12 @@ How it maps
 - `edit`-like functions take a closure: `chat.update_message(id) { m => m.text = .Some("new") }?`.
 
 Differences
-- Messages carry no bot, so `mounting.py`, `World.bind`, `bound_bot` and `ChatRegistry` have no counterpart; values can't be shared between
-  two worlds. Python refreshes `bot.me()` when `bot_group_privacy` changes; whoever owns the `Bot` has to do it from `world.bot_me()`.
+- Messages carry no bot, so `World.bind`, `bound_bot` and `ChatRegistry` have no counterpart; values can't be shared between
+  two worlds (`mounting.py`: see the next section). Python refreshes `bot.me()` when `bot_group_privacy` changes; whoever owns the `Bot` has to do it from `world.bot_me()`.
 - `World` has no `==`; the states have, and it minds the order of their lists.
 - A request doesn't say whether a field was `None` or left out, so `decode_call` gives `.Default` for an unsent field with a bot default.
-  It leaves empty texts out: a missing field equals `""` in an override, and `editMessageText` with neither text nor rich message is refused as
-  `message text is empty` (Python refuses only `""`). Uploads read back as `attach://fileN`, see `uploaded_file`.
+  Empty texts aren't sent, in Python too, but Python's fake sees them: their names are in `Request.empty`. Uploads read back as `attach://fileN`,
+  see `uploaded_file`.
 - The clock has nanoseconds, dates of the Bot API whole seconds, rounded as aiogram writes them. In Python a date made while the clock stands
   between two seconds keeps the fraction.
 - Overrides: conditions are data (`where_contains`, `where_one_of`) or a name (`when`) that the caller of `take` runs, because a stored
@@ -119,52 +119,73 @@ Differences
 - A number of more than 4300 digits in a `tg://user?id=` link is no number; Python crashes with `ValueError` there. The same for a bot token that
   starts with a digit like `²`.
 - `resolve_defaults` has no counterpart: `Bot.build_request` resolves defaults before the session sees the call.
-- `RATE_LIMITED_METHODS` is a list by hand, as modeling.py isn't ported; `diff_world.py tables` compares it with Python's.
+- `RATE_LIMITED_METHODS` is a list by hand; `diff_world.py tables` compares it with Python's.
 
 Checked against Python with `tools/diff_world.py PART CASES SEED` (host: workspace member `diff_world`), 0 differences in the last run of each:
 markup, commands (bot command entities), modes (parse modes over whole calls), synth, passed (files), rich, world (random declarations and up to
 149 steps, all answers and the whole state), rules (overrides), floods, named (rejections read back), tables.
 
-Python tests that wait for modeling, actors, environment, mounting, waiting, session or plugin (everything else in these files is ported, on the
-functions of this part where Python goes through an environment, often several tests in one; tests of identity, binding, `ChatRegistry`,
-tuples, sets and made-up pydantic classes don't apply):
-- `test_errors.py`
-  - `TestErrorPipeline`: `test_error_handler_receives_the_exception`, `test_handlers_can_catch_the_error_themselves`, `test_state_is_unchanged_after_a_failed_call`
-  - `TestThePublicSurface`: `test_every_toolkit_error_is_re_exported`, `test_the_drain_error_is_re_exported_too`, `test_the_background_task_error_is_the_drain_errors_base`
-- `test_rejections.py`
-  - `TestTheRegistry`: `test_only_this_package_builds_a_rejection_from_a_literal`, `test_the_documentation_dates_the_sources`
-  - `TestPerturbingTheDescriptions`: `test_the_type_stays_and_the_text_goes`, `test_a_flood_keeps_its_wait`, `test_a_message_the_test_declares_is_left_alone`, `test_a_fallback_for_an_unknown_text_can_be_tested`, `test_the_default_keeps_the_texts`
-- `test_rate_limits.py`
-  - `TestOffByDefault`: `test_a_burst_goes_through`
-  - `TestPerChat`: `test_a_second_message_in_the_same_second_is_refused`, `test_waiting_out_the_retry_lets_it_through`, `test_chats_are_limited_apart`, `test_every_message_producing_call_counts`, `test_an_album_counts_every_message_in_it`, `test_a_batch_counts_every_message_in_it`, `test_an_album_may_take_a_chat_over_its_limit`, `test_a_refused_send_is_not_counted`, `test_an_override_answers_before_the_limits`, `test_the_event_loop_clock_moves_the_window`
-  - `TestPerGroup`: `test_twenty_a_minute_are_shared_across_topics`, `test_the_retry_after_is_the_truth`, `test_a_private_chat_is_not_a_group`
-  - `TestRecipe`: `test_a_declared_flood_refusal`
-  - `TestLocalChecksComeFirst`: `test_an_unknown_thread_answers_400`, `test_a_missing_reply_in_an_album_answers_400`, `test_a_missing_reply_answers_400`, `test_missing_rights_answer_400`, `test_a_valid_send_is_still_flooded`, `test_a_flooded_copy_of_a_poll_registers_no_poll`
-  - `TestARefusedSendTakesNothing`: `test_no_id_is_used_up`
-- `test_markup.py`
-  - `TestRoundTrip`: `test_through_html`, `test_through_markdown_v2`, `test_pre_with_a_language_through_markdown_v2`, `test_a_mention_through_both`
-  - `TestThroughTheBot`: `test_the_bots_default_parse_mode_applies`, `test_a_caption_and_its_edit`, `test_an_edited_text`, `test_a_media_groups_items`, `test_a_poll_question_and_options`, `test_the_bot_can_mention_itself`, `test_an_override_answers_before_parsing`, `test_a_date_survives_the_world`
-  - `TestEmptyTexts`: `test_an_edit_to_nothing_is_refused`, `test_a_caption_that_parses_to_nothing_is_cleared`
-  - `TestTheOrderOfTheRefusals`: `test_a_kicked_bot_hears_about_the_chat_before_a_blank_text`, `test_an_empty_text_is_refused_before_the_chat`, `test_the_thread_comes_before_a_blank_text`, `test_a_blank_ephemeral_edit_is_refused`
-- `test_bot_command_entities.py`
-  - `TestWhatAnActorSends`: `test_a_command_carries_its_entity`, `test_a_router_keying_on_entities_matches`, `test_a_text_without_one_has_none`, `test_explicit_entities_are_never_overridden`, `test_a_caption_gets_them_too`, `test_a_text_given_in_the_fields_is_read`, `test_a_group_a_channel_and_a_business_chat_too`, `test_a_reply_and_an_ephemeral_command_get_them`, `test_the_bots_own_messages_are_untouched`
-- `test_rich_messages.py`
-  - `TestRichContentIsCarried`: `test_a_copy_keeps_the_rich_content`
-  - `TestEditingReplacesContent`: `test_text_becomes_rich`, `test_rich_becomes_text`, `test_media_replaces_rich_content`, `test_a_text_edit_without_markup_removes_the_keyboard`, `test_a_markup_edit_keeps_the_rich_content`
-  - `TestRichButtonsAreClickable`: `test_a_button_block`, `test_a_button_nested_in_text`, `test_a_rich_button_object`, `test_the_keyboard_comes_before_the_blocks`, `test_a_rich_button_in_another_chat_is_named`, `test_a_deep_link_from_a_rich_button`, `test_a_rich_button_object_without_a_url_cannot_be_followed`
-- `test_overrides.py`
-  - `TestOverrides`: `test_returns_wins_over_modeling`, `test_returns_wins_over_synthesis`, `test_overrides_do_not_leak_between_environments`
-  - `TestBlockedSugar`: `test_a_block_accepts_a_declaration_rather_than_an_id`
-  - `TestBlockedCoversMoreThanDelivery`: `test_another_chat_is_untouched_by_any_of_it`
-  - `TestNeverMatchedOverridesAreNamed`: `test_a_wait_timeout_names_them_too`, `test_a_broadcast_timeout_names_them_as_well`
-  - `TestASimulationIsNotAnExpectation`: `test_a_timeout_inside_a_block_has_a_clean_footer`, `test_assert_overrides_consumed_passes_inside_a_block_that_fired`
-- `test_default_chat_permissions.py`
-  - `TestWhatAChatReports`: `test_setting_the_permissions_replaces_them`
-  - `TestTheSameValueIsEnforced`: `test_a_plain_member_bot_sends_what_the_defaults_allow`, `test_what_the_chat_stopped_allowing_is_refused`, `test_the_chat_defaults_bound_a_restricted_bot_too`, `test_restricting_with_the_defaults_restricts_nothing`
-- `test_defaults.py`
-  - `test_environments_sharing_a_blueprint_do_not_share_its_defaults`
-- `TestRoundTrip` only needs `aiogram.utils.text_decorations`, which is on another branch.
-- All other files of `tests/test_testing/` belong to the modules still to be ported. Their few tests of this part are in `more_tests.blood`.
+Python tests not ported here are listed by name at the end of the next section.
+
+## testing: modeled methods, the fake session and the call path (`aiogram/test/{modeling,session,mounting}.py`, `handle_call` of `environment.py`)
+Files: `environment` (`Environment`, `handle_call`, flood control, `advance_to`), `session` (`Env`, `Conditions`, `Session.Fake`, `Clock.OfWorld`),
+`modeling` (which methods are modeled or recorded on purpose, dispatch, chats and dates) and by area `modeling_{rights,messages,media,chats,topics,stars,stickers,profile,polls}`.
+All 132 methods of Python's `REGISTRY` are modeled, the same 43 are in `RECORD_ONLY`, every other method is synthesized.
+
+How it maps
+- The world sits in `Env`, a shareable service around a `Mutex`; the fake session and a test reach it with `Env.with { e => .. }`. A bot is the
+  production `aiogram.Bot` over `Session.Fake`, and its answers pass the production `check_response`.
+- A request arrives after aiogram prepared it, so `handle_call` resolves no defaults. `Request.empty` names the fields given as `""`.
+- Scheduled events are data (`DueAction`) instead of closures. `advance_to(target)` stops at each one that causes an update and returns the update.
+- `where(lambda ..)` is a name run by the `Conditions` service, and only sees the call.
+- `WorldLookupError`, `SynthesisError` and `NoFileContentError` reach the bot's code as `Error.Raised` with that class name, never as an answer of Telegram.
+
+`mounting.py` guaranteed that (1) shortcuts work on everything the world stores or returns, (2) the world never holds the caller's objects, nor the
+caller the world's, and (3) a second bot doesn't take over stored messages. In the port (2) and (3) hold by construction: values are copied and carry no
+bot. For (1) the bot is passed explicitly: `SendMessage.emit(message.answer("hi"), bot)`. Lost with it: a returned message `is` the stored one in Python,
+here it is an equal copy that later changes of the world don't reach.
+
+Differences
+- The hint about an undeclared chat spells the port's functions.
+- A delay (`.In(duration)`) is a date before the session sees it. It counts from the world's clock only under `Clock.OfWorld`, in whole seconds: a delay
+  with a fraction may end one second apart from Python, which rounds down. The call log holds the date.
+- `subscription_period` as a duration is recognised as "now + 30 days".
+- `sendVideo.start_timestamp` isn't carried into the stored video. Python carries it only when given as a `datetime`.
+- Dates after the year 9999 work; Python raises `OverflowError`.
+- Python lets a test close a session and ask whether it is closed (`FakeTelegramSession.closed`); a layer has no such state.
+
+As in Python: sending a gift to `@name` is an error of the fake, `offset` and `limit` of star transactions and gifts are ignored, inline messages aren't
+modeled, and the rights of a business connection aren't checked.
+
+Checked against Python with `tools/diff_modeling.py LIVES SEED CALLS` (host: workspace member `diff_modeling`): random blueprints, options and scenes, then
+random calls of all methods; after each step the result or exact refusal, the recorded call and the whole world are compared. `TABLE=1` prints how often
+each method succeeded and was refused, `BREAK=1` spoils an answer. Left out: `editMessageChecklist` with an `inline_message_id` (no such field), arguments
+pydantic refuses (`not built` in the output), `where` conditions and `returns` (they are in `diff_world.py rules`), downloads, and ending a delay between
+two seconds. `MESSAGE_NOT_FOUND` can't be caused by a call and never fired.
+
+Python tests not ported, by file of `tests/test_testing/`. Most act through a user (`env.user(..)`) or a handler and belong to actors, environment and waiting:
+- `test_fake_api_alignment.py`: `test_a_customers_message_takes_the_accounts_next_id`
+- `test_chat_administration.py`: `test_the_service_message_reaches_a_handler`, `test_a_restricted_member_can_still_send`; of `test_a_silenced_chat_refuses_a_member_bot_but_not_an_actor` the bot's half is ported
+- `test_modeling.py`: `test_a_button_on_any_sent_message_is_clickable`, `test_the_actor_path_still_opens_a_private_chat`
+- `test_forum_rules.py`: `test_an_actor_message_in_a_topic_replies_to_its_root`, `test_an_actor_reply_in_a_topic_keeps_its_target`, `test_an_actor_message_in_general_replies_to_nothing`, `test_a_handler_reads_the_topic_name_from_the_root`, `test_the_owner_turns_topics_off`, `test_no_update_is_delivered`, `test_an_actor_bound_to_a_topic_posts_untagged`, `test_only_the_owner_can_turn_topics_off`, `test_topics_exist_in_supergroups_only`, `TestADeletedTopicsActor` (2), `test_an_actor_in_one_replies_to_nothing`
+- `test_topics.py`: `test_an_actor_in_an_unknown_topic_is_a_setup_gap`, `TestTopicAddressing` (6)
+- `test_topic_creators.py`: `TestAUsersExemptions` (2); of `test_an_actor_or_an_id_names_the_creator_too` the actor's half
+- `test_stars_and_gifts.py`: `test_a_payment_credits_the_balance`, `test_a_non_star_payment_does_not_credit_stars`, `test_the_handler_can_refund_the_id_it_was_given`, `test_a_subscription_payment_is_marked_recurring`
+- `test_polls_and_reactions.py`: `TestVoting` (6), `TestReactionTriggers` (7)
+- `test_business.py`: `TestTriggers` (7)
+- `test_invite_links.py`: `test_a_member_limit_does_not_gate_joining`
+- `test_communities.py`: `TestServiceMessages` (4)
+- `test_ephemeral_messages.py`: `TestEphemeralClicks` (11), `TestEphemeralCommands` (11), `test_the_reply_shortcut_answers_ephemerally`, `test_answer_sends_an_ordinary_message`, `TestWaitingForEphemeralMessages` (4)
+- `test_restricted_membership.py`: `test_joining_again_keeps_a_subscriptions_expiry`, `test_a_banned_user_cannot_lift_their_own_ban`, `TestDemotingOnlyAdministrators` (2), `test_joining_does_not_demote_an_administrator`
+- `test_time.py`: `test_an_advance_that_feeds_nothing_keeps_the_last_route`, `test_an_event_scheduled_during_an_advance_fires_within_it`, `test_a_raising_event_stops_the_clock_at_its_moment`, `test_an_advance_cannot_overlap_itself`, `test_voting_works_before_and_is_refused_after`, `test_a_stale_close_keeps_the_last_route`; naive datetimes don't exist in the port
+- `test_session.py`: `test_a_handler_receives_the_world_s_own_message`, `test_session_tracks_open_state`, `TestDisposal` (5)
+- `test_errors.py`: `TestErrorPipeline` (3), `TestThePublicSurface` (3)
+- `test_rejections.py`: `test_only_this_package_builds_a_rejection_from_a_literal`, `test_the_documentation_dates_the_sources`, `test_a_fallback_for_an_unknown_text_can_be_tested`
+- `test_rich_messages.py`: `TestRichButtonsAreClickable` (7)
+- `test_overrides.py`: `test_a_wait_timeout_names_them_too`, `test_a_broadcast_timeout_names_them_as_well`, `test_a_timeout_inside_a_block_has_a_clean_footer`, `test_assert_overrides_consumed_passes_inside_a_block_that_fired`, `test_a_block_accepts_a_declaration_rather_than_an_id`
+- `test_bot_command_entities.py`: `TestWhatAnActorSends` except `test_the_bots_own_messages_are_untouched`, `TestEdits`
+- No counterpart: all of `test_mounting.py`, `TestChatRegistryRecipe`, and every test of binding or object identity (`test_session.py`, `test_modeling.py`, `test_message_methods.py`, `test_topics.py`, `test_overrides.py`)
+- Not looked at here, as they belong to actors, environment, routes, waiting and plugin: `test_actor_alignment`, `test_all_routes`, `test_deep_links`, `test_environment`, `test_fsm_keys`, `test_integration`, `test_looptime_recipe`, `test_membership_triggers`, `test_other_actors`, `test_plugin`, `test_raises_validation`, `test_reply_sugar_and_click_hints`, `test_route_diagnostics`, `test_runtime_additions`, `test_sleep_scaling_recipe`, `test_task_pruning`, `test_triggers`, `test_user_topic_actions`, `test_wait_for_background_tasks`, `test_waiting`, `test_withheld_updates`
 
 ## filters, magic_filter, flags, payload, deep_linking, chat_member
 Files: `filters/*`, `magic/*`, `dispatcher/flags.blood`, `utils/{payload,deep_linking,chat_member}.blood`. Checked against Python by
