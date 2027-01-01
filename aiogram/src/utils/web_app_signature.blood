@@ -1,0 +1,62 @@
+/// Checks init data of a Web App knowing only the id of the bot, for third parties.
+namespace aiogram.utils.web_app_signature
+
+/// Telegram's key for production.
+pub const PRODUCTION_PUBLIC_KEY: [u8; 32] = [231, 191, 3, 162, 250, 70, 2, 175, 69, 128, 112, 61, 136, 221, 165, 187, 89, 243, 46, 216, 176, 42, 86, 193, 135, 254, 125, 52, 202, 237, 36, 45]
+/// Telegram's key for the test environment.
+pub const TEST_PUBLIC_KEY: [u8; 32] = [64, 5, 80, 88, 164, 238, 56, 21, 106, 6, 86, 46, 82, 238, 206, 146, 167, 113, 188, 216, 52, 106, 140, 70, 21, 203, 115, 118, 237, 223, 114, 236]
+
+/// Whether the init data was signed by Telegram for the bot `bot_id`. Fails when the signature
+/// isn't base64 or `public_key` isn't 32 bytes long.
+///
+/// Source: https://core.telegram.org/bots/webapps#validating-data-for-third-party-use
+pub fn check_webapp_signature(bot_id: i64, init_data: str, public_key: [u8] = PRODUCTION_PUBLIC_KEY) -> bool needs { crypto.Crypto } fails { aiogram.Error } {
+    let .Some(fields) = aiogram.utils.web_app.parsed_fields(init_data) else { return false }
+    let .Some(signature) = fields.shift_remove("signature") else { return false }
+    if signature.is_empty() { return false }
+    let _ = fields.shift_remove("hash")
+    let message = "$bot_id:WebAppData\n${aiogram.utils.web_app.data_check_string(fields)}"
+    let bytes = lenient_base64url(signature)?
+    if public_key.len() != 32 { fail .Misuse { message: "An Ed25519 public key is 32 bytes long" } }
+    let key = crypto.ed25519.PublicKey.from_bytes(public_key) catch { _ => return false }
+    let sig = crypto.ed25519.Signature.from_bytes(bytes) catch { _ => return false }
+    key.verify(message, sig)
+}
+
+/// Checks the signature and reads the data. Fails when the signature is wrong.
+pub fn safe_check_webapp_init_data_from_signature(bot_id: i64, init_data: str, public_key: [u8] = PRODUCTION_PUBLIC_KEY) -> aiogram.utils.web_app.WebAppInitData needs { crypto.Crypto } fails { aiogram.Error } {
+    if !check_webapp_signature(bot_id, init_data, public_key)? { fail .Misuse { message: "Invalid init data signature" } }
+    aiogram.utils.web_app.parse_webapp_init_data(init_data)?
+}
+
+/// `base64.urlsafe_b64decode` after padding: characters outside the alphabet are skipped, and
+/// nothing is read after the padding.
+priv fn lenient_base64url(text: str) -> Vec<u8> fails { aiogram.Error } {
+    for i in 0..text.len() { if text.byte(i) >= 128 { fail .Misuse { message: "string argument should contain only ASCII characters" } } }
+    let out: Vec<u8> = []
+    let padding = (4 - text.len() % 4) % 4
+    let group: u64 = 0
+    let held: u32 = 0
+    let pads: u64 = 0
+    for i in 0..text.len() + padding {
+        let c: u8 = if i < text.len() { text.byte(i) } else { '=' }
+        if c == '=' {
+            if group >= 2 {
+                pads += 1
+                if group + pads >= 4 { return move out }
+            }
+            continue
+        }
+        let six: u8 = if c >= 'A' && c <= 'Z' { c - 'A' } else if c >= 'a' && c <= 'z' { c - 'a' + 26 } else if c >= '0' && c <= '9' { c - '0' + 52 }
+            else if c is '-' | '+' { 62 } else if c is '_' | '/' { 63 } else { continue }
+        pads = 0
+        held = ((held << 6) | six.to_u32()) & 0xffff
+        if group > 0 { out.push((held >> (6 - 2 * group.to_u32())).to_u8()) }
+        group = (group + 1) % 4
+    }
+    if group == 0 { return move out }
+    if group == 1 {
+        fail .Misuse { message: "Invalid base64-encoded string: number of data characters (${out.len() / 3 * 4 + 1}) cannot be 1 more than a multiple of 4" }
+    }
+    fail .Misuse { message: "Incorrect padding" }
+}

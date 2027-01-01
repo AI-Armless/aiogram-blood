@@ -1,0 +1,281 @@
+/// Checks and reads what Telegram passes to a Web App (Mini App).
+///
+/// The checks go through the `crypto.Crypto` service: provide an audited backend, such as
+/// `crypto.awslc`, in a real program.
+namespace aiogram.utils.web_app
+
+/// A chat.
+///
+/// Source: https://core.telegram.org/bots/webapps#webappchat
+@derive(Eq)
+pub struct WebAppChat {
+    /// A unique identifier of the chat.
+    pub id: i64,
+    /// `group`, `supergroup` or `channel`.
+    pub r#type: str,
+    pub title: str,
+    pub username: Option<str> = .None,
+    /// URL of the photo, in .jpeg or .svg format; comes only to Web Apps launched from the attachment menu.
+    pub photo_url: Option<str> = .None,
+    /// Fields this version doesn't know.
+    pub extra: Map<str, std.json.Value> = Map.new(),
+}
+
+/// The data of a Web App user.
+///
+/// Source: https://core.telegram.org/bots/webapps#webappuser
+@derive(Eq)
+pub struct WebAppUser {
+    /// A unique identifier of the user or bot.
+    pub id: i64,
+    /// Whether this user is a bot; comes only in the receiver field.
+    pub is_bot: Option<bool> = .None,
+    pub first_name: str,
+    pub last_name: Option<str> = .None,
+    pub username: Option<str> = .None,
+    /// IETF language tag of the user's language; comes only in the user field.
+    pub language_code: Option<str> = .None,
+    /// Whether this user is a Telegram Premium user.
+    pub is_premium: Option<bool> = .None,
+    /// Whether this user added the bot to the attachment menu.
+    pub added_to_attachment_menu: Option<bool> = .None,
+    /// Whether this user allowed the bot to message them.
+    pub allows_write_to_pm: Option<bool> = .None,
+    /// URL of the profile photo, in .jpeg or .svg format; comes only to Web Apps launched from the attachment menu.
+    pub photo_url: Option<str> = .None,
+    /// Fields this version doesn't know.
+    pub extra: Map<str, std.json.Value> = Map.new(),
+}
+
+/// What is passed to the Web App when it is opened; empty if it was launched from a keyboard button.
+///
+/// Source: https://core.telegram.org/bots/webapps#webappinitdata
+@derive(Eq)
+pub struct WebAppInitData {
+    /// Identifier of the Web App session, required for `answer_web_app_query`.
+    pub query_id: Option<str> = .None,
+    /// The current user.
+    pub user: Option<WebAppUser> = .None,
+    /// The chat partner of the current user, for Web Apps launched via the attachment menu.
+    pub receiver: Option<WebAppUser> = .None,
+    /// The chat where the bot was launched via the attachment menu: a supergroup, channel or group.
+    pub chat: Option<WebAppChat> = .None,
+    /// Type of the chat from which the Web App was opened: `sender` for a private chat with the user opening the link, `private`, `group`, `supergroup` or `channel`. Comes only from direct links.
+    pub chat_type: Option<str> = .None,
+    /// Global identifier of the chat from which the Web App was opened. Comes only from a direct link.
+    pub chat_instance: Option<str> = .None,
+    /// The `startattach` parameter passed in the link.
+    pub start_param: Option<str> = .None,
+    /// Seconds after which a message can be sent with `answer_web_app_query`.
+    pub can_send_after: Option<i64> = .None,
+    /// When the form was opened.
+    pub auth_date: aiogram.types.DateTime,
+    /// The hash [[check_webapp_signature]] checks.
+    pub hash: str,
+    /// Fields this version doesn't know.
+    pub extra: Map<str, std.json.Value> = Map.new(),
+}
+
+/// The fields of a query string, the last value of each name; `.None` when it isn't one.
+pub fn parsed_fields(init_data: str) -> Option<Map<str, str>> {
+    let pairs = aiogram.utils.link.parse_qsl(init_data, true)?
+    let out: Map<str, str> = Map.new()
+    for p in pairs { out.insert(p.0.clone(), p.1.clone()) }
+    .Some(move out)
+}
+/// The text that is signed: `name=value` lines sorted by name.
+pub fn data_check_string(fields: Map<str, str>) -> str {
+    let names: Vec<str> = [k.clone() for k in fields.keys_view()]
+    names.sort()
+    let lines: Vec<str> = []
+    for n in names { if fields.get_view(n) is .Some(v) { lines.push("$n=$v") } }
+    std.text.join(lines, "\n")
+}
+/// Reports a failure of the crypto backend; it must not look like a wrong signature.
+pub fn crypto_error(e: crypto.Error) -> aiogram.Error { .Misuse { message: "The crypto backend failed: $e" } }
+
+/// Whether the init data was signed for the bot with this `token`. Fails only when the crypto
+/// backend does.
+///
+/// Source: https://core.telegram.org/bots/webapps#validating-data-received-via-the-web-app
+pub fn check_webapp_signature(token: str, init_data: str) -> bool needs { crypto.Crypto } fails { aiogram.Error } {
+    let .Some(fields) = parsed_fields(init_data) else { return false }
+    let .Some(hash) = fields.shift_remove("hash") else { return false }
+    let secret = crypto.hmac.sha256("WebAppData", token) catch { e => fail crypto_error(e) }
+    let calculated = crypto.hmac.sha256(secret, data_check_string(fields)) catch { e => fail crypto_error(e) }
+    std.crypto.ct_eq(hash, std.enc.hex_str(calculated))
+}
+
+/// Reads init data without any check, so don't trust the result; use
+/// [[safe_parse_webapp_init_data]] for data that came from a client.
+///
+/// Values in `[..]` or `{..}` are read as JSON. Numbers and flags written as strings are accepted.
+pub fn parse_webapp_init_data(init_data: str) -> WebAppInitData fails { aiogram.Error } {
+    let all: Map<str, std.json.Value> = Map.new()
+    for p in aiogram.utils.link.parse_qsl(init_data) ?? [] {
+        let (name, value) = p
+        let json = (value.starts_with("[") && value.ends_with("]")) || (value.starts_with("{") && value.ends_with("}"))
+        if json {
+            let parsed = std.json.Value.parse(value) catch { e => fail .Decode { message: "Failed to decode init data", original: "$name: $e", data: init_data.clone() } }
+            all.insert(name.clone(), move parsed)
+        } else {
+            all.insert(name.clone(), .Str(value.clone()))
+        }
+    }
+    let object = std.json.object()
+    all.for_each { k, v => object.push(k, v) }
+    read_init_data(std.json.ObjectBuilder.finish(move object), "init data") catch {
+        Unfit { at, expected, found } => fail .Decode { message: "Init data doesn't fit", original: "$at: expected $expected, found $found", data: init_data.clone() },
+    }
+}
+
+/// Checks the signature and reads the data. Fails when the signature is wrong.
+pub fn safe_parse_webapp_init_data(token: str, init_data: str) -> WebAppInitData needs { crypto.Crypto } fails { aiogram.Error } {
+    if !check_webapp_signature(token, init_data)? { fail .Misuse { message: "Invalid init data signature" } }
+    parse_webapp_init_data(init_data)?
+}
+
+// Conversions pydantic does in its default ("lax") mode.
+
+priv struct Unfit { at: str, expected: str, found: str }
+priv fn unfit(expected: str, v: std.json.Value, at: str) -> Unfit { Unfit { at: at.clone(), expected: expected.clone(), found: std.json.encode(v) } }
+
+// JSON objects keep duplicate names; Python keeps the last one.
+priv fn last(v: std.json.Value, name: str) -> Option<view std.json.Value> from { v } { v.get_view(name) }
+priv fn required(v: std.json.Value, name: str) -> view std.json.Value from { v } fails { Unfit } {
+    last(v, name) ?? (fail Unfit { at: name.clone(), expected: "a value", found: "nothing" })
+}
+/// `null` is the same as nothing.
+priv fn optional(v: std.json.Value, name: str) -> Option<view std.json.Value> from { v } {
+    match last(v, name) { .Some(x) => if x.is_null() { .None } else { .Some(x) }, .None => .None }
+}
+priv fn others(v: std.json.Value, known: str) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if !known.contains(" ${keys[i]} ") { out.insert(keys[i].clone(), values[i].clone()) } }
+    }
+    move out
+}
+
+priv fn read_str(v: std.json.Value, at: str) -> str fails { Unfit } { match v { .Str(s) => s.clone(), _ => fail unfit("a string", v, at) } }
+priv fn read_int(v: std.json.Value, at: str) -> i64 fails { Unfit } {
+    match v {
+        .Bool(b) => if b { 1 } else { 0 },
+        .Number(_) => {
+            if v.as_i64() is .Some(n) { return n }
+            let f = v.as_f64() ?? 0.5
+            if f != f.to_i64().to_f64() { fail unfit("an integer", v, at) }
+            f.to_i64()
+        },
+        .Str(s) => int_of(s.trim()) ?? fail unfit("an integer", v, at),
+        _ => fail unfit("an integer", v, at),
+    }
+}
+/// Digits with a sign, single `_` between digits, and a fraction of zeros.
+priv fn int_of(s: str) -> Option<i64> {
+    let digits = ""
+    let signed = s.starts_with("-") || s.starts_with("+")
+    let i: u64 = if signed { 1 } else { 0 }
+    let point = s.find(".") ?? s.len()
+    for k in point + 1..std.num.max(s.len(), point + 1) { if s.byte(k) != '0' { return .None } }
+    if point + 1 == s.len() { return .None }
+    if s.starts_with("-") { digits.push("-") }
+    let from = i
+    while i < point {
+        let c = s.byte(i)
+        if c == '_' {
+            if i == from || s.byte(i - 1) == '_' || i + 1 == point { return .None }
+        } else {
+            if !std.text.is_ascii_digit(c) { return .None }
+            std.text.push_byte(mut digits, c)
+        }
+        i += 1
+    }
+    if i == from { return .None }
+    try std.num.parse_i64(digits)
+}
+priv fn read_bool(v: std.json.Value, at: str) -> bool fails { Unfit } {
+    match v {
+        .Bool(b) => b,
+        .Number(_) => match v.as_f64() { .Some(f) if f == 0.0 => false, .Some(f) if f == 1.0 => true, _ => fail unfit("a boolean", v, at) },
+        .Str(s) => match std.text.ascii_lower_str(s) {
+            "1" | "on" | "t" | "true" | "y" | "yes" => true,
+            "0" | "off" | "f" | "false" | "n" | "no" => false,
+            _ => fail unfit("a boolean", v, at),
+        },
+        _ => fail unfit("a boolean", v, at),
+    }
+}
+priv const MS_WATERSHED: i64 = 20_000_000_000
+priv const MAX_UNIX: i64 = 253_402_300_799
+/// A Unix timestamp in seconds, or in milliseconds when it is too large for that, or RFC 3339.
+priv fn read_date(v: std.json.Value, at: str) -> aiogram.types.DateTime fails { Unfit } {
+    let .Some(s) = v.as_str_view() else { fail unfit("a date", v, at) }
+    let from: u64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+    let whole = from
+    while whole < s.len() && std.text.is_ascii_digit(s.byte(whole)) { whole += 1 }
+    let end = whole
+    let fraction = false
+    if end < s.len() && s.byte(end) == '.' {
+        end += 1
+        while end < s.len() && std.text.is_ascii_digit(s.byte(end)) {
+            if s.byte(end) != '0' { fraction = true }
+            end += 1
+        }
+    }
+    if whole > from && end == s.len() {
+        let n = std.num.parse_i64(s[from..whole]) catch { _ => fail unfit("a date", v, at) }
+        let negative = s.starts_with("-")
+        let scale: i64 = if n > MS_WATERSHED { 1000 } else { 1 }
+        // Rounded down, like the seconds of a Python `datetime`.
+        let unix = if negative && (n % scale != 0 || fraction) { 0 - n / scale - 1 } else if negative { 0 - n / scale } else { n / scale }
+        if unix > MAX_UNIX || unix < 0 - 62_135_596_800 { fail unfit("a date", v, at) }
+        return aiogram.types.DateTime { unix }
+    }
+    let t = std.time.parse_rfc3339(s) catch { _ => fail unfit("a date", v, at) }
+    let seconds = t.ns / 1_000_000_000
+    aiogram.types.DateTime { unix: if t.ns < 0 && t.ns % 1_000_000_000 != 0 { seconds - 1 } else { seconds } }
+}
+priv fn read_chat(v: std.json.Value, at: str) -> WebAppChat fails { Unfit } {
+    if !v.is_object() { fail unfit("a WebAppChat", v, at) }
+    WebAppChat {
+        id: read_int(required(v, "id")?, "id")?,
+        r#type: read_str(required(v, "type")?, "type")?,
+        title: read_str(required(v, "title")?, "title")?,
+        username: if optional(v, "username") is .Some(x) { .Some(read_str(x, "username")?) } else { .None },
+        photo_url: if optional(v, "photo_url") is .Some(x) { .Some(read_str(x, "photo_url")?) } else { .None },
+        extra: others(v, " id type title username photo_url "),
+    }
+}
+priv fn read_user(v: std.json.Value, at: str) -> WebAppUser fails { Unfit } {
+    if !v.is_object() { fail unfit("a WebAppUser", v, at) }
+    WebAppUser {
+        id: read_int(required(v, "id")?, "id")?,
+        is_bot: if optional(v, "is_bot") is .Some(x) { .Some(read_bool(x, "is_bot")?) } else { .None },
+        first_name: read_str(required(v, "first_name")?, "first_name")?,
+        last_name: if optional(v, "last_name") is .Some(x) { .Some(read_str(x, "last_name")?) } else { .None },
+        username: if optional(v, "username") is .Some(x) { .Some(read_str(x, "username")?) } else { .None },
+        language_code: if optional(v, "language_code") is .Some(x) { .Some(read_str(x, "language_code")?) } else { .None },
+        is_premium: if optional(v, "is_premium") is .Some(x) { .Some(read_bool(x, "is_premium")?) } else { .None },
+        added_to_attachment_menu: if optional(v, "added_to_attachment_menu") is .Some(x) { .Some(read_bool(x, "added_to_attachment_menu")?) } else { .None },
+        allows_write_to_pm: if optional(v, "allows_write_to_pm") is .Some(x) { .Some(read_bool(x, "allows_write_to_pm")?) } else { .None },
+        photo_url: if optional(v, "photo_url") is .Some(x) { .Some(read_str(x, "photo_url")?) } else { .None },
+        extra: others(v, " id is_bot first_name last_name username language_code is_premium added_to_attachment_menu allows_write_to_pm photo_url "),
+    }
+}
+priv fn read_init_data(v: std.json.Value, at: str) -> WebAppInitData fails { Unfit } {
+    if !v.is_object() { fail unfit("a WebAppInitData", v, at) }
+    WebAppInitData {
+        query_id: if optional(v, "query_id") is .Some(x) { .Some(read_str(x, "query_id")?) } else { .None },
+        user: if optional(v, "user") is .Some(x) { .Some(read_user(x, "user")?) } else { .None },
+        receiver: if optional(v, "receiver") is .Some(x) { .Some(read_user(x, "receiver")?) } else { .None },
+        chat: if optional(v, "chat") is .Some(x) { .Some(read_chat(x, "chat")?) } else { .None },
+        chat_type: if optional(v, "chat_type") is .Some(x) { .Some(read_str(x, "chat_type")?) } else { .None },
+        chat_instance: if optional(v, "chat_instance") is .Some(x) { .Some(read_str(x, "chat_instance")?) } else { .None },
+        start_param: if optional(v, "start_param") is .Some(x) { .Some(read_str(x, "start_param")?) } else { .None },
+        can_send_after: if optional(v, "can_send_after") is .Some(x) { .Some(read_int(x, "can_send_after")?) } else { .None },
+        auth_date: read_date(required(v, "auth_date")?, "auth_date")?,
+        hash: read_str(required(v, "hash")?, "hash")?,
+        extra: others(v, " query_id user receiver chat chat_type chat_instance start_param can_send_after auth_date hash "),
+    }
+}

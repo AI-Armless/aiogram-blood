@@ -1,0 +1,136 @@
+namespace aiogram.utils.i18n
+
+/// Under which names a middleware leaves itself in `ctx.data`. An empty name leaves nothing.
+pub struct Keys {
+    /// A description of the [[I18n]]: `current_locale`, `default_locale`, `domain`, `path` and
+    /// `available_locales`, for magic filters and for middlewares of other modules.
+    pub i18n_key: str = "i18n",
+    /// The name of the middleware.
+    pub middleware_key: str = "i18n_middleware",
+}
+
+@derive(std.Json)
+priv struct Description { current_locale: str, default_locale: str, domain: str, path: str, available_locales: Vec<str> }
+
+priv fn describe(i: I18n, mut ctx: aiogram.Context, locale: str, key: str) {
+    ctx.put(CONTEXT_LOCALE, locale)
+    if key.len() > 0 {
+        ctx.put(key, Description {
+            current_locale: locale.clone(), default_locale: i.default_locale.clone(), domain: i.domain.clone(), path: i.path.clone(),
+            available_locales: i.available_locales(),
+        })
+    }
+}
+
+/// Handles the update in `locale`, or in the default locale when it is empty. A middleware of your
+/// own finds the locale and calls this: it is `I18nMiddleware.__call__` without `get_locale`.
+pub fn I18n.run(i: I18n, locale: str, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome, keys: Keys = Keys {}, name: str = "I18nMiddleware") -> aiogram.Outcome {
+    let before = ctx.data.get_cloned(CONTEXT_LOCALE)
+    describe(i, mut ctx, if locale.is_empty() { i.default_locale } else { locale }, keys.i18n_key)
+    if keys.middleware_key.len() > 0 { ctx.put(keys.middleware_key, name) }
+    let result = next(mut ctx)
+    let _ = ctx.data.shift_remove(CONTEXT_LOCALE)
+    if before is .Some(old) { ctx.data.insert(CONTEXT_LOCALE, old.to_owned()) }
+    move result
+}
+
+/// Chooses the locale by the language of the user who sent the event.
+pub struct SimpleI18nMiddleware { pub keys: Keys = Keys {} }
+
+/// The locale of the user if it is loaded, else its bare language, else the default one: `pt-br`
+/// finds `pt_BR` and then `pt`.
+pub fn SimpleI18nMiddleware.get_locale(_m: SimpleI18nMiddleware, i18n: I18n, ctx: aiogram.Context) -> str fails { aiogram.Error } { user_locale(i18n, ctx)? }
+priv fn user_locale(i18n: I18n, ctx: aiogram.Context) -> str fails { aiogram.Error } {
+    let fallback = i18n.default_locale.clone()
+    let .Some(user) = aiogram.types.peek(ctx.event_context.user) else { return move fallback }
+    let .Some(code) = user.language_code.clone() else { return move fallback }
+    let .Some(locale) = Locale.parse(code, "-")? else { return move fallback }
+    let full = locale.identifier()
+    if i18n.locales.contains(full) { return move full }
+    if locale.territory is .Some(_) && i18n.locales.contains(locale.language) { return locale.language.clone() }
+    move fallback
+}
+pub fn SimpleI18nMiddleware.run(m: SimpleI18nMiddleware, i18n: I18n, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome fails { aiogram.Error } {
+    let locale = m.get_locale(i18n, ctx)?
+    i18n.run(locale, mut ctx, next, m.keys, "SimpleI18nMiddleware")
+}
+
+/// Always chooses the same locale.
+pub struct ConstI18nMiddleware { pub locale: str, pub keys: Keys = Keys {} }
+
+pub fn ConstI18nMiddleware.run(m: ConstI18nMiddleware, i18n: I18n, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome {
+    i18n.run(m.locale, mut ctx, next, m.keys, "ConstI18nMiddleware")
+}
+
+/// Keeps the locale in the FSM data; the first time it is chosen by the language of the user.
+pub struct FSMI18nMiddleware {
+    /// Name of the locale in the FSM data.
+    pub key: str = "locale",
+    pub keys: Keys = Keys {},
+}
+
+pub fn FSMI18nMiddleware.get_locale(m: FSMI18nMiddleware, i18n: I18n, ctx: aiogram.Context) -> str needs { aiogram.fsm.Storage } fails { aiogram.Error } {
+    if ctx.state is .Some(state) {
+        if state.get_value<str>(m.key)? is .Some(saved) && saved.len() > 0 { return saved.clone() }
+    }
+    let locale = user_locale(i18n, ctx)?
+    if ctx.state is .Some(state) { state.put(m.key, locale)? }
+    move locale
+}
+pub fn FSMI18nMiddleware.run(m: FSMI18nMiddleware, i18n: I18n, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome needs { aiogram.fsm.Storage } fails { aiogram.Error } {
+    let locale = m.get_locale(i18n, ctx)?
+    i18n.run(locale, mut ctx, next, m.keys, "FSMI18nMiddleware")
+}
+/// Changes the locale of the user, for this update too. Does nothing to the storage when the update
+/// has no FSM context.
+pub fn FSMI18nMiddleware.set_locale(m: FSMI18nMiddleware, i18n: I18n, mut ctx: aiogram.Context, locale: str) needs { aiogram.fsm.Storage } fails { aiogram.Error } {
+    if ctx.state is .Some(state) { state.put(m.key, locale)? }
+    describe(i18n, mut ctx, locale, m.keys.i18n_key)
+}
+
+/// Registers the middleware `name` around every event type of `router` but those in `exclude`. The
+/// program's `App.around` has to run one of the middlewares above for that name.
+pub fn setup(mut router: aiogram.Router, name: str, exclude: [str] = []) {
+    for event in aiogram.event_types() {
+        let skip = false
+        for e in exclude { if e == event { skip = true } }
+        if !skip { let _ = add_outer(mut router, event, name) }
+    }
+}
+/// Returns whether the router has such an event type.
+priv fn add_outer(mut r: aiogram.Router, event: str, name: str) -> bool {
+    match event {
+        "message" => r.message.outer_middleware(name),
+        "edited_message" => r.edited_message.outer_middleware(name),
+        "channel_post" => r.channel_post.outer_middleware(name),
+        "edited_channel_post" => r.edited_channel_post.outer_middleware(name),
+        "inline_query" => r.inline_query.outer_middleware(name),
+        "chosen_inline_result" => r.chosen_inline_result.outer_middleware(name),
+        "callback_query" => r.callback_query.outer_middleware(name),
+        "shipping_query" => r.shipping_query.outer_middleware(name),
+        "pre_checkout_query" => r.pre_checkout_query.outer_middleware(name),
+        "poll" => r.poll.outer_middleware(name),
+        "poll_answer" => r.poll_answer.outer_middleware(name),
+        "my_chat_member" => r.my_chat_member.outer_middleware(name),
+        "chat_member" => r.chat_member.outer_middleware(name),
+        "chat_join_request" => r.chat_join_request.outer_middleware(name),
+        "message_reaction" => r.message_reaction.outer_middleware(name),
+        "message_reaction_count" => r.message_reaction_count.outer_middleware(name),
+        "chat_boost" => r.chat_boost.outer_middleware(name),
+        "removed_chat_boost" => r.removed_chat_boost.outer_middleware(name),
+        "deleted_business_messages" => r.deleted_business_messages.outer_middleware(name),
+        "business_connection" => r.business_connection.outer_middleware(name),
+        "edited_business_message" => r.edited_business_message.outer_middleware(name),
+        "business_message" => r.business_message.outer_middleware(name),
+        "purchased_paid_media" => r.purchased_paid_media.outer_middleware(name),
+        "guest_message" => r.guest_message.outer_middleware(name),
+        "managed_bot" => r.managed_bot.outer_middleware(name),
+        "subscription" => r.subscription.outer_middleware(name),
+        "stopped_message_generation" => r.stopped_message_generation.outer_middleware(name),
+        "widget_query" => r.widget_query.outer_middleware(name),
+        "shared_widget_query" => r.shared_widget_query.outer_middleware(name),
+        "error" => r.error.outer_middleware(name),
+        _ => return false,
+    }
+    true
+}

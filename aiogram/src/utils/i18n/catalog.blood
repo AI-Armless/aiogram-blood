@@ -1,0 +1,153 @@
+namespace aiogram.utils.i18n
+
+/// The messages of one compiled catalogue (`gettext.GNUTranslations`).
+pub struct Translations {
+    priv messages: Map<str, str>,
+    priv plurals: Map<str, Vec<str>>,
+    priv plural: Plural,
+    /// Header fields by lowercase name, such as `language`.
+    pub info: Map<str, str>,
+}
+
+priv struct Corrupt { message: str }
+
+/// Reads the contents of an `.mo` file. `path` is only named in errors.
+///
+/// Charsets other than UTF-8, ASCII and Latin-1 are refused.
+pub fn Translations.parse(bytes: [u8], path: str = "") -> Translations fails { aiogram.Error } {
+    read_catalog(bytes) catch {
+        Corrupt { message } => fail .File { path: path.clone(), message },
+        aiogram.Error.Misuse { message } => fail .File { path: path.clone(), message: message.clone() },
+        _ => ?,
+    }
+}
+
+priv fn word_at(bytes: [u8], at: u64, big: bool) -> u64 fails { Corrupt } {
+    if at + 4 > bytes.len() { fail Corrupt { message: "File is corrupt" } }
+    let n: u64 = 0
+    for i in 0..4 {
+        let b = bytes[if big { at + i } else { at + 3 - i }]
+        n = n * 256 + b.to_u64()
+    }
+    n
+}
+
+priv fn read_catalog(bytes: [u8]) -> Translations fails { Corrupt, aiogram.Error } {
+    let out = Translations { messages: Map.new(), plurals: Map.new(), plural: Plural.germanic(), info: Map.new() }
+    let big = match word_at(bytes, 0, false)? {
+        0x950412de => false,
+        0xde120495 => true,
+        _ => fail Corrupt { message: "Bad magic number" },
+    }
+    let major = word_at(bytes, 4, big)? >> 16
+    if major > 1 { fail Corrupt { message: "Bad version number $major" } }
+    let count = word_at(bytes, 8, big)?
+    let originals = word_at(bytes, 12, big)?
+    let translated = word_at(bytes, 16, big)?
+    let charset = "ascii"
+    for i in 0..count {
+        let id_len = word_at(bytes, originals + 8 * i, big)?
+        let id_at = word_at(bytes, originals + 8 * i + 4, big)?
+        let text_len = word_at(bytes, translated + 8 * i, big)?
+        let text_at = word_at(bytes, translated + 8 * i + 4, big)?
+        // Each string is followed by a NUL, so none ends at the end of the file.
+        if id_at + id_len >= bytes.len() || text_at + text_len >= bytes.len() { fail Corrupt { message: "File is corrupt" } }
+        let id = bytes[id_at..id_at + id_len]
+        let text = bytes[text_at..text_at + text_len]
+        if id_len == 0 { read_header(mut out, text, mut charset)? }
+        let ids = split_nul(id)
+        if ids.len() == 1 {
+            out.messages.insert(decoded(id, charset)?, decoded(text, charset)?)
+        } else {
+            if ids.len() > 2 { fail Corrupt { message: "too many values to unpack (expected 2)" } }
+            let forms: Vec<str> = []
+            for part in split_nul(text) { forms.push(decoded(text[part.0..part.1], charset)?) }
+            out.plurals.insert(decoded(id[ids[0].0..ids[0].1], charset)?, move forms)
+        }
+    }
+    move out
+}
+/// Ranges between the NULs.
+priv fn split_nul(bytes: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 {
+            out.push((from, i))
+            from = i + 1
+        }
+    }
+    out.push((from, bytes.len()))
+    move out
+}
+priv fn decoded(bytes: [u8], charset: str) -> str fails { Corrupt } {
+    match std.text.ascii_lower_str(charset).replace("_", "-") {
+        "utf-8" | "utf8" => std.text.from_utf8_slice(bytes) catch { e => fail Corrupt { message: "'utf-8' codec can't decode byte in position ${e.at}" } },
+        "ascii" | "us-ascii" => {
+            for i in 0..bytes.len() { if bytes[i] >= 128 { fail Corrupt { message: "'ascii' codec can't decode byte in position $i: ordinal not in range(128)" } } }
+            std.text.from_utf8_lossy(bytes)
+        },
+        "iso-8859-1" | "iso8859-1" | "latin-1" | "latin1" => {
+            let s = ""
+            for i in 0..bytes.len() { std.text.push_scalar(mut s, bytes[i].to_u32()) }
+            move s
+        },
+        _ => fail Corrupt { message: "unknown encoding: $charset" },
+    }
+}
+priv fn read_header(mut t: Translations, text: [u8], mut charset: str) fails { Corrupt, aiogram.Error } {
+    let header = decoded(text, "utf-8")?
+    let last: Option<str> = .None
+    for line in header.split("\n") {
+        let item = line.trim()
+        if item.is_empty() || (item.starts_with("#-#-#-#-#") && item.ends_with("#-#-#-#-#")) { continue }
+        let colon = item.find(":") ?? item.len()
+        if colon == item.len() {
+            // A line without a name goes on with the field before it.
+            if last is .Some(name) {
+                let all = t.info.get_cloned(name) ?? ""
+                t.info.insert(name.clone(), "$all\n$item")
+            }
+            continue
+        }
+        let name = std.text.lower(item[..colon].clone().trim())
+        let value = item[colon + 1..].clone().trim()
+        t.info.insert(name.clone(), value.clone())
+        last = .Some(name.clone())
+        if name == "content-type" {
+            charset = piece(value, "charset=", 1)?
+        } else if name == "plural-forms" {
+            t.plural = Plural.parse(piece(piece(value, ";", 1)?, "plural=", 1)?)?
+        }
+    }
+}
+/// `s.split(sep)[index]`.
+priv fn piece(s: str, sep: str, index: u64) -> str fails { Corrupt } {
+    s.split(sep).get_cloned(index) ?? fail Corrupt { message: "list index out of range" }
+}
+
+priv fn Translations.form(t: Translations, id: str, n: i64) -> Option<view str> from { t } {
+    let .Some(forms) = t.plurals.get_view(id) else { return .None }
+    let i = t.plural.form(n) ?? -1
+    if i < 0 || i >= forms.len().to_i64() { .None } else { .Some(forms[i.to_u64()]) }
+}
+
+/// The translation of `message`, or `message` itself when there is none.
+pub fn Translations.gettext(t: Translations, message: str) -> str {
+    if t.messages.get_view(message) is .Some(text) { return text.to_owned() }
+    match t.form(message, 1) { .Some(text) => text.to_owned(), .None => message.clone() }
+}
+/// The form of `singular` for `n`; without a translation `singular` when `n` is 1, else `plural`.
+pub fn Translations.ngettext(t: Translations, singular: str, plural: str, n: i64) -> str {
+    match t.form(singular, n) { .Some(text) => text.to_owned(), .None => if n == 1 { singular.clone() } else { plural.clone() } }
+}
+/// [[Translations.gettext]] for a message with a context (`msgctxt`).
+pub fn Translations.pgettext(t: Translations, context: str, message: str) -> str {
+    let id = "$context\u{4}$message"
+    let text = t.gettext(id)
+    if text == id { message.clone() } else { move text }
+}
+/// [[Translations.ngettext]] for a message with a context (`msgctxt`).
+pub fn Translations.npgettext(t: Translations, context: str, singular: str, plural: str, n: i64) -> str {
+    match t.form("$context\u{4}$singular", n) { .Some(text) => text.to_owned(), .None => if n == 1 { singular.clone() } else { plural.clone() } }
+}
