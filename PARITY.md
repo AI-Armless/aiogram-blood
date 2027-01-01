@@ -217,7 +217,7 @@ Differences
 Checked against Python with `tools/diff_actors.py LIVES SEED ACTS` (host: `diff_modeling.actors.main`): the same small bot on both sides, whose handlers do what a script in `data` says (calls, states,
 failures, skipping, cancelling), random blueprints and options, then random acts of all 46 methods of an actor mixed with calls of the bot, changes of the world, fed updates, triggers, waits, blocks and time.
 After each step it compares the updates the bot got (whole JSON), what the act gave or its exact refusal, the route records and the whole world. `TABLE=1` counts each method, `BREAK=1` spoils one value,
-`KINDS=file` lists the refusals met. Last run: seeds 61 to 68, 2000 lives with 119774 acts, 0 differ. Actors succeeded 51766 times (3312 of these withheld from the bot) and were refused 29573 times.
+`KINDS=file` lists the refusals met. Last run: seeds 61 to 68, 2000 lives with 119774 acts, 0 differ. After merging the closed gaps again 400 lives (seeds 81, 82): 0 differ. Actors succeeded 51766 times (3312 of these withheld from the bot) and were refused 29573 times.
 Every method succeeded and was refused (succeeded/refused): add_bot 1040/26, add_chat_to_community 261/763, boost 822/239, chat 1081/22, chosen_inline_result 781/229, click 3867/3603, close_general_topic 444/602,
 close_topic 197/857, create_topic 1053/1129, delete_business_messages 779/260, delete_topic 224/872, demote 713/337, disable_business_connection 808/267,
 edit 1696/1459, enable_business_connection 781/233, follow_deep_link 1337/3887, guest_message 912/146, hide_general_topic 428/640, inline_query 815/243,
