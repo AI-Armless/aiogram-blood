@@ -1,0 +1,601 @@
+/// Texts made from values: `str.format`, `%` and `strftime`.
+namespace aiogram.magic
+
+// Numbers in decimal -----------------------------------------------------------------------------
+
+/// All digits of a finite float, exactly, and how many of them are before the point.
+priv struct Decimal { digits: Vec<u8>, point: i64 }
+priv fn decimal_of(x: f64) -> Decimal {
+    let (mantissa, exponent) = parts_of(x)
+    if mantissa == 0 { return Decimal { digits: [], point: 0 } }
+    let whole = std.bigint.BigInt.from_u64(mantissa)
+    // A half is five tenths, so a negative exponent multiplies by five and moves the point.
+    let digits = if exponent >= 0 { whole.shl(exponent.to_u64()) } else { whole.mul(std.bigint.BigInt.from_u64(5).pow((0 - exponent).to_u32())) }
+    let out: Vec<u8> = [b - '0' for b in std.bytes.of_str(digits.to_str())]
+    Decimal { point: out.len().to_i64() + std.num.min<i64>(exponent, 0), digits: move out }
+}
+/// `x` is the first number times two to the power of the second one; the sign is lost.
+priv fn parts_of(x: f64) -> (u64, i64) {
+    let bits = x.to_bits()
+    let raw = ((bits >> 52) & 0x7ff).to_i64()
+    let fraction = bits & 0xf_ffff_ffff_ffff
+    let mantissa = if raw == 0 { fraction } else { fraction | 0x10_0000_0000_0000 }
+    let exponent = (if raw == 0 { 1 } else { raw }) - 1075
+    while mantissa > 0 && mantissa % 2 == 0 && exponent < 0 {
+        mantissa = mantissa / 2
+        exponent += 1
+    }
+    (mantissa, exponent)
+}
+/// Keeps `count` digits, rounding half to even as Python does.
+priv fn Decimal.round(mut d: Decimal, count: i64) {
+    if count < 0 { d.digits = [0]; d.point = 1; return }
+    let n = count.to_u64()
+    if n >= d.digits.len() { return }
+    let up = d.digits[n] > 5 || (d.digits[n] == 5 && ((n > 0 && d.digits[n - 1] % 2 == 1) || d.digits.view_of()[n + 1..].find_index({ x => x != 0 }) is .Some(_)))
+    d.digits.truncate(n)
+    if !up { return }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if d.digits[i] < 9 { d.digits[i] += 1; return }
+        d.digits[i] = 0
+    }
+    let _ = try d.digits.insert(0, 1)
+    d.point += 1
+    d.digits.truncate(std.num.max<u64>(n, 1))
+}
+priv fn Decimal.digit(d: Decimal, i: i64) -> str { if i >= 0 && i < d.digits.len().to_i64() { "${d.digits[i.to_u64()]}" } else { "0" } }
+/// `places` digits after the point.
+priv fn fixed(x: f64, places: u64) -> str {
+    let d = decimal_of(x)
+    d.round(d.point + places.to_i64())
+    let out = ""
+    if d.point <= 0 { out.push("0") }
+    for i in 0..std.num.max<i64>(d.point, 0) { out.push(d.digit(i)) }
+    if places > 0 {
+        out.push(".")
+        for i in 0..places { out.push(d.digit(d.point + i.to_i64())) }
+    }
+    move out
+}
+/// `d.ddde+XX` with `places` digits after the point.
+priv fn scientific(x: f64, places: u64) -> str {
+    let d = decimal_of(x)
+    let zero = x == 0.0
+    d.round(places.to_i64() + 1)
+    let out = d.digit(0)
+    if places > 0 { out.push("."); for i in 1..=places { out.push(d.digit(i.to_i64())) } }
+    exponent_text(mut out, if zero { 0 } else { d.point - 1 })
+    move out
+}
+priv fn exponent_text(mut out: str, e: i64) { out.push("e${if e < 0 { "-" } else { "+" }}${two(std.i64.abs(e))}") }
+/// Without the zeros at the end of a fraction, and the point if nothing is left after it.
+priv fn without_zeros(s: str) -> str {
+    if !s.contains(".") { return s.clone() }
+    let end = s.len()
+    while s.byte(end - 1) == '0' { end -= 1 }
+    if s.byte(end - 1) == '.' { end -= 1 }
+    s[..end].clone()
+}
+/// `%g`: `precision` digits in the shorter form; without `alternate` no zeros at the end.
+priv fn general(x: f64, precision: u64, alternate: bool) -> str {
+    let p = std.num.max<u64>(precision, 1)
+    let d = decimal_of(x)
+    d.round(p.to_i64())
+    let e = if x == 0.0 { 0 } else { d.point - 1 }
+    let small = e >= -4 && e < p.to_i64()
+    let body = if small { fixed(x, (p.to_i64() - 1 - e).to_u64()) } else { scientific(x, p - 1) }
+    if alternate { return move body }
+    let cut = body.find("e") ?? body.len()
+    "${without_zeros(body[..cut].clone())}${body[cut..]}"
+}
+
+// Format specifications --------------------------------------------------------------------------
+
+/// `[[fill]align][sign][z][#][0][width][grouping][.precision][type]`.
+priv struct Spec { fill: u32, align: u8, sign: u8, no_negative_zero: bool, alternate: bool, width: u64, group: str, precision: Option<u64>, kind: str }
+priv fn char_at(c: [u32], i: u64) -> u32 { if i < c.len() { c[i] } else { 0 } }
+priv fn is_align(x: u32) -> bool { x is '<' | '>' | '=' | '^' }
+priv fn value_error(message: str) -> Raised { raise("ValueError", message) }
+priv fn parse_spec(spec: str, type_name: str) -> Spec fails { Raised } {
+    let s = Spec { fill: ' ', align: 0, sign: 0, no_negative_zero: false, alternate: false, width: 0, group: "", precision: .None, kind: "" }
+    let c = chars_of(spec)
+    let i: u64 = 0
+    let filled = false
+    if c.len() > 1 && is_align(c[1]) { s.fill = c[0]; s.align = c[1].to_u8(); i = 2; filled = true }
+    else if c.len() > 0 && is_align(c[0]) { s.align = c[0].to_u8(); i = 1 }
+    if char_at(c, i) is '+' | '-' | ' ' { s.sign = c[i].to_u8(); i += 1 }
+    if char_at(c, i) == 'z' { s.no_negative_zero = true; i += 1 }
+    if char_at(c, i) == '#' { s.alternate = true; i += 1 }
+    if char_at(c, i) == '0' {
+        if !filled { s.fill = '0' }
+        if s.align == 0 && type_name != "str" { s.align = '=' }
+        i += 1
+    }
+    while char_at(c, i) >= '0' && char_at(c, i) <= '9' { s.width = s.width * 10 + (c[i] - '0').to_u64(); i += 1; if s.width > MAX_TEXT { fail value_error("Too many decimal digits in format string") } }
+    if char_at(c, i) == ',' { s.group = ","; i += 1 }
+    if char_at(c, i) == '_' { if s.group != "" { fail value_error("Cannot specify both ',' and '_'.") }; s.group = "_"; i += 1 }
+    if char_at(c, i) == ',' { fail value_error(if s.group == "_" { "Cannot specify both ',' and '_'." } else { "Cannot specify ',' with ','." }) }
+    if char_at(c, i) == '.' {
+        i += 1
+        if char_at(c, i) < '0' || char_at(c, i) > '9' { fail value_error("Format specifier missing precision") }
+        let p: u64 = 0
+        while char_at(c, i) >= '0' && char_at(c, i) <= '9' { p = p * 10 + (c[i] - '0').to_u64(); i += 1; if p > MAX_TEXT { fail value_error("Too many decimal digits in format string") } }
+        s.precision = .Some(p)
+    }
+    if c.len() > i + 1 { fail value_error("Invalid format specifier '$spec' for object of type '$type_name'") }
+    if i < c.len() { s.kind = std.text.from_scalar(c[i]) }
+    if s.group != "" && !(s.kind is "" | "d" | "e" | "f" | "g" | "E" | "F" | "G" | "%") && !(s.group == "_" && s.kind is "b" | "o" | "x" | "X") {
+        fail value_error("Cannot specify '${s.group}' with '${s.kind}'.")
+    }
+    move s
+}
+/// Fills up to the width; `prefix` is the sign and the base, before which `=` doesn't fill.
+priv fn Spec.padded(s: Spec, prefix: str, body: str, default_align: u8) -> str {
+    let size = count_chars(prefix) + count_chars(body)
+    let missing = if s.width > size { s.width - size } else { 0 }
+    let align = if s.align == 0 { default_align } else { s.align }
+    let before: u64 = match align { '<' | '=' => 0, '^' => missing / 2, _ => missing }
+    let fill = std.text.from_scalar(s.fill)
+    if align == '=' { return "$prefix${fill.repeat(missing)}$body" }
+    "${fill.repeat(before)}$prefix$body${fill.repeat(missing - before)}"
+}
+/// Groups the digits before a point or an exponent; zeros that fill the width are grouped too.
+priv fn Spec.grouped(s: Spec, prefix: str, body: str, every: u64) -> str {
+    if s.group == "" { return body.clone() }
+    let end: u64 = 0
+    while end < body.len() && (std.text.is_ascii_digit(body.byte(end)) || every == 4 && std.text.is_ascii_alnum(body.byte(end))) { end += 1 }
+    let digits = body[..end].clone()
+    let rest = body[end..].clone()
+    if s.fill == '0' && s.align == '=' {
+        while prefix.len() + digits.len() + (digits.len() - 1) / every + count_chars(rest) < s.width { digits = "0$digits" }
+    }
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % every == 0 { out.push(s.group) }
+        out.push(digits[i..i + 1])
+    }
+    "$out$rest"
+}
+priv fn sign_text(negative: bool, sign: u8) -> str { if negative { "-" } else if sign == '+' { "+" } else if sign == ' ' { " " } else { "" } }
+
+priv fn format_str(s: str, spec: str) -> str fails { Raised } {
+    let f = parse_spec(spec, "str")?
+    if f.sign != 0 { fail value_error("Sign not allowed in string format specifier") }
+    if f.no_negative_zero { fail value_error("Negative zero coercion (z) not allowed in string format specifier") }
+    if f.alternate { fail value_error("Alternate form (#) not allowed in string format specifier") }
+    if f.align == '=' { fail value_error("'=' alignment not allowed in string format specifier") }
+    if f.group != "" { fail value_error("Cannot specify '${f.group}' with 's'.") }
+    if !(f.kind is "" | "s") { fail unknown_code(f.kind, "str") }
+    f.padded("", match f.precision { .Some(p) => slice_chars(s, 0, p), .None => s.clone() }, '<')
+}
+priv fn unknown_code(code: str, type_name: str) -> Raised { value_error("Unknown format code '$code' for object of type '$type_name'") }
+
+/// The digits of an integer without its sign.
+priv fn digits_of(n: i64, base: u64, upper: bool) -> str {
+    let left: u64 = if n < 0 { (0 - (n + 1)).to_u64() + 1 } else { n.to_u64() }
+    if base == 10 { return "$left" }
+    let out: Vec<u8> = []
+    loop {
+        let d = (left % base).to_u8()
+        out.push(if d < 10 { '0' + d } else if upper { 'A' + d - 10 } else { 'a' + d - 10 })
+        left = left / base
+        if left == 0 { break }
+    }
+    out.reverse()
+    std.text.from_utf8_lossy(out)
+}
+/// `format(n, spec)` of an integer.
+priv fn format_int(n: i64, spec: str, type_name: str = "int") -> str fails { Raised } {
+    let f = parse_spec(spec, type_name)?
+    if f.kind is "e" | "E" | "f" | "F" | "g" | "G" | "%" { return format_float_spec(n.to_f64(), f) }
+    if !(f.kind is "" | "b" | "c" | "d" | "o" | "x" | "X" | "n") { fail unknown_code(f.kind, type_name) }
+    if f.precision is .Some(_) { fail value_error("Precision not allowed in integer format specifier") }
+    if f.no_negative_zero { fail value_error("Negative zero coercion (z) not allowed in format specifier for integer") }
+    if f.kind == "c" {
+        if f.sign != 0 { fail value_error("Sign not allowed with integer format specifier 'c'") }
+        if f.alternate { fail value_error("Alternate form (#) not allowed with integer format specifier 'c'") }
+        // Half of a surrogate pair is a character in Python, but not in a text of this language.
+        if n < 0 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff) { fail raise("OverflowError", "%c arg not in range(0x110000)") }
+        return f.padded("", std.text.from_scalar(n.to_u32()), '>')
+    }
+    let (base, name): (u64, str) = match f.kind { "" | "d" | "n" => (10, ""), "b" => (2, "0b"), "o" => (8, "0o"), "x" => (16, "0x"), "X" => (16, "0X"), _ => fail unknown_code(f.kind, type_name) }
+    let prefix = "${sign_text(n < 0, f.sign)}${if f.alternate { name } else { "" }}"
+    f.padded(prefix, f.grouped(prefix, digits_of(n, base, f.kind == "X"), if base == 10 { 3 } else { 4 }), '>')
+}
+priv fn format_float(x: f64, spec: str) -> str fails { Raised } {
+    let f = parse_spec(spec, "float")?
+    if !(f.kind is "" | "n" | "e" | "E" | "f" | "F" | "g" | "G" | "%") { fail unknown_code(f.kind, "float") }
+    format_float_spec(x, f)
+}
+priv fn format_float_spec(x: f64, f: Spec) -> str {
+    let value = if f.kind == "%" { x * 100.0 } else { x }
+    let size = std.f64.abs(value)
+    let p = f.precision ?? 6
+    let body: str = if std.f64.is_nan(value) { "nan" } else if std.f64.is_infinite(value) { "inf" } else {
+        match f.kind {
+            "e" | "E" => scientific(size, p),
+            "f" | "F" | "%" => fixed(size, p),
+            "g" | "G" | "n" => general(size, p, f.alternate),
+            _ => match f.precision { .None => float_text(size), .Some(n) => with_point(size, n, f.alternate) },
+        }
+    }
+    if f.alternate && std.f64.is_finite(value) && !body.contains(".") {
+        let at = body.find("e") ?? body.len()
+        body = "${body[..at]}.${body[at..]}"
+    }
+    if f.kind is "E" | "F" | "G" { body = std.text.ascii_upper_str(body) }
+    if f.kind == "%" { body.push("%") }
+    let negative = !std.f64.is_nan(value) && value.to_bits() >> 63 == 1
+    if negative && f.no_negative_zero && std.text.skip_bytes(body, 0, { b => b is '0' | '.' | '%' }) == body.len() { negative = false }
+    let prefix = sign_text(negative, f.sign)
+    f.padded(prefix, f.grouped(prefix, body, 3), '>')
+}
+/// A float with a precision and no type: like `g`, but it always looks like a float.
+priv fn with_point(x: f64, precision: u64, alternate: bool) -> str {
+    let p = std.num.max<u64>(precision, 1)
+    let d = decimal_of(x)
+    d.round(p.to_i64())
+    let e = if x == 0.0 { 0 } else { d.point - 1 }
+    // The exponent comes one digit earlier than for `g`, so that there is room for the point.
+    if e >= -4 && e < p.to_i64() - 1 || (e >= -4 && e < p.to_i64() && p == 1 && e < 0) {
+        let out = general(x, p, alternate)
+        return if out.contains(".") || out.contains("e") { move out } else { "$out.0" }
+    }
+    let out = scientific(x, p - 1)
+    if alternate { return move out }
+    let cut = out.find("e") ?? out.len()
+    "${without_zeros(out[..cut].clone())}${out[cut..]}"
+}
+
+/// `format(value, spec)`.
+pub fn format_value(p: Py, spec: str) -> str fails { Raised } {
+    if spec == "" { return text(p)? }
+    match p {
+        .Str(s) => format_str(s, spec)?,
+        .Int(n) => format_int(n, spec)?,
+        .Bool(b) => format_int(if b { 1 } else { 0 }, spec, "bool")?,
+        .Float(x) => format_float(x, spec)?,
+        .DateTime(us) => strftime(us, spec)?,
+        _ => fail type_error("unsupported format string passed to ${p.type_name()}.__format__"),
+    }
+}
+
+// str.format --------------------------------------------------------------------------------------
+
+/// `template.format(*args, **names)`; `names` is a dictionary.
+pub fn format_text(template: str, args: [Py], names: Py = .None) -> str fails { Raised } {
+    let n = Numbering { next: 0, manual: false }
+    expand(template, args, names, mut n, 2)?
+}
+/// Which argument `{}` is.
+priv struct Numbering { next: u64, manual: bool }
+
+priv fn expand(template: str, args: [Py], names: Py, mut numbering: Numbering, depth: u64) -> str fails { Raised } {
+    if depth == 0 { fail value_error("Max string recursion exceeded") }
+    let out = ""
+    let i: u64 = 0
+    let n = template.len()
+    while i < n {
+        let c = template.byte(i)
+        if c != '{' && c != '}' {
+            let from = i
+            while i < n && template.byte(i) != '{' && template.byte(i) != '}' { i += 1 }
+            out.push(template[from..i])
+            continue
+        }
+        if i + 1 < n && template.byte(i + 1) == c { out.push(if c == '{' { "{" } else { "}" }); i += 2; continue }
+        if c == '}' { fail value_error("Single '}' encountered in format string") }
+        if i + 1 == n { fail value_error("Single '{' encountered in format string") }
+        i += 1
+        let f = next_field(template, mut i)?
+        let value = named_value(f.name, args, names, mut numbering)?
+        if f.conversion is .Some(kind) {
+            value = .Str(match kind.clone() {
+                "s" => text(value)?,
+                "r" => repr(value, false)?,
+                "a" => ascii(repr(value, false)?),
+                other => fail value_error("Unknown conversion specifier ${shown_char(other)}"),
+            })
+        }
+        let spec = if f.nested { expand(f.spec, args, names, mut numbering, depth - 1)? } else { f.spec.clone() }
+        out.push(format_value(value, spec)?)
+    }
+    move out
+}
+/// A replacement field: `{name!conversion:spec}`.
+priv struct Field { name: str, conversion: Option<str>, spec: str, nested: bool }
+
+/// Reads the field whose `{` ends at `at`, and moves `at` behind its `}`.
+priv fn next_field(t: str, mut at: u64) -> Field fails { Raised } {
+    let from = at
+    let c: u8 = 0
+    while at < t.len() {
+        c = t.byte(at)
+        at += 1
+        if c == '{' { fail value_error("unexpected '{' in field name") }
+        if c == '[' { while at < t.len() && t.byte(at) != ']' { at += 1 } }
+        if c is '}' | ':' | '!' { break }
+    }
+    if !(c is '}' | ':' | '!') { fail value_error("expected '}' before end of string") }
+    let f = Field { name: t[from..at - 1].clone(), conversion: .None, spec: "", nested: false }
+    if c == '}' { return move f }
+    if c == '!' {
+        if at == t.len() { fail value_error("end of string while looking for conversion specifier") }
+        let kind = std.text.decode_char(t, at)
+        f.conversion = .Some(t[at..at + kind.len].clone())
+        at += kind.len
+        if at < t.len() {
+            at += 1
+            if t.byte(at - 1) == '}' { return move f }
+            if t.byte(at - 1) != ':' { fail value_error("expected ':' after conversion specifier") }
+        }
+    }
+    let start = at
+    let open: u64 = 1
+    while at < t.len() {
+        c = t.byte(at)
+        at += 1
+        if c == '{' { f.nested = true; open += 1 }
+        if c == '}' { open -= 1 }
+        if open == 0 { f.spec = t[start..at - 1].clone(); return move f }
+    }
+    fail value_error("unmatched '{' in format spec")
+}
+priv fn shown_char(c: str) -> str {
+    let code = std.text.decode_char(c, 0).c.to_u64()
+    if code > 32 && code < 127 { c.clone() } else { "\\x${std.text.fmt_hex_u64(code, 1)}" }
+}
+/// `0`, `name`, or nothing for the next argument, then any `.attribute` and `[key]`.
+priv fn named_value(name: str, args: [Py], names: Py, mut numbering: Numbering) -> Py fails { Raised } {
+    let end: u64 = 0
+    while end < name.len() && name.byte(end) != '.' && name.byte(end) != '[' { end += 1 }
+    let first = name[..end].clone()
+    let value: Py = if first == "" || std.text.skip_bytes(first, 0, { b => std.text.is_ascii_digit(b) }) == first.len() {
+        let index: u64 = 0
+        if first == "" {
+            if numbering.manual { fail value_error("cannot switch from manual field specification to automatic field numbering") }
+            index = numbering.next
+            numbering.next += 1
+        } else {
+            if numbering.next > 0 { fail value_error("cannot switch from automatic field numbering to manual field specification") }
+            numbering.manual = true
+            index = std.num.parse_u64(first) catch { _ => fail value_error("Too many decimal digits in format string") }
+        }
+        if names is .Dict { .. } && args.is_empty() { fail value_error("Format string contains positional fields") }
+        if index >= args.len() { fail raise("IndexError", "Replacement index $index out of range for positional args tuple") }
+        args[index].clone()
+    } else {
+        match dict_get(names, .Str(first.clone())) { .Some(v) => v.to_owned(), .None => fail raise("KeyError", quoted(first)) }
+    }
+    while end < name.len() {
+        let from = end + 1
+        if name.byte(end) == '.' {
+            end = from
+            while end < name.len() && name.byte(end) != '.' && name.byte(end) != '[' { end += 1 }
+            if end == from { fail value_error("Empty attribute in format string") }
+            value = attribute(value, name[from..end].clone())?
+        } else if name.byte(end) == '[' {
+            end = name.find_from("]", from) catch { NotFound { .. } => fail value_error("Missing ']' in format string") }
+            if end == from { fail value_error("Empty attribute in format string") }
+            let key = name[from..end].clone()
+            let index: Option<i64> = if std.text.skip_bytes(key, 0, { b => std.text.is_ascii_digit(b) }) == key.len() { try std.num.parse_i64(key) } else { .None }
+            value = element(value, match index { .Some(k) => .Int(k), .None => .Str(key) })?
+            end += 1
+        } else {
+            fail value_error("Only '.' or '[' may follow ']' in format field specifier")
+        }
+    }
+    move value
+}
+priv fn attribute(p: Py, name: str) -> Py fails { Raised } {
+    match attr_of(place_of(p), name) {
+        .Place(x) => load_place(x), .Value(v) => move v, .Fails(e) => fail e,
+        .Missing => fail raise("AttributeError", "'${p.type_name()}' object has no attribute '$name'"),
+    }
+}
+/// `value[key]` with the exception Python raises.
+priv fn element(p: Py, key: Py) -> Py fails { Raised } {
+    let found: Option<Py> = try item(p, key)
+    if move found is .Some(v) { return move v }
+    match p {
+        .Dict { .. } => fail raise("KeyError", repr(key, false)?),
+        .Str(_) | .Seq { kind: .List | .Tuple, .. } => if num_of(key) is .Some(_) { fail raise("IndexError", "${p.type_name()} index out of range") } else { fail type_error("${p.type_name()} indices must be integers or slices, not ${key.type_name()}") },
+        .Match(_) => fail raise("IndexError", "no such group"),
+        _ => fail type_error("'${p.type_name()}' object is not subscriptable"),
+    }
+}
+/// `ascii()` of a `repr`: other characters are escaped.
+priv fn ascii(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u: u32 = c
+        if u < 128 { out.push_scalar(u) }
+        else if u < 0x100 { out.push("\\x${std.text.fmt_hex_u64(u.to_u64(), 2)}") }
+        else if u < 0x10000 { out.push("\\u${std.text.fmt_hex_u64(u.to_u64(), 4)}") }
+        else { out.push("\\U${std.text.fmt_hex_u64(u.to_u64(), 8)}") }
+    }
+    move out
+}
+
+// % -----------------------------------------------------------------------------------------------
+
+/// `template % values`. A tuple gives the values one by one, a dictionary by name.
+pub fn percent(template: str, values: Py) -> str fails { Raised } {
+    let args: Vec<Py> = match values { .Seq { kind: .Tuple, items } => items.clone(), _ => [values.clone()] }
+    // What has an index counts as a mapping in C.
+    let mapping = values is .Dict { .. } | .Seq { kind: .List, .. } | .Match(_) | .Bytes(_)
+    let used: u64 = 0
+    let out = ""
+    let i: u64 = 0
+    let n = template.len()
+    let incomplete = value_error("incomplete format")
+    while i < n {
+        if template.byte(i) != '%' {
+            let end = template.find_from("%", i) ?? n
+            out.push(template[i..end])
+            i = end
+            continue
+        }
+        i += 1
+        if i == n { fail incomplete }
+        if template.byte(i) == '%' { out.push("%"); i += 1; continue }
+        let named: Option<Py> = .None
+        if template.byte(i) == '(' {
+            if !mapping { fail type_error("format requires a mapping") }
+            let open: u64 = 1
+            let from = i + 1
+            i = from
+            while i < n && open > 0 {
+                if template.byte(i) == '(' { open += 1 }
+                if template.byte(i) == ')' { open -= 1 }
+                i += 1
+            }
+            if open > 0 { fail value_error("incomplete format key") }
+            named = .Some(element(values, .Str(template[from..i - 1].clone()))?)
+        }
+        let s = Spec { fill: ' ', align: 0, sign: 0, no_negative_zero: false, alternate: false, width: 0, group: "", precision: .None, kind: "" }
+        let zero = false
+        while i < n {
+            match template.byte(i) {
+                '-' => s.align = '<',
+                '+' => s.sign = '+',
+                ' ' => if s.sign == 0 { s.sign = ' ' },
+                '#' => s.alternate = true,
+                '0' => zero = true,
+                _ => break,
+            }
+            i += 1
+        }
+        // `*` takes the width or the precision from the values.
+        if i < n && template.byte(i) == '*' {
+            let w = star(next_value(args, mut used))?
+            if w < 0 { s.align = '<' }
+            s.width = std.i64.abs(w).to_u64()
+            i += 1
+        } else {
+            while i < n && std.text.is_ascii_digit(template.byte(i)) { s.width = s.width * 10 + (template.byte(i) - '0').to_u64(); i += 1; if s.width > MAX_TEXT { fail value_error("width too big") } }
+        }
+        if i < n && template.byte(i) == '.' {
+            i += 1
+            let p: u64 = 0
+            if i < n && template.byte(i) == '*' { p = std.num.max<i64>(star(next_value(args, mut used))?, 0).to_u64(); i += 1 }
+            while i < n && std.text.is_ascii_digit(template.byte(i)) { p = p * 10 + (template.byte(i) - '0').to_u64(); i += 1; if p > MAX_TEXT { fail value_error("precision too big") } }
+            s.precision = .Some(p)
+        }
+        if i < n && template.byte(i) is 'h' | 'l' | 'L' { i += 1 }
+        if i >= n { fail incomplete }
+        let code = std.text.decode_char(template, i)
+        let kind = template[i..i + code.len].clone()
+        i += code.len
+        let value: Py = match named {
+            .Some(v) => v.clone(),
+            .None => match next_value(args, mut used) { .Some(v) => v, .None => fail type_error("not enough arguments for format string") },
+        }
+        if zero && s.align != '<' && !(kind is "s" | "r" | "a" | "c") { s.fill = '0'; s.align = '=' }
+        out.push(percent_value(s, kind, value, count_chars(template[..i - code.len]))?)
+    }
+    // Values that were left over; what has an index may hold more than the template asks for.
+    if !mapping && used < args.len() { fail type_error("not all arguments converted during string formatting") }
+    move out
+}
+priv fn next_value(args: [Py], mut used: u64) -> Option<Py> {
+    if used >= args.len() { return .None }
+    used += 1
+    .Some(args[used - 1].clone())
+}
+priv fn star(v: Option<Py>) -> i64 fails { Raised } {
+    match v { .Some(.Int(n)) => n, .Some(.Bool(b)) => if b { 1 } else { 0 }, .Some(_) => fail type_error("* wants int"), .None => fail type_error("not enough arguments for format string") }
+}
+priv fn percent_value(s: Spec, kind: str, v: Py, at: u64) -> str fails { Raised } {
+    match kind {
+        "s" | "r" | "a" => {
+            let t = match kind { "s" => text(v)?, "r" => repr(v, false)?, _ => ascii(repr(v, false)?) }
+            s.padded("", match s.precision { .Some(p) => slice_chars(t, 0, p), .None => move t }, '>')
+        },
+        "c" => {
+            let t: str = match v {
+                .Str(x) if count_chars(x) == 1 => x.clone(),
+                .Int(n) => if n < 0 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff) { fail raise("OverflowError", "%c arg not in range(0x110000)") } else { std.text.from_scalar(n.to_u32()) },
+                .Bool(b) => if b { "\u{1}" } else { "\0" },
+                _ => fail type_error("%c requires int or char"),
+            }
+            s.padded("", t, '>')
+        },
+        "d" | "i" | "u" | "x" | "X" | "o" => {
+            let n: i64 = match v {
+                .Int(n) => n,
+                .Bool(b) => if b { 1 } else { 0 },
+                .Float(x) if kind is "d" | "i" | "u" => match cast(v, .Int)? { .Int(n) => n, _ => 0 },
+                _ => fail type_error("%$kind format: ${if kind is "d" | "i" | "u" { "a real number" } else { "an integer" }} is required, not ${v.type_name()}"),
+            }
+            let (base, name): (u64, str) = match kind { "x" => (16, "0x"), "X" => (16, "0X"), "o" => (8, "0o"), _ => (10, "") }
+            let digits = digits_of(n, base, kind == "X")
+            if s.precision is .Some(p) && p > digits.len() { digits = "${"0".repeat(p - digits.len())}$digits" }
+            s.padded("${sign_text(n < 0, s.sign)}${if s.alternate { name } else { "" }}", digits, '>')
+        },
+        "e" | "E" | "f" | "F" | "g" | "G" => {
+            let x: f64 = match num_of(v) { .Some(n) => as_float(n), .None => fail type_error("must be real number, not ${v.type_name()}") }
+            format_float_spec(x, Spec { kind: kind.clone(), ..s.clone() })
+        },
+        _ => fail value_error("unsupported format character '$kind' (0x${std.text.fmt_hex_u64(std.text.decode_char(kind, 0).c.to_u64(), 1)}) at index $at"),
+    }
+}
+
+// Dates -------------------------------------------------------------------------------------------
+
+priv const DAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const DAY: i64 = 86_400_000_000
+/// Monday is 0; 1970-01-01 was a Thursday.
+priv fn weekday(us: i64) -> i64 { std.i64.rem_floor(std.i64.div_floor(us, DAY) + 3, 7) }
+/// Day of the year from 1.
+priv fn year_day(us: i64) -> i64 { std.i64.div_floor(us, DAY) - std.i64.div_floor(year_start(civil(us).year), DAY) + 1 }
+priv fn year_start(year: i64) -> i64 { std.time.days_from_civil(std.time.Date { year: year.to_i32(), month: 1, day: 1 }) * DAY }
+/// Year and week of ISO 8601: the week belongs to the year of its Thursday.
+priv fn iso_week(us: i64) -> (i64, i64) {
+    let thursday = us + (3 - weekday(us)) * DAY
+    (civil(thursday).year, (year_day(thursday) - 1) / 7 + 1)
+}
+
+/// `strftime` of a moment in UTC with the names of the C locale, as glibc does it.
+pub fn strftime(us: i64, template: str) -> str fails { Raised } {
+    let t = civil(us)
+    let micro = std.i64.rem_floor(us, 1_000_000)
+    let hour12 = if t.hour % 12 == 0 { 12 } else { t.hour % 12 }
+    let day = weekday(us)
+    let out = ""
+    let i: u64 = 0
+    while i < template.len() {
+        if template.byte(i) != '%' {
+            let end = template.find_from("%", i) ?? template.len()
+            out.push(template[i..end])
+            i = end
+            continue
+        }
+        if i + 1 == template.len() { out.push("%"); break }
+        let code = std.text.decode_char(template, i + 1)
+        let kind = template[i + 1..i + 1 + code.len].clone()
+        i += 1 + code.len
+        out.push(match kind {
+            "a" => DAYS[day.to_u64()][0..3].clone(), "A" => DAYS[day.to_u64()].clone(),
+            "b" | "h" => MONTHS[(t.month - 1).to_u64()][0..3].clone(), "B" => MONTHS[(t.month - 1).to_u64()].clone(),
+            "d" => two(t.day), "e" => padded_left("${t.day}", 2), "m" => two(t.month), "y" => two(t.year % 100), "Y" => "${t.year}", "C" => two(t.year / 100),
+            "H" => two(t.hour), "I" => two(hour12), "k" => padded_left("${t.hour}", 2), "l" => padded_left("$hour12", 2), "M" => two(t.minute), "S" => two(t.second),
+            "p" => if t.hour < 12 { "AM" } else { "PM" }, "P" => if t.hour < 12 { "am" } else { "pm" },
+            "f" => pad("$micro", 6, '0', "zfill"), "j" => pad("${year_day(us)}", 3, '0', "zfill"),
+            "w" => "${(day + 1) % 7}", "u" => "${day + 1}", "s" => "${std.i64.div_floor(us, 1_000_000)}",
+            "z" => "+0000", ":" => if template[i..].starts_with("z") { i += 1; "+00:00" } else { "%:" }, "Z" => "UTC",
+            "U" => two((year_day(us) + 6 - (day + 1) % 7) / 7), "W" => two((year_day(us) + 6 - day) / 7),
+            "G" => "${iso_week(us).0}", "g" => two(iso_week(us).0 % 100), "V" => two(iso_week(us).1),
+            "c" => strftime(us, "%a %b %e %H:%M:%S %Y")?, "x" | "D" => strftime(us, "%m/%d/%y")?, "X" | "T" => strftime(us, "%H:%M:%S")?,
+            "r" => strftime(us, "%I:%M:%S %p")?, "R" => strftime(us, "%H:%M")?, "F" => strftime(us, "%Y-%m-%d")?,
+            "n" => "\n", "t" => "\t", "%" => "%",
+            "E" | "O" | "-" | "_" | "0" | "^" | "#" => fail not_ported("`%$kind` of strftime"),
+            _ => "%$kind",
+        })
+    }
+    move out
+}
+priv fn padded_left(s: str, width: i64) -> str { pad(s, width, ' ', "rjust") }

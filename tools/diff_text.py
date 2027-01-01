@@ -4,7 +4,7 @@ usage: diff_text.py [cases per op] [seed] [op ...]
 DIFF_TEXT names the host binary (target/diff_text). PYLIB is a directory with `cryptography`, which the
 signature check needs; without it that op is skipped, and said so. BREAK=1 spoils one answer per op.
 """
-import base64, hashlib, hmac, json, os, random, re, subprocess, sys, tempfile, urllib.parse
+import base64, datetime, hashlib, hmac, json, os, random, re, subprocess, sys, tempfile, urllib.parse
 if os.environ.get("PYLIB"): sys.path.insert(0, os.environ["PYLIB"])
 H = os.path.dirname(os.path.abspath(__file__))
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 200
@@ -20,6 +20,7 @@ R = random.Random(SEED); G["R"].seed(SEED)
 
 import aiogram.types as T, aiogram.utils.formatting as F, aiogram.utils.link as L, aiogram.utils.markdown as MD
 from aiogram import Bot
+from aiogram.filters.callback_data import CallbackData
 from aiogram.client.default import Default, DefaultBotProperties
 from aiogram.methods import SendMessage
 from aiogram.utils import auth_widget, keyboard, media_group, serialization, text_decorations as TD, web_app
@@ -62,7 +63,15 @@ def plain(o):
     if isinstance(o, (list, tuple)): return [plain(v) for v in o]
     return o
 def dump(m): return None if m is None else plain(m.model_dump(by_alias=True, warnings=False))
-def err(e): return "!?" if isinstance(e, ValidationError) else "!" + str(e)
+class Invalid(Exception):
+    """A ValidationError whose text is compared."""
+class OnlyClass(Exception):
+    """An exception whose text isn't compared."""
+    def __init__(self, e): self.name = type(e).__name__
+def err(e):
+    if isinstance(e, Invalid): return f"!ValidationError: {e}"
+    if isinstance(e, ValidationError): e = OnlyClass(e)
+    return "!?" + e.name if isinstance(e, OnlyClass) else f"!{type(e).__name__}: {e}"
 def shown(f):
     try: return f()
     except Exception as e: return err(e)
@@ -119,6 +128,8 @@ def gen_lists():
             "numbered": lambda: F.as_numbered_list(*i, **n), "section": lambda: F.as_section(t, *i), "marked_section": lambda: F.as_marked_section(t, *i, **m),
             "numbered_section": lambda: F.as_numbered_section(t, *i, **n), "key_value": lambda: F.as_key_value(t, i[0])}[k]())
     return a, run
+class Press(CallbackData, prefix="press"):
+    n: int; what: str
 def gen_keyboard():
     inline = R.random() < .5; w = 8 if inline else 10
     B, M, K, key = (keyboard.InlineKeyboardBuilder, T.InlineKeyboardMarkup, T.InlineKeyboardButton, "inline_keyboard") if inline else (keyboard.ReplyKeyboardBuilder, T.ReplyKeyboardMarkup, T.KeyboardButton, "keyboard")
@@ -127,7 +138,8 @@ def gen_keyboard():
     rows = lambda big: [[{"text": f"r{i}.{j}"} for j in range(R.randrange(0, w + (3 if big else 1)))] for i in range(R.choice([0, 1, 3, 40 if big else 2]))]
     steps = []
     for _ in range(R.randrange(0, 7)):
-        o = R.choice(["add", "button", "row", "adjust", "adjust", "attach", "copy"]); s = {"op": o}
+        o = R.choice(["add", "button", "row", "adjust", "adjust", "attach", "copy"] + ["typed"] * inline); s = {"op": o}
+        if o == "typed": s["n"] = R.choice([0, -5, 2**40]); s["what"] = R.choice([text(3), "a:b", "x" * 50, "x" * 51, "ж" * 30])
         if o in ("add", "row"): s["n"] = R.choice([0, 1, 2, w, w + 1, 25, 60])
         if o == "row": s["width"] = R.choice([None, None, 1, 3, w, 0, w + 1, -1])
         if o == "adjust": s["sizes"] = [R.choice([1, 2, 3, w, 1, 2, 3, 0, w + 1, -1]) for _ in range(R.randrange(0, 4))]; s["repeat"] = R.random() < .5
@@ -140,16 +152,17 @@ def gen_keyboard():
         except ValueError as e: raise ValueError(row_error(str(e)))
         log, made = [], 0
         for s in steps:
-            bs = [K(text=str(made + i)) for i in range(s.get("n", 0))]
+            bs = [K(text=str(made + i)) for i in range(s["n"] if s["op"] in ("add", "row") else 0)]
             try:
                 if s["op"] == "add": made += len(bs); b.add(*bs)
                 elif s["op"] == "row": made += len(bs); b.row(*bs, width=s["width"])
                 elif s["op"] == "button": b.button(text=f"b{made}", **({"callback_data": "c"} if inline else {}))
+                elif s["op"] == "typed": b.button(text=f"b{made}", callback_data=Press(n=s["n"], what=s["what"]))
                 elif s["op"] == "adjust": b.adjust(*s["sizes"], repeat=s["repeat"])
                 elif s["op"] == "attach": b.attach(B(markup=[[K(text=t) for t in r] for r in s["rows"]]))
                 else: b = b.copy()
                 log.append("ok")
-            except ValueError as e: log.append(row_error(str(e)))
+            except ValueError as e: log.append(row_error(err(e)))
         return [log, dump(b.as_markup(**{k: v for k, v in a["options"].items() if k != key})), len(list(b.buttons))]
     return a, run, row_error
 
@@ -205,7 +218,7 @@ def init_fields():
     u = {"id": R.choice([42, "42", 42.0, True, None, 4.5, "4_2"]) if R.random() < .3 else 42, "first_name": text(3) or "x"}
     for k, v in (("is_premium", [True, "true", 1, 0, "No", "x", 2, None]), ("last_name", ["Ы", 5, None]), ("zzz", [1, [1], {"a": None}]), ("allows_write_to_pm", [True, "on"])):
         if R.random() < .3: u[k] = R.choice(v)
-    f = {"auth_date": R.choice(["1650385342", "0", "-5", "1650385342.5", "-1.5", "20000000001", "-20000000001", "x", "", "2022-04-19T12:00:00Z", "2022-04-19T12:00:00.5+03:00", "+7", "99999999999999999"]) if R.random() < .4 else "1650385342"}
+    f = {"auth_date": R.choice(["1650385342", "0", "-5", "1650385342.5", "-1.5", "20000000001", "-20000000001", "x", "", "2022-04-19T12:00:00Z", "2022-04-19T12:00:00.5+03:00", "+7", "99999999999999999", "2022-04-19T12:00", "2022-04-19", "2022-04-19 12:00:01.25", "2022-04-31", ".5"]) if R.random() < .4 else "1650385342"}
     if R.random() < .8: f["user"] = json.dumps(u, ensure_ascii=R.random() < .5)
     for k, v in (("query_id", ["AAx", "[1]", "{"]), ("chat_type", ["sender"]), ("start_param", ["a+b c", "😀"]), ("can_send_after", ["5", "5.0", " 6 ", "1_0", "x", "5.5", "-3", "+4", "1."]), ("signature", ["zz"]), ("receiver", ['{"id":1,"first_name":"r"}', "[1]"]),
                  ("chat", ['{"id":-1,"type":"group","title":"t","username":"u"}', '{"id":-1}']), ("foo", ["bar", "[1,2]", '{"a":"b"}', "[bad]"])):
@@ -228,10 +241,11 @@ def gen_initdata():
     s = quoted({**init_fields(), **({"hash": "abc"} if R.random() < .95 else {})})
     def run():
         try: d = web_app.parse_webapp_init_data(s)
-        except ValueError: raise ValidationError.from_exception_data("x", [])
+        except ValidationError as e: raise Invalid(str(e))
+        except ValueError as e: raise OnlyClass(e)
         c = d.chat
         return [d.query_id, person_out(d.user), person_out(d.receiver), None if c is None else [[c.id, c.type], c.title, [c.username, c.photo_url], c.model_extra or {}], d.chat_type, d.chat_instance, d.start_param,
-                d.can_send_after, int(d.auth_date.timestamp() // 1), d.hash, d.model_extra or {}]
+                d.can_send_after, int((d.auth_date if d.auth_date.tzinfo else d.auth_date.replace(tzinfo=datetime.timezone.utc)).timestamp() // 1), d.hash, d.model_extra or {}]
     return s, run
 def gen_signature():
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -276,7 +290,7 @@ def gen_plural():
         f = c2py(s); out = []
         for n in ns:
             try: out.append(str(int(f(n))))
-            except ZeroDivisionError: out.append("!")
+            except ZeroDivisionError as e: out.append(err(e))
         return out
     return [s, ns], run
 TMP = tempfile.mkdtemp(prefix="diff_text")
@@ -311,20 +325,25 @@ def gen_mo():
             if R.random() < .4: c.add((i, i + "s"), tuple(f"{l}:ctx:{n}" for n in range(c.num_plurals)), context="menu") if R.random() < .5 else c.add(i, f"{l}:ctx", context="menu")
         os.makedirs(f"{root}/{l}/LC_MESSAGES")
         with open(f"{root}/{l}/LC_MESSAGES/messages.mo", "wb") as f: write_mo(f, c)
-    if R.random() < .4:
+    spoiled = R.random() < .4
+    if spoiled:
         p = f"{root}/{l}/LC_MESSAGES/messages.mo"
         with open(p, "wb") as f: f.write(raw_mo())
     open(f"{root}/messages.pot", "w").close()
     if R.random() < .2: os.makedirs(f"{root}/empty")
-    if R.random() < .05: os.makedirs(f"{root}/xx/LC_MESSAGES"); open(f"{root}/xx/LC_MESSAGES/messages.po", "w").close()
-    if R.random() < .1:
+    # One broken locale at most: with two, the order of the directory decides which is reported.
+    source_only = not spoiled and R.random() < .1
+    if source_only: os.makedirs(f"{root}/xx/LC_MESSAGES"); open(f"{root}/xx/LC_MESSAGES/messages.po", "w").close()
+    if not source_only and R.random() < .1:
         p = f"{root}/{l}/LC_MESSAGES/messages.mo"; b = bytearray(open(p, "rb").read())
         b[R.choice([0, 6, 8, 16, 30])] ^= 0xff; open(p, "wb").write(b[:R.choice([len(b), len(b) // 2, 10])])
     a = {"path": root, "ask": [[R.choice(ids + ["nope"]), R.choice([None, "many", ""]), R.choice([0, 1, 2, 5, 11, 21, 100, -1]), R.choice([None, "xx", *LANGS])] for _ in range(40)],
          "context": [[["menu", R.choice(ids)], ["many", R.choice([0, 1, 2, 5, 21]), R.choice(LANGS)]] for _ in range(20)]}
     def run():
         try: i = I18n(path=root)
-        except Exception: raise ValidationError.from_exception_data("x", [])
+        except Exception as e:
+            if isinstance(e, UnicodeDecodeError): e = OnlyClass(e)  # without the byte
+            raise e
         out = [i.gettext(s, p, n, l) for s, p, n, l in a["ask"]]
         for (c, s), (p, n, l) in a["context"]:
             if l in i.locales: t = i.locales[l]; out += [t.pgettext(c, s), t.npgettext(c, s, p, n)]
@@ -364,16 +383,17 @@ def gen_markdown():
     return [c, s], lambda: [MD.text(*c, **k), MD.bold(*c, **k), MD.hbold(*c, **k), MD.italic(*c, **k), MD.hitalic(*c, **k), MD.code(*c, **k), MD.hcode(*c, **k), MD.pre(*c), MD.hpre(*c), MD.underline(*c, **k), MD.hunderline(*c, **k),
         MD.strikethrough(*c, **k), MD.hstrikethrough(*c, **k), MD.link(c[0], c[1]), MD.hlink(c[0], c[1]), MD.blockquote(*c), MD.hblockquote(*c, **k), MD.hide_link(c[0])]
 def gen_format():
-    spec = R.choice(["", "*", "é", "0", "<"]) + R.choice(["", "<", ">", "^", "="]) + R.choice(["", "+", "-", " "]) + R.choice(["", "#"]) + R.choice(["", "0"]) + R.choice(["", "5", "12"]) + R.choice(["", "", ",", "_"]) + R.choice(["", "d", "x", "X", "b", "o", "c"])
-    f = R.choice(["{}. ", "{0}", "{{{}}}", "{1}", "{x}", "{", "}", "{} {}", "{0} {0}", "{} {0}", "{0} {}", "{0", "é{}", ""] + ["{:" + spec + "}"] * 20)
+    spec = R.choice(["", "*", "é", "0", "<"]) + R.choice(["", "<", ">", "^", "="]) + R.choice(["", "+", "-", " "]) + R.choice(["", "#"]) + R.choice(["", "0"]) + R.choice(["", "5", "12"]) + R.choice(["", "", ",", "_"]) + R.choice(["", "", "", ".2", ".0", ".15"]) + R.choice(["", "d", "x", "X", "b", "o", "c", "e", "E", "f", "F", "g", "G", "%", "n", "s", "q"])
+    f = R.choice(["{}. ", "{0}", "{{{}}}", "{1}", "{x}", "{", "}", "{} {}", "{0} {0}", "{} {0}", "{0} {}", "{0", "é{}", "", "{!r}", "{!s:>5}", "{!a:x}", "{!z}", "{!é}", "{!}", "{!}}", "{!rr}", "{!", "{:", "{:{", "{:}}", "{0[}", "{0[:]}", "{0[!r]!r}", "{!r", "{a{", "{0.real}", "{.imag}", "{0.nope}", "{0[1]}", "{:{}}", "{0:{0}}", "{0:>{0}}", "{:{:{}}}", "{!r:*^9}", "{0.numerator:03}"] + ["{:" + spec + "}"] * 20)
     n = R.choice([0, 1, 7, -7, 65, 999, 1000, -1234567, 2**40, -2**63, 0x1F600, 0xD800])
+    if "{0}" in f[1:] and n > 10**6: n = 7  # a width of 2**40: MemoryError in Python, a ValueError here
     def run():
         try:
             r = f.format(n)
             if "\ud800" in r: raise OverflowError  # no such text in Blood
             return r
         except (ValueError, OverflowError) as e:
-            if "{:" in f or isinstance(e, OverflowError): raise ValidationError.from_exception_data("x", [])
+            if isinstance(e, OverflowError): raise OnlyClass(e)
             raise
     return [f, n], run
 def gen_repr():
@@ -424,7 +444,7 @@ def main():
             # which only the failure is compared aren't.
             v = json.loads(got[i]) if i < len(got) else ""
             spots = [n for n, c in enumerate(v) if c.isascii() and c.isalnum() and v[n - 1:n] != "\\"]
-            if o in seen or not spots or (isinstance(w, str) and w.startswith("!?")) or (isinstance(w, list) and "!" in w): continue
+            if o in seen or not spots or (isinstance(w, str) and w.startswith("!?")): continue
             # A null field is the same as none, so its name isn't a wrong answer: look for a letter that matters.
             for n in spots[len(spots) // 2:] + spots[:len(spots) // 2]:
                 x = {"true": "false", "false": "true"}.get(v) or v[:n] + (str((int(v[n]) + 1) % 10) if v[n].isdigit() else "q" if v[n] != "q" else "z") + v[n + 1:]
@@ -435,10 +455,9 @@ def main():
         for f in fix:
             try: l = json.loads(v or ""); l[0] = [f(x) for x in l[0]]; v = json.dumps(l)
             except ValueError: v = v and f(v)
-        if isinstance(w, str) and w.startswith("!?"): ok = v is not None and (v.startswith("!") or v.startswith("?bad"))
+        if isinstance(w, str) and w.startswith("!?"): ok = v is not None and (v.startswith("!" + w[2:] + ":") or w == "!?ValidationError" and v.startswith("?bad"))
         elif isinstance(w, str): ok = v == w
         else: ok = v is not None and js(v) == js(w) and v[:1] in "[{tf"
-        if op == "plural" and isinstance(w, list) and v and v[0] == "[": ok = [x[:1] if x[:1] == "!" else x for x in json.loads(v)] == w
         if isinstance(w, str) and w.startswith("!"): s[2] += 1
         if not ok: s[1] += 1; bad.setdefault(op, []).append((arg, w, v))
     for op, (n, b, e) in stat.items(): print(f"{op:10} {n:6} cases, {n - b:6} equal, {b:4} differ; {e} are errors in Python")

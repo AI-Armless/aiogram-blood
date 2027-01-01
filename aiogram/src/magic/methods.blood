@@ -19,6 +19,7 @@ priv fn run_method(p: Py, name: str, args: [Py]) -> Py fails { Raised, Rejected 
     match p {
         .Str(s) => str_method(s, name, args)?,
         .Seq { kind, items } => match kind {
+            .Set | .Keys | .Items => set_method(kind, items, name, args)?,
             .List | .Tuple => match name {
                 "count" => {
                     arity(name, args, 1, 1)?
@@ -33,7 +34,7 @@ priv fn run_method(p: Py, name: str, args: [Py]) -> Py fails { Raised, Rejected 
                     fail raise("ValueError", "${repr(args[0], false)?} is not in list")
                 },
                 "copy" if kind == .List => { arity(name, args, 0, 0)?; p.clone() },
-                _ => fail Rejected {},
+                _ => if kind == .List { list_method(items, name, args)? } else { fail Rejected {} },
             },
             _ => fail Rejected {},
         },
@@ -45,22 +46,53 @@ priv fn run_method(p: Py, name: str, args: [Py]) -> Py fails { Raised, Rejected 
             "keys" => { arity(name, args, 0, 0)?; .Seq { kind: .Keys, items: keys.clone() } },
             "values" => { arity(name, args, 0, 0)?; .Seq { kind: .Values, items: values.clone() } },
             "items" => { arity(name, args, 0, 0)?; .Seq { kind: .Items, items: [Py.Seq { kind: .Tuple, items: [keys[i].clone(), values[i].clone()] } for i in 0..keys.len()] } },
-            _ => fail Rejected {},
+            _ => dict_method(p, keys, values, name, args)?,
         },
         .Match(m) => match_method(m, name, args)?,
         .DateTime(us) => match name {
             "timestamp" => { arity(name, args, 0, 0)?; .Float(us.to_f64() / 1_000_000.0) },
-            "isoformat" => { arity(name, args, 0, 1)?; .Str(date_text(us, if args.len() > 0 { str_arg(args, 0)? } else { "T" })) },
-            // 1970-01-01 was a Thursday.
-            "weekday" => { arity(name, args, 0, 0)?; .Int(std.i64.rem_floor(std.i64.div_floor(us, 86_400_000_000) + 3, 7)) },
-            "isoweekday" => { arity(name, args, 0, 0)?; .Int(std.i64.rem_floor(std.i64.div_floor(us, 86_400_000_000) + 3, 7) + 1) },
+            "date" => { arity(name, args, 0, 0)?; .Date(std.i64.div_floor(us, DAY)) },
+            "time" => { arity(name, args, 0, 0)?; .Time(std.i64.rem_floor(us, DAY)) },
+            "tzname" => { arity(name, args, 0, 0)?; .Str("UTC") },
+            "utcoffset" => { arity(name, args, 0, 0)?; .Delta(0) },
+            "dst" => { arity(name, args, 0, 0)?; .None },
+            "isoformat" => { arity(name, args, 0, 2)?; .Str(iso_text(us, if args.len() > 0 { str_arg(args, 0)? } else { "T" }, if args.len() > 1 { str_arg(args, 1)? } else { "auto" })?) },
+            "replace" => {
+                let t = civil(us)
+                let f = replaced([t.year, t.month, t.day, t.hour, t.minute, t.second, std.i64.rem_floor(us, 1_000_000)], args)?
+                .DateTime(moment_at(f)?)
+            },
+            _ => day_method(us, name, args)?,
+        },
+        .Date(day) => match name {
+            "isoformat" => { arity(name, args, 0, 0)?; .Str(text(p)?) },
+            "replace" => {
+                let t = civil(day * DAY)
+                let f = replaced([t.year, t.month, t.day], args)?
+                .Date(std.i64.div_floor(moment_at([f[0], f[1], f[2], 0, 0, 0, 0])?, DAY))
+            },
+            _ => day_method(day * DAY, name, args)?,
+        },
+        .Time(us) => match name {
+            "isoformat" => { arity(name, args, 0, 1)?; let whole = iso_text(us, "T", if args.len() > 0 { str_arg(args, 0)? } else { "auto" })?; .Str(whole[11..whole.len() - 6].clone()) },
+            "strftime" => { arity(name, args, 1, 1)?; .Str(strftime(us - 2208988800000000, str_arg(args, 0)?)?) },
+            "replace" => {
+                let t = civil(us)
+                let f = replaced([t.hour, t.minute, t.second, std.i64.rem_floor(us, 1_000_000)], args)?
+                .Time(std.i64.rem_floor(moment_at([1970, 1, 1, f[0], f[1], f[2], f[3]])?, DAY))
+            },
+            "tzname" | "utcoffset" | "dst" => { arity(name, args, 0, 0)?; .None },
             _ => fail Rejected {},
         },
+        .Bytes(b) => bytes_method(b, name, args)?,
         .Delta(us) if name == "total_seconds" => { arity(name, args, 0, 0)?; .Float(us.to_f64() / 1_000_000.0) },
         .Float(f) if name == "is_integer" => { arity(name, args, 0, 0)?; .Bool(std.f64.is_finite(f) && std.f64.trunc(f) == f) },
         .Int(_) | .Bool(_) if name == "is_integer" => { arity(name, args, 0, 0)?; .Bool(true) },
-        // A field isn't callable, and a method of a model can't run here.
-        .Object { .. } => match attr_of(place_of(p), name) { .Fails(e) => fail e, _ => fail Rejected {} },
+        // A field isn't callable, and a method of a model that makes a request can't run here.
+        .Object { kind, value } => match object_method(kind, value, name, args)? {
+            .Some(found) => move found,
+            .None => if has_method(kind, name) { fail no_method(name_of(kind), name) } else { fail Rejected {} },
+        },
         _ => fail Rejected {},
     }
 }
@@ -70,6 +102,211 @@ priv fn arity(name: str, args: [Py], min: u64, max: u64) fails { Raised } {
 priv fn str_arg(args: [Py], i: u64) -> str fails { Raised } {
     match args[i] { .Str(s) => s.clone(), other => fail type_error("argument ${i + 1} must be str, not ${other.type_name()}") }
 }
+/// `strftime`, `weekday` and the others that a `date` has too.
+priv fn day_method(us: i64, name: str, args: [Py]) -> Py fails { Raised, Rejected } {
+    let n: Option<i64> = match name {
+        "weekday" => .Some(weekday(us)),
+        "isoweekday" => .Some(weekday(us) + 1),
+        // The first day of the year 1 is 1.
+        "toordinal" => .Some(std.i64.div_floor(us, DAY) + 719_163),
+        _ => .None,
+    }
+    if n is .Some(x) { arity(name, args, 0, 0)?; return .Int(x) }
+    match name {
+        "strftime" => { arity(name, args, 1, 1)?; .Str(strftime(us, str_arg(args, 0)?)?) },
+        "ctime" => { arity(name, args, 0, 0)?; .Str(strftime(us, "%c")?) },
+        // A named tuple with the same items.
+        "isocalendar" => { arity(name, args, 0, 0)?; let w = iso_week(us); .Seq { kind: .Tuple, items: [.Int(w.0), .Int(w.1), .Int(weekday(us) + 1)] } },
+        _ => fail Rejected {},
+    }
+}
+/// The parts of a date with the first ones replaced. Python takes them by name too; here they go in order,
+/// and `None` keeps a part.
+priv fn replaced(parts: [i64], args: [Py]) -> Vec<i64> fails { Raised } {
+    if args.len() > parts.len() { fail type_error("replace() takes at most ${parts.len()} arguments (${args.len()} given)") }
+    let out: Vec<i64> = parts.to_vec()
+    for i in 0..args.len() { if int_arg(args, i)? is .Some(n) { out[i] = n } }
+    move out
+}
+priv fn moment_at(f: [i64]) -> i64 fails { Raised } {
+    if f[0] < 1 || f[0] > 9999 { fail value_error("year ${f[0]} is out of range") }
+    if f[1] < 1 || f[1] > 12 { fail value_error("month must be in 1..12") }
+    let next = if f[1] == 12 { 31 } else { std.time.days_from_civil(date_of(f[0], f[1] + 1)) - std.time.days_from_civil(date_of(f[0], f[1])) }
+    if f[2] < 1 || f[2] > next { fail value_error("day is out of range for month") }
+    for c in [(3u64, 23i64, "hour must be in 0..23"), (4, 59, "minute must be in 0..59"), (5, 59, "second must be in 0..59"), (6, 999_999, "microsecond must be in 0..999999")] {
+        if f[c.0] < 0 || f[c.0] > c.1 { fail value_error(c.2) }
+    }
+    (std.time.days_from_civil(date_of(f[0], f[1])) + f[2] - 1) * DAY + ((f[3] * 60 + f[4]) * 60 + f[5]) * 1_000_000 + f[6]
+}
+/// The first day of a month that exists.
+priv fn date_of(year: i64, month: i64) -> std.time.Date { std.time.Date { year: year.to_i32(), month: std.time.Month(month.to_u8()), day: 1 } }
+/// `isoformat(sep, timespec)`.
+priv fn iso_text(us: i64, sep: str, timespec: str) -> str fails { Raised } {
+    if count_chars(sep) != 1 { fail type_error("isoformat() argument 1 must be a unicode character, not str") }
+    let day = date_text(us, sep)
+    let day = day[..10 + sep.len()].clone()
+    let t = civil(us)
+    let micro = pad("${std.i64.rem_floor(us, 1_000_000)}", 6, '0', "zfill")
+    let time: str = match timespec {
+        "auto" => if micro == "000000" { "${two(t.hour)}:${two(t.minute)}:${two(t.second)}" } else { "${two(t.hour)}:${two(t.minute)}:${two(t.second)}.$micro" },
+        "hours" => two(t.hour),
+        "minutes" => "${two(t.hour)}:${two(t.minute)}",
+        "seconds" => "${two(t.hour)}:${two(t.minute)}:${two(t.second)}",
+        "milliseconds" => "${two(t.hour)}:${two(t.minute)}:${two(t.second)}.${micro[0..3]}",
+        "microseconds" => "${two(t.hour)}:${two(t.minute)}:${two(t.second)}.$micro",
+        _ => fail value_error("Unknown timespec value"),
+    }
+    "$day$time+00:00"
+}
+
+// Python's methods that change a collection work on a copy here: they give what Python gives, and the event
+// stays as it is.
+
+priv fn list_method(items: [Py], name: str, args: [Py]) -> Py fails { Raised, Rejected } {
+    match name {
+        "pop" => {
+            arity(name, args, 0, 1)?
+            let i = int_arg(args, 0)? ?? -1
+            if items.is_empty() { fail raise("IndexError", "pop from empty list") }
+            let at = if i < 0 { i + items.len().to_i64() } else { i }
+            if at < 0 || at >= items.len().to_i64() { fail raise("IndexError", "pop index out of range") }
+            return items[at.to_u64()].clone()
+        },
+        "append" => arity(name, args, 1, 1)?,
+        "clear" | "reverse" => arity(name, args, 0, 0)?,
+        "extend" => { arity(name, args, 1, 1)?; if items_of(args[0]) is .None { fail type_error("'${args[0].type_name()}' object is not iterable") } },
+        "insert" => { arity(name, args, 2, 2)?; if int_arg(args, 0)? is .None { fail type_error("'NoneType' object cannot be interpreted as an integer") } },
+        "remove" => { arity(name, args, 1, 1)?; if !contains(items, args[0]) { fail value_error("list.remove(x): x not in list") } },
+        "sort" => {
+            arity(name, args, 0, 0)?
+            // Only whether the items can be compared shows.
+            for i in 1..std.num.max<u64>(items.len(), 1) { let _ = compare(items[i], .Lt, items[i - 1])? }
+        },
+        _ => fail Rejected {},
+    }
+    .None
+}
+priv fn dict_method(d: Py, keys: [Py], values: [Py], name: str, args: [Py]) -> Py fails { Raised, Rejected } {
+    match name {
+        "pop" => {
+            arity(name, args, 1, 2)?
+            if dict_get(d, args[0]) is .Some(v) { return v.to_owned() }
+            if args.len() > 1 { return args[1].clone() }
+            fail raise("KeyError", repr(args[0], false)?)
+        },
+        "popitem" => {
+            arity(name, args, 0, 0)?
+            if keys.is_empty() { fail raise("KeyError", "'popitem(): dictionary is empty'") }
+            return .Seq { kind: .Tuple, items: [keys[keys.len() - 1].clone(), values[values.len() - 1].clone()] }
+        },
+        "setdefault" => {
+            arity(name, args, 1, 2)?
+            return match dict_get(d, args[0]) { .Some(v) => v.to_owned(), .None => if args.len() > 1 { args[1].clone() } else { .None } }
+        },
+        "copy" => { arity(name, args, 0, 0)?; return .Dict { keys: keys.to_vec(), values: values.to_vec(), attrs: false } },
+        "clear" => arity(name, args, 0, 0)?,
+        "update" => { arity(name, args, 0, 1)?; if args.len() > 0 && !(args[0] is .Dict { .. }) { fail type_error("'${args[0].type_name()}' object is not iterable") } },
+        "fromkeys" => {
+            arity(name, args, 1, 2)?
+            let .Some(all) = items_of(args[0]) else { fail type_error("'${args[0].type_name()}' object is not iterable") }
+            let ks: Vec<Py> = []
+            let vs: Vec<Py> = []
+            for k in all { set_item(mut ks, mut vs, k.clone(), if args.len() > 1 { args[1].clone() } else { .None }) }
+            return .Dict { keys: move ks, values: move vs, attrs: false }
+        },
+        _ => fail Rejected {},
+    }
+    .None
+}
+priv fn set_method(kind: SeqKind, items: [Py], name: str, args: [Py]) -> Py fails { Raised, Rejected } {
+    if kind != .Set && name != "isdisjoint" { fail Rejected {} }
+    match name {
+        "isdisjoint" | "issubset" | "issuperset" => {
+            arity(name, args, 1, 1)?
+            let .Some(all) = items_of(args[0]) else { fail type_error("'${args[0].type_name()}' object is not iterable") }
+            return .Bool(match name { "isdisjoint" => combined(items, .BitAnd, all).is_empty(), "issubset" => is_subset(items, all), _ => is_subset(all, items) })
+        },
+        "union" | "intersection" | "difference" | "symmetric_difference" => {
+            let op: BinaryOp = match name { "union" => .BitOr, "intersection" => .BitAnd, "difference" => .Sub, _ => .BitXor }
+            if op == .BitXor { arity(name, args, 1, 1)? }
+            let out: Vec<Py> = items.to_vec()
+            for a in args {
+                let .Some(all) = items_of(a) else { fail type_error("'${a.type_name()}' object is not iterable") }
+                if op is .BitOr | .BitXor { for i in all { if !is_hashable(i) { fail type_error("unhashable type: '${i.type_name()}'") } } }
+                out = combined(out, op, all)
+            }
+            return .Seq { kind: .Set, items: move out }
+        },
+        "copy" => { arity(name, args, 0, 0)?; return .Seq { kind: .Set, items: items.to_vec() } },
+        "add" | "discard" => { arity(name, args, 1, 1)?; if !is_hashable(args[0]) && !(name == "discard" && args[0] is .Seq { kind: .Set, .. }) { fail type_error("unhashable type: '${args[0].type_name()}'") } },
+        "remove" => { arity(name, args, 1, 1)?; if !is_in(args[0], .Seq { kind: .Set, items: items.to_vec() })? { fail raise("KeyError", repr(args[0], false)?) } },
+        "clear" => arity(name, args, 0, 0)?,
+        _ => fail Rejected {},
+    }
+    .None
+}
+priv fn bytes_method(b: [u8], name: str, args: [Py]) -> Py fails { Raised, Rejected } {
+    match name {
+        "decode" => { arity(name, args, 0, 2)?; .Str(decoded(b, if args.len() > 0 { str_arg(args, 0)? } else { "utf-8" }, if args.len() > 1 { str_arg(args, 1)? } else { "strict" })?) },
+        "hex" => { arity(name, args, 0, 0)?; .Str(std.enc.hex_str(b)) },
+        "startswith" | "endswith" => {
+            arity(name, args, 1, 1)?
+            let .Bytes(part) = args[0] else { fail type_error("$name first arg must be bytes or a tuple of bytes, not ${args[0].type_name()}") }
+            .Bool(if name == "startswith" { latin(b).starts_with(latin(part)) } else { latin(b).ends_with(latin(part)) })
+        },
+        _ => fail Rejected {},
+    }
+}
+priv fn codec(name: str) -> str { std.text.ascii_lower_str(name).replace("_", "-") }
+priv fn encoded(s: str, encoding: str, errors: str) -> Vec<u8> fails { Raised } {
+    let limit: u32 = match codec(encoding) {
+        "utf-8" | "utf8" => return std.bytes.of_str(s),
+        "ascii" | "us-ascii" => 128,
+        "latin-1" | "latin1" | "iso-8859-1" => 256,
+        _ => fail not_ported("the encoding `$encoding`"),
+    }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    for c in s.chars() {
+        let u: u32 = c
+        if u < limit { out.push(u.to_u8()) } else {
+            match errors {
+                "ignore" => {},
+                "replace" => out.push('?'),
+                "strict" => fail raise("UnicodeEncodeError", "'$encoding' codec can't encode character ${ascii(quoted(std.text.from_scalar(u)))} in position $at: ordinal not in range($limit)"),
+                _ => fail not_ported("the error handler `$errors`"),
+            }
+        }
+        at += 1
+    }
+    move out
+}
+priv fn decoded(b: [u8], encoding: str, errors: str) -> str fails { Raised } {
+    match codec(encoding) {
+        "latin-1" | "latin1" | "iso-8859-1" => return latin(b),
+        "utf-8" | "utf8" => {
+            let strict: Option<str> = try std.text.from_utf8_slice(b)
+            if strict is .Some(s) { return s.clone() }
+        },
+        "ascii" | "us-ascii" => if b.find_index({ x => x >= 128 }) is .None { return latin(b) },
+        _ => fail not_ported("the encoding `$encoding`"),
+    }
+    if errors == "strict" { fail raise("UnicodeDecodeError", "'$encoding' codec can't decode byte") }
+    fail not_ported("the error handler `$errors`")
+}
+
+/// The pure methods of Telegram objects; the others make requests.
+priv fn object_method(kind: u32, v: std.json.Value, name: str, args: [Py]) -> Option<Py> fails { Raised } {
+    let class = name_of(kind)
+    if (class == "User" || class == "BotFullInfo") && name is "mention_html" | "mention_markdown" {
+        arity(name, args, 0, 1)?
+        let u = aiogram.types.model_validate<aiogram.types.User>("User", v) catch { e => fail raised_from(e) }
+        let label = opt_str_arg(args, 0)?
+        return .Some(.Str(if name == "mention_html" { u.mention_html(label) } else { u.mention_markdown(label) }))
+    }
+    .None
+}
+
 /// An optional text, where `None` is the default.
 priv fn opt_str_arg(args: [Py], i: u64) -> Option<str> fails { Raised } {
     if i >= args.len() || args[i] is .None { return .None }
@@ -98,6 +335,7 @@ priv fn str_method(s: str, name: str, args: [Py]) -> Py fails { Raised, Rejected
                 arity(name, args, 0, 0)?
                 return .Bool(is_kind(s, name))
             },
+            "isidentifier" => { arity(name, args, 0, 0)?; return .Bool(is_identifier(s)) },
             _ => fail Rejected {},
         }
     }
@@ -175,6 +413,12 @@ priv fn str_method(s: str, name: str, args: [Py]) -> Py fails { Raised, Rejected
             if fill.len() != 1 { fail type_error("The fill character must be exactly one character long") }
             .Str(pad(s, width_arg(args)?, fill[0], name))
         },
+        "encode" => { arity(name, args, 0, 2)?; .Bytes(encoded(s, if args.len() > 0 { str_arg(args, 0)? } else { "utf-8" }, if args.len() > 1 { str_arg(args, 1)? } else { "strict" })?) },
+        "expandtabs" => { arity(name, args, 0, 1)?; .Str(expandtabs(s, int_arg(args, 0)? ?? 8)?) },
+        "format" => .Str(format_text(s, args)?),
+        "format_map" => { arity(name, args, 1, 1)?; .Str(format_text(s, [], args[0])?) },
+        "maketrans" => maketrans(args)?,
+        "translate" => { arity(name, args, 1, 1)?; .Str(translate(s, args[0])?) },
         "join" => {
             arity(name, args, 1, 1)?
             let .Some(items) = items_of(args[0]) else { fail type_error("can only join an iterable") }
@@ -186,6 +430,69 @@ priv fn str_method(s: str, name: str, args: [Py]) -> Py fails { Raised, Rejected
         },
         _ => fail Rejected {},
     }
+}
+
+priv fn expandtabs(s: str, size: i64) -> str fails { Raised } {
+    let out = ""
+    let column: i64 = 0
+    for c in s.chars() {
+        let u: u32 = c
+        if u == 9 {
+            if size > 0 {
+                let n = size - column % size
+                if n > MAX_TEXT.to_i64() { fail raise("MemoryError", "the result is too large") }
+                column += n
+                out.push(" ".repeat(n.to_u64()))
+            }
+            continue
+        }
+        column = if u == 10 || u == 13 { 0 } else { column + 1 }
+        out.push_scalar(u)
+    }
+    move out
+}
+priv fn is_identifier(s: str) -> bool {
+    let chars = chars_of(s)
+    for i in 0..chars.len() { if !(if i == 0 { in_ranges(ID_START, chars[i]) } else { in_ranges(ID_CONTINUE, chars[i]) }) { return false } }
+    !chars.is_empty()
+}
+/// The table of `str.translate`: characters by their numbers.
+priv fn maketrans(args: [Py]) -> Py fails { Raised } {
+    arity("maketrans", args, 1, 3)?
+    let keys: Vec<Py> = []
+    let values: Vec<Py> = []
+    if args.len() == 1 {
+        let .Dict { keys: ks, values: vs, .. } = args[0] else { fail type_error("if you give only one argument to maketrans it must be a dict") }
+        for i in 0..ks.len() {
+            let key: Py = match ks[i] {
+                .Str(k) => { if count_chars(k) != 1 { fail value_error("string keys in translate table must be of length 1") }; .Int(chars_of(k)[0].to_i64()) },
+                .Int(n) => .Int(n),
+                _ => fail type_error("keys in translate table must be strings or integers"),
+            }
+            set_item(mut keys, mut values, move key, vs[i].clone())
+        }
+        return .Dict { keys: move keys, values: move values, attrs: false }
+    }
+    let from = chars_of(str_arg(args, 0)?)
+    let to = chars_of(str_arg(args, 1)?)
+    if from.len() != to.len() { fail value_error("the first two maketrans arguments must have equal length") }
+    for i in 0..from.len() { set_item(mut keys, mut values, .Int(from[i].to_i64()), .Int(to[i].to_i64())) }
+    if args.len() > 2 { for c in chars_of(str_arg(args, 2)?) { set_item(mut keys, mut values, .Int(c.to_i64()), .None) } }
+    .Dict { keys: move keys, values: move values, attrs: false }
+}
+priv fn translate(s: str, table: Py) -> str fails { Raised } {
+    let out = ""
+    for c in chars_of(s) {
+        let found: Option<Py> = match table { .Dict { .. } => match dict_get(table, .Int(c.to_i64())) { .Some(v) => .Some(v.to_owned()), .None => .None }, _ => try item(table, .Int(c.to_i64())) }
+        match found {
+            .None => out.push_scalar(c),
+            .Some(.None) => {},
+            .Some(.Str(t)) => out.push(t),
+            .Some(.Int(n)) => { if n < 0 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff) { fail value_error("character mapping must be in range(0x110000)") }; out.push_scalar(n.to_u32()) },
+            .Some(_) => fail type_error("character mapping must return integer, None or str"),
+        }
+    }
+    move out
 }
 
 priv fn match_method(m: Match, name: str, args: [Py]) -> Py fails { Raised, Rejected } {
@@ -212,6 +519,7 @@ priv fn match_method(m: Match, name: str, args: [Py]) -> Py fails { Raised, Reje
             }
             .Dict { keys: move keys, values: move values, attrs: false }
         },
+        "expand" => { arity(name, args, 1, 1)?; .Str(expand_match(m, str_arg(args, 0)?)?) },
         "start" | "end" | "span" => {
             arity(name, args, 0, 1)?
             let i = if args.len() > 0 { group_of(m, args[0])? } else { 0 }
@@ -220,6 +528,64 @@ priv fn match_method(m: Match, name: str, args: [Py]) -> Py fails { Raised, Reje
         },
         _ => fail Rejected {},
     }
+}
+/// `match.expand`: `\1`, `\g<1>` and `\g<name>` stand for groups, and the escapes of Python for characters.
+priv fn expand_match(m: Match, template: str) -> str fails { Raised } {
+    let out = ""
+    let c = chars_of(template)
+    let i: u64 = 0
+    while i < c.len() {
+        if c[i] != '\\' { out.push_scalar(c[i]); i += 1; continue }
+        if i + 1 == c.len() { fail raise("error", "bad escape (end of pattern)") }
+        let x = c[i + 1]
+        i += 2
+        if x == 'g' {
+            if char_at(c, i) != '<' { fail raise("error", "missing <") }
+            let end = i + 1
+            while end < c.len() && c[end] != '>' { end += 1 }
+            if end == c.len() { fail raise("error", "missing >, unterminated name") }
+            let name = text_of(c.view_of()[i + 1..end])
+            if name == "" { fail raise("error", "missing group name") }
+            i = end + 1
+            let number: Option<i64> = try std.num.parse_i64(name)
+            let group = group_index(m, match number { .Some(n) => .Int(n), .None => .Str(name.clone()) })
+            let .Some(g) = group else { fail raise(if number is .Some(_) { "error" } else { "IndexError" }, if number is .Some(_) { "invalid group reference $name" } else { "unknown group name ${quoted(name)}" }) }
+            out.push(m.group(g) ?? "")
+        } else if x >= '0' && x <= '9' {
+            // `\0` and three octal digits are a character.
+            let digits = std.text.from_scalar(x)
+            if x == '0' {
+                while digits.len() < 3 && char_at(c, i) >= '0' && char_at(c, i) <= '7' { digits.push_scalar(c[i]); i += 1 }
+                out.push_scalar(octal(digits))
+                continue
+            }
+            if char_at(c, i) >= '0' && char_at(c, i) <= '9' {
+                digits.push_scalar(c[i])
+                i += 1
+                if x <= '7' && digits.byte(1) <= '7' && char_at(c, i) >= '0' && char_at(c, i) <= '7' {
+                    digits.push_scalar(c[i])
+                    i += 1
+                    let code = octal(digits)
+                    if code > 255 { fail raise("error", "octal escape value \\$digits outside of range 0-0o377") }
+                    out.push_scalar(code)
+                    continue
+                }
+            }
+            let .Some(g) = group_index(m, .Int(std.num.parse_i64(digits) ?? 0)) else { fail raise("error", "invalid group reference $digits") }
+            out.push(m.group(g) ?? "")
+        } else {
+            match x {
+                'a' => out.push("\u{7}"), 'b' => out.push("\u{8}"), 'f' => out.push("\u{c}"), 'n' => out.push("\n"), 'r' => out.push("\r"), 't' => out.push("\t"), 'v' => out.push("\u{b}"), '\\' => out.push("\\"),
+                _ => if x < 128 && std.text.is_ascii_alnum(x.to_u8()) { fail raise("error", "bad escape \\${std.text.from_scalar(x)}") } else { out.push("\\"); out.push_scalar(x) },
+            }
+        }
+    }
+    move out
+}
+priv fn octal(digits: str) -> u32 {
+    let n: u32 = 0
+    for i in 0..digits.len() { n = n * 8 + (digits.byte(i) - '0').to_u32() }
+    n
 }
 priv fn or_default(move v: Py, args: [Py]) -> Py { if v is .None && args.len() > 0 { args[0].clone() } else { move v } }
 priv fn group_of(m: Match, key: Py) -> u64 fails { Raised } {

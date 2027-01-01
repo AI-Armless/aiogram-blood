@@ -19,12 +19,12 @@ test "an open answer can be changed, a sent one can't" {
 
     let sent = aiogram.utils.callback_answer.CallbackAnswer.new(true)
     assert sent.to_text() == "CallbackAnswer(answered=True, disabled=False)"
-    assert (try sent.set_disabled(true)) is .Err(.Misuse { message }) && message == "Can't change disabled state after answer"
+    assert (try sent.set_disabled(true)) is .Err(.Raised { class: "CallbackAnswerException", message, .. }) && message == "Can\'t change disabled state after answer"
     assert (try sent.disable()) is .Err(_)
-    assert (try sent.set_text(.None)) is .Err(.Misuse { message }) && message == "Can't change text after answer"
-    assert (try sent.set_show_alert(.None)) is .Err(.Misuse { message }) && message == "Can't change show_alert after answer"
-    assert (try sent.set_url(.None)) is .Err(.Misuse { message }) && message == "Can't change url after answer"
-    assert (try sent.set_cache_time(.None)) is .Err(.Misuse { message }) && message == "Can't change cache_time after answer"
+    assert (try sent.set_text(.None)) is .Err(.Raised { class: "CallbackAnswerException", message, .. }) && message == "Can\'t change text after answer"
+    assert (try sent.set_show_alert(.None)) is .Err(.Raised { class: "CallbackAnswerException", message, .. }) && message == "Can\'t change show_alert after answer"
+    assert (try sent.set_url(.None)) is .Err(.Raised { class: "CallbackAnswerException", message, .. }) && message == "Can\'t change url after answer"
+    assert (try sent.set_cache_time(.None)) is .Err(.Raised { class: "CallbackAnswerException", message, .. }) && message == "Can\'t change cache_time after answer"
 }
 
 priv fn full() -> aiogram.utils.callback_answer.CallbackAnswerMiddleware {
@@ -103,7 +103,7 @@ test "a handler changes its answer, unless it is sent" {
         assert all[1].target == "aiogram.middlewares" && all[1].msg == "Answer to callback query id=7"
         assert aiogram.engine_tests.said() == "handler\nanswerCallbackQuery callback_query_id=7 text=Saved show_alert=true url=https://example.com cache_time=5"
         let early = query(r#"{"pre":true}"#)?
-        assert around(full(), mut early, .Some("Saved"))? is .Failed(.Misuse { message }) && message == "Can't change text after answer"
+        assert around(full(), mut early, .Some("Saved"))? is .Failed(.Raised { class: "CallbackAnswerException", message, .. }) && message == "Can\'t change text after answer"
         assert (try early.edit_callback_answer() { mut a => a.set_text(.None)? }) is .Err(.Misuse { message }) && message.contains("no CallbackAnswerMiddleware")
     }
 }

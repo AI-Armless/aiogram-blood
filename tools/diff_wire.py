@@ -6,7 +6,7 @@ from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
-from aiogram.exceptions import TelegramAPIError
+from aiogram.methods import SendMessage
 from aiogram.types import BufferedInputFile, FSInputFile, InputMediaPhoto, URLInputFile
 H = os.path.dirname(os.path.abspath(__file__)); EXE = os.path.join(H, "..", "target", "wire")
 LOG = []; MSG = {"message_id": 1, "date": 1, "chat": {"id": 1, "type": "private"}}
@@ -14,7 +14,8 @@ JPG = bytes(range(256)) * 700
 
 async def api(req):
     m = req.match_info["method"]; form = []
-    if m == "getMe": await asyncio.sleep(2)
+    if m == "getMe":  # never logged: whether the server sees the client hang up depends on timing
+        await asyncio.sleep(2); return web.json_response({})
     if req.content_type == "multipart/form-data":
         post = await req.post()
         for k, v in post.items():
@@ -42,13 +43,13 @@ async def python(base, path):
         await bot.send_document("@c", FSInputFile(path), caption="<b>q</b>")
         await bot.send_media_group(7, [InputMediaPhoto(media=BufferedInputFile(bytes([0, 255, 13, 10, 45, 45, 7]), 'a "b".bin'), caption="one"),
             InputMediaPhoto(media=URLInputFile(f"{base}/some.jpg", filename="u.jpg")), InputMediaPhoto(media="file_id")])
+        await bot(SendMessage(chat_id=8, text="new", new_field={"a": [1, 2]}, other="x"))
         out.append(f"downloaded {len((await bot.download('FILEID')).read())}")
-        try: await bot.send_message(403, "no")
-        except TelegramAPIError as e: out.append(str(e))
-        try: await bot.download_file("missing")
-        except Exception as e: out.append(type(e).__name__)
-        try: await bot.get_me(request_timeout=0.3)
-        except TelegramAPIError as e: out.append(str(e))
+        tell = lambda e: out.append(f"{type(e).__name__}: {e}")
+        for call in (lambda: bot.send_message(403, "no"), lambda: bot.download_file("missing"), lambda: bot.get_me(request_timeout=0.3),
+                     lambda: bot.send_document(1, FSInputFile("/nowhere/x")), lambda: bot.send_document(1, URLInputFile(f"{base}/missing", filename="u.jpg"))):
+            try: await call()
+            except Exception as e: tell(e)
     return out
 
 class Proxy:
@@ -93,7 +94,12 @@ async def main():
     with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as f: f.write(os.urandom(300_000) + b"\r\n--x")
     LOG.clear(); a = await python(f"http://127.0.0.1:{n}", f.name); want = list(LOG)
     LOG.clear(); code, b = await port(f"http://127.0.0.1:{n}", f.name); got = list(LOG)
+    if os.environ.get("BREAK"): b[-1] += "!"
     print("python:", a); print("blood: ", b, "exit", code)
+    # Behind these words Python shows objects of aiohttp, and the port the reason.
+    cut = lambda x: re.sub(r"(Can not write request body for \S+?/sendDocument|into the underlying connection).*", r"\1", x)
+    a, b = list(map(cut, a)), list(map(cut, b))
+    print(f"{sum(x == y for x, y in zip(a, b))} of {max(len(a), len(b))} results equal")
     bad = [(i, w, g) for i, (w, g) in enumerate(zip(want, got)) if w != g]
     print(f"{len(want)} requests by Python, {len(got)} by the port, {len(bad)} differ")
     for i, w, g in bad[:4]: print(i, str(w)[:700]); print(" ", str(g)[:700])
@@ -103,5 +109,6 @@ async def main():
             s = await asyncio.start_server(pr.handle, "127.0.0.1", 0); urls.append(u.format("127.0.0.1:%d" % s.sockets[0].getsockname()[1]))
         LOG.clear(); code, b = await port(f"http://bot.api.test:{n}", f.name, ",".join(urls)); same = sum(g[1:] == w[1:] for w, g in zip(want, LOG))
         print(f"proxy {name}: exit {code}, {same}/{len(want)} requests equal, seen {[p.seen[0] if p.seen else None for p in proxies]}", "" if same == len(want) else b)
+        if same != len(want): print("  python:", [w[1] for w in want]); print("  blood: ", [g[1] for g in LOG])
     await run.cleanup(); os.unlink(f.name)
 asyncio.run(main())

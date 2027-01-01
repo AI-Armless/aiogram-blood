@@ -42,7 +42,7 @@ pub fn binary(a: Py, op: BinaryOp, b: Py) -> Py fails { Raised } {
     }
     match (a, b) {
         (.Str(x), .Str(y)) if op == .Add => return .Str("$x$y"),
-        (.Str(_), _) if op == .Mod => fail not_ported("formatting with %"),
+        (.Str(x), _) if op == .Mod => return .Str(percent(x, b)?),
         (.Str(x), .Int(_) | .Bool(_)) if op == .Mul => return .Str(x.repeat(times(b, x.len())?)),
         (.Int(_) | .Bool(_), .Str(y)) if op == .Mul => return .Str(y.repeat(times(a, y.len())?)),
         (.Seq { kind: k1, items: x }, .Seq { kind: k2, items: y }) => {
@@ -73,8 +73,16 @@ pub fn binary(a: Py, op: BinaryOp, b: Py) -> Py fails { Raised } {
             .Mod => { if y == 0 { fail raise("ZeroDivisionError", "integer modulo by zero") }; return .Delta(std.i64.rem_floor(x, y)) },
             _ => {},
         },
-        (.Delta(_), _) | (_, .Delta(_)) if op == .Mul || op == .TrueDiv || op == .FloorDiv => {
-            if num_of(a) is .Some(_) || num_of(b) is .Some(_) { fail not_ported("multiplying and dividing a timedelta by a number") }
+        (.Delta(x), _) if op is .Mul | .TrueDiv | .FloorDiv => if num_of(b) is .Some(n) && !(n is .F(_) && op == .FloorDiv) { return .Delta(scaled(x, op, n)?) },
+        (_, .Delta(y)) if op == .Mul => if num_of(a) is .Some(n) { return .Delta(scaled(y, op, n)?) },
+        (.Date(x), .Delta(y)) if op == .Add => return .Date(x + std.i64.div_floor(y, DAY)),
+        (.Delta(x), .Date(y)) if op == .Add => return .Date(y + std.i64.div_floor(x, DAY)),
+        (.Date(x), .Delta(y)) if op == .Sub => return .Date(x - std.i64.div_floor(y, DAY)),
+        (.Date(x), .Date(y)) if op == .Sub => return .Delta((x - y) * DAY),
+        (.Bytes(x), .Bytes(y)) if op == .Add => {
+            let out = x.clone()
+            out.append_copy(y)
+            return .Bytes(move out)
         },
         _ => {},
     }
@@ -118,6 +126,32 @@ priv fn set_item(mut keys: Vec<Py>, mut values: Vec<Py>, move key: Py, move valu
     }
     keys.push(move key)
     values.push(move value)
+}
+/// A timedelta times or divided by a number, rounded half to even.
+priv fn scaled(us: i64, op: BinaryOp, by: Num) -> i64 fails { Raised } {
+    // The number as a fraction.
+    let (top, bottom) = match by {
+        .I(n) => (std.bigint.BigInt.from_i64(n), std.bigint.BigInt.one()),
+        .F(x) => {
+            if std.f64.is_nan(x) { fail raise("ValueError", "cannot convert NaN to integer ratio") }
+            if std.f64.is_infinite(x) { fail raise("OverflowError", "cannot convert Infinity to integer ratio") }
+            let (mantissa, exponent) = parts_of(x)
+            let m = std.bigint.BigInt.from_u64(mantissa)
+            let signed = if x < 0.0 { m.neg() } else { m.clone() }
+            if exponent >= 0 { (signed.shl(exponent.to_u64()), std.bigint.BigInt.one()) } else { (move signed, std.bigint.BigInt.one().shl((0 - exponent).to_u64())) }
+        },
+    }
+    let whole = std.bigint.BigInt.from_i64(us)
+    let (n, d) = if op == .Mul { (whole.mul(top), move bottom) } else { (whole.mul(bottom), move top) }
+    if d.is_zero() { fail raise("ZeroDivisionError", if op == .FloorDiv { "integer division or modulo by zero" } else { "division by zero" }) }
+    let negative = n.is_neg() != d.is_neg()
+    let (q, r) = n.abs().div_rem(d.abs()) catch { _ => fail raise("ZeroDivisionError", "division by zero") }
+    let twice = r.shl(1).sub(d.abs())
+    let odd = !q.bit_and(std.bigint.BigInt.one()).is_zero()
+    let up = if op == .FloorDiv { negative && !r.is_zero() } else { twice.is_pos() || (twice.is_zero() && odd) }
+    let size = if up { q.add(std.bigint.BigInt.one()) } else { move q }
+    let out = (if negative { size.neg() } else { move size }).to_i64_checked() catch { _ => fail raise("OverflowError", "days out of range; must have magnitude <= 999999999") }
+    out
 }
 priv fn add_us(a: i64, b: i64) -> i64 fails { Raised } { std.i64.checked_add(a, b) catch { _ => fail raise("OverflowError", "date value out of range") } }
 priv fn as_float(n: Num) -> f64 { match n { .I(i) => i.to_f64(), .F(f) => f } }
@@ -344,6 +378,7 @@ priv fn length(p: Py) -> i64 fails { Raised } {
         .Str(s) => count_chars(s).to_i64(),
         .Seq { kind, items } if kind != .Iter => items.len().to_i64(),
         .Dict { keys, .. } => keys.len().to_i64(),
+        .Bytes(b) => b.len().to_i64(),
         _ => fail type_error("object of type '${p.type_name()}' has no len()"),
     }
 }
@@ -356,6 +391,7 @@ priv fn item(p: Py, key: Py) -> Py fails { Rejected } {
             .Str(slice_chars(s, i, i + 1))
         },
         .Seq { kind, items } if kind == .List || kind == .Tuple => items[index_in(items.len(), key)?].clone(),
+        .Bytes(b) => .Int(b[index_in(b.len(), key)?].to_i64()),
         .Dict { .. } => {
             if !is_hashable(key) { fail Rejected {} }
             match dict_get(p, key) { .Some(v) => v.to_owned(), .None => fail Rejected {} }
@@ -385,6 +421,7 @@ priv fn slice(p: Py, start: Option<i64>, stop: Option<i64>, step: Option<i64>) -
     let n: i64 = match p {
         .Str(s) => count_chars(s).to_i64(),
         .Seq { kind, items } if kind == .List || kind == .Tuple => items.len().to_i64(),
+        .Bytes(b) => b.len().to_i64(),
         _ => fail Rejected {},
     }
     let by = step ?? 1
@@ -410,6 +447,7 @@ priv fn slice(p: Py, start: Option<i64>, stop: Option<i64>, step: Option<i64>) -
             .Str(move out)
         },
         .Seq { kind, items } => .Seq { kind, items: [items[k].clone() for k in picked] },
+        .Bytes(b) => .Bytes([b[k] for k in picked]),
         _ => fail Rejected {},
     }
 }

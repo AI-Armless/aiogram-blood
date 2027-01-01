@@ -45,8 +45,8 @@ priv fn decode_bytes(payload: str) -> Vec<u8> fails { aiogram.Error } {
             _ => { quad = 0; out.push((left << 6) | v); left = 0 },
         }
     }
-    if quad == 1 { fail .Raised { class: "binascii.Error", message: "Invalid base64-encoded string: number of data characters ($letters) cannot be 1 more than a multiple of 4", bases: ["ValueError"] } }
+    if quad == 1 { fail .Raised { class: "Error", message: "Invalid base64-encoded string: number of data characters ($letters) cannot be 1 more than a multiple of 4", bases: ["binascii.Error", "ValueError"] } }
     // Letters after a padding go on as if it weren't there; only the last one counts.
-    if quad != 0 && quad + pads < 4 { fail .Raised { class: "binascii.Error", message: "Incorrect padding", bases: ["ValueError"] } }
+    if quad != 0 && quad + pads < 4 { fail .Raised { class: "Error", message: "Incorrect padding", bases: ["binascii.Error", "ValueError"] } }
     move out
 }

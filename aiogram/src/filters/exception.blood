@@ -21,17 +21,8 @@ pub fn exception_type(class: str) -> aiogram.Filter { .ExceptionType(ExceptionTy
 /// Python class of the error, then all classes it inherits from.
 pub fn class_names(e: aiogram.Error) -> Vec<str> {
     let out: Vec<str> = []
-    match e {
-        .Api(a) => add_class(mut out, a.kind.class_name()),
-        .Decode { .. } => add_class(mut out, "ClientDecodeError"),
-        .Token { .. } => add_class(mut out, "TokenValidationError"),
-        .File { .. } => add_class(mut out, "OSError"),
-        .Misuse { .. } => add_class(mut out, "AssertionError"),
-        .Raised { class, bases, .. } => {
-            add_class(mut out, class)
-            for b in bases { add_class(mut out, b) }
-        },
-    }
+    add_class(mut out, e.class_name())
+    if e is .Raised { bases, .. } { for b in bases { add_class(mut out, b) } }
     if !out.contains("Exception") { out.push("Exception") }
     move out
 }
@@ -88,4 +79,4 @@ priv fn match_start(matcher: Result<aiogram.magic.Matcher, str>, text: str) -> O
     }
 }
 /// `.ExceptionMessage` filter for a pattern.
-pub fn exception_message(pattern: str) -> aiogram.Filter { .ExceptionMessage(ExceptionMessageFilter.new(pattern)) }
+pub fn exception_message(pattern: str, flags: aiogram.magic.RegexFlags = aiogram.magic.RegexFlags {}) -> aiogram.Filter { .ExceptionMessage(ExceptionMessageFilter.new(pattern, flags)) }

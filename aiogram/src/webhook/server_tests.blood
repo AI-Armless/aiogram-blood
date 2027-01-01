@@ -86,7 +86,7 @@ test "and has files in it" {
         assert shown(http.call(.Post, "/webhook", "", "{}")).contains("name=\"file0\"; filename=\"a.txt\"\r\n\r\nfrom disk\r\n--B--")
         std.sys.Fs.remove("/dir/a.txt")?
         assert http.call(.Post, "/webhook", "", "{}").status == 500
-        assert said().contains("Error handling request: OSError: /dir/a.txt")
+        assert said().contains("Error handling request: FileNotFoundError: [Errno 2] No such file or directory: '/dir/a.txt'")
     }
 }
 

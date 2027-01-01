@@ -309,13 +309,14 @@ pub fn Scene.as_router(s: Scene, name: str = "") -> aiogram.Router fails { aiogr
     let used: Vec<str> = []
     for i in 0..handlers.len() {
         let h = handlers[i]
-        let known = on_observer(mut r, h.event_type, { mut o => o.register(handler_name(config.state, i, h.handler), h.filters.clone(), h.flags.clone()) })
-        if !known { fail .Raised { class: "AttributeError", message: "'OnMarker' object has no attribute '${h.event_type}'" } }
+        // `on` has a marker for every event of Telegram, but not for errors.
+        if h.event_type == "error" || !aiogram.event_types().contains(h.event_type) { fail .Raised { class: "AttributeError", message: "'OnMarker' object has no attribute '${h.event_type}'" } }
+        r.observe(h.event_type) { mut o => o.register(handler_name(config.state, i, h.handler), h.filters.clone(), h.flags.clone()) }
         if !used.contains(h.event_type) { used.push(h.event_type.clone()) }
     }
     for event_type in used {
         if config.callback_query_without_state == .Some(true) && event_type == "callback_query" { continue }
-        let _ = on_observer(mut r, event_type, { mut o => o.filter(.Custom("$STATE${state}")) })
+        r.observe(event_type) { mut o => o.filter(.Custom("$STATE${state}")) }
     }
     move r
 }
@@ -324,69 +325,9 @@ priv const STATE: str = "scene state "
 /// What a handler of a scene is registered as. The scene's state tells scenes apart.
 priv fn handler_name(state: Option<str>, i: u64, handler: str) -> str { "scene ${repr_state(state)} #$i $handler" }
 
-/// Runs `f` on an observer that scenes can use, and returns whether there is such a one: every
-/// event of Telegram, but not `error`.
-priv fn on_observer(mut r: aiogram.Router, event_type: str, f: (mut aiogram.Observer) -> ()) -> bool {
-    match event_type {
-        "message" => f(mut r.message),
-        "edited_message" => f(mut r.edited_message),
-        "channel_post" => f(mut r.channel_post),
-        "edited_channel_post" => f(mut r.edited_channel_post),
-        "inline_query" => f(mut r.inline_query),
-        "chosen_inline_result" => f(mut r.chosen_inline_result),
-        "callback_query" => f(mut r.callback_query),
-        "shipping_query" => f(mut r.shipping_query),
-        "pre_checkout_query" => f(mut r.pre_checkout_query),
-        "poll" => f(mut r.poll),
-        "poll_answer" => f(mut r.poll_answer),
-        "my_chat_member" => f(mut r.my_chat_member),
-        "chat_member" => f(mut r.chat_member),
-        "chat_join_request" => f(mut r.chat_join_request),
-        "message_reaction" => f(mut r.message_reaction),
-        "message_reaction_count" => f(mut r.message_reaction_count),
-        "chat_boost" => f(mut r.chat_boost),
-        "removed_chat_boost" => f(mut r.removed_chat_boost),
-        "deleted_business_messages" => f(mut r.deleted_business_messages),
-        "business_connection" => f(mut r.business_connection),
-        "edited_business_message" => f(mut r.edited_business_message),
-        "business_message" => f(mut r.business_message),
-        "purchased_paid_media" => f(mut r.purchased_paid_media),
-        "guest_message" => f(mut r.guest_message),
-        "managed_bot" => f(mut r.managed_bot),
-        "subscription" => f(mut r.subscription),
-        "stopped_message_generation" => f(mut r.stopped_message_generation),
-        "widget_query" => f(mut r.widget_query),
-        "shared_widget_query" => f(mut r.shared_widget_query),
-        _ => return false,
-    }
-    true
-}
-
 priv fn repr_state(state: Option<str>) -> str { match state { .Some(s) => python_repr(s), .None => "None" } }
 /// `repr(s)` of Python: quotes, backslashes and control characters are escaped.
-pub fn python_repr(s: str) -> str {
-    let quote = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
-    let out = quote.clone()
-    for c in s.chars() {
-        let code: u32 = c
-        match code {
-            92 => out.push("\\\\"),
-            39 => out.push(if quote == "'" { "\\'" } else { "'" }),
-            10 => out.push("\\n"),
-            13 => out.push("\\r"),
-            9 => out.push("\\t"),
-            _ => if code < 32 || (code >= 127 && code < 161) || code == 173 {
-                out.push("\\x")
-                out.push_byte(std.enc.hex_digit_lower((code >> 4).to_u64()))
-                out.push_byte(std.enc.hex_digit_lower((code & 15).to_u64()))
-            } else {
-                std.text.push_char(mut out, c)
-            },
-        }
-    }
-    out.push(quote)
-    move out
-}
+pub fn python_repr(s: str) -> str { aiogram.utils.pyrepr.text(s) }
 
 priv struct Registered { priv config: SceneConfig, priv handlers: Vec<SceneHandler>, priv router: Option<aiogram.Router> }
 

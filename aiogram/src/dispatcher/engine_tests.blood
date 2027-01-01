@@ -9,6 +9,9 @@ pub layer App.Named(move tree: aiogram.Router): aiogram.App needs { std.Log, std
         match first_part(name) {
             "skip" => .Skip,
             "cancel" => .Cancel,
+            "skipping" => { fail aiogram.skip() },
+            "cancelling" => { fail aiogram.cancel("enough") },
+            "own" => .Value(.Str(ctx.event_as<str>()?)),
             "reject" => .Rejected,
             "unhandled" => .Unhandled,
             "boom" => { fail .Raised { class: "RuntimeError", message: "KABOOM" } },
@@ -25,6 +28,7 @@ pub layer App.Named(move tree: aiogram.Router): aiogram.App needs { std.Log, std
         match first_part(name) {
             "fail" => false,
             "boom" => { fail .Raised { class: "RuntimeError", message: "filter KABOOM" } },
+            "skipping" => { fail aiogram.skip() },
             "add" => { ctx.put(name[4..name.len()].clone(), name); true },
             _ => true,
         }
@@ -58,6 +62,59 @@ pub fn said() -> str needs { std.sim.Log } {
     for r in std.sim.Log.drain() { if r.target == "test" { all.push(r.msg.clone()) } }
     std.text.join(all, "\n")
 }
+// Ported from tests/test_dispatcher/test_event/test_telegram.py (skip) and the semantics of Python's `raise`.
+test "skipping and cancelling work from anywhere" {
+    let r = aiogram.Router.new("root")
+    r.message.register("skipping.1")
+    r.message.register("second", [.Custom("skipping.2")])
+    r.message.register("third")
+    provide { Quiet, App.Named(r.clone()) } {
+        // The handler's exception is for the next handler; the filter's one leaves the observer.
+        let ctx = message_context()?
+        let result = r.propagate_event("message", [], mut ctx)
+        assert result.is_skip() && !result.is_cancel() && result is .Failed(e) && e.to_text() == "Event skipped"
+        assert said() == "skipping.1() in root\ncheck skipping.2()"
+    }
+    r.message.handlers.truncate(1)
+    r.message.register("cancelling.1")
+    r.message.register("never")
+    provide { Quiet, App.Named(r.clone()) } {
+        let ctx = message_context()?
+        let result = r.propagate_event("message", [], mut ctx)
+        assert result.is_cancel() && !result.is_skip() && result is .Failed(e) && e.is_a("Exception") && e.class_name() == "CancelHandler"
+        assert said() == "skipping.1() in root\ncancelling.1() in root"
+    }
+    assert aiogram.Outcome.Skip.is_skip() && aiogram.Outcome.Cancel.is_cancel() && !aiogram.Outcome.Done.is_skip()
+    assert aiogram.Outcome.Failed(aiogram.raised("MySkip", "", ["SkipHandler"])).is_skip()
+}
+
+// Ported from tests/test_dispatcher/test_router.py (test_custom_evenv_nested_router).
+test "events of one's own" {
+    let r3 = aiogram.Router.new("3")
+    r3.observe("custom-event") { mut o => o.register("own.1") }
+    let r1 = aiogram.Router.new("1")
+    let r2 = aiogram.Router.new("2")
+    r1.include_router(r2.clone())
+    r1.include_router(r3.clone())
+    provide { Quiet, App.Named(r1.clone()) } {
+        let ctx = message_context()?
+        assert r1.propagate_custom_event("custom-event", .Str("x"), mut ctx) is .Value(.Str(s)) && s == "x"
+        assert r2.propagate_custom_event("custom-event", .Str("x"), mut ctx) is .Unhandled
+        assert r3.propagate_custom_event("custom-event", .Str("y"), mut ctx) is .Value(.Str(s)) && s == "y"
+        assert r3.propagate_custom_event("custom-event", .Null, mut ctx) is .Failed(.Raised { class: "ValidationError", .. })
+        // Nothing of it stays, and a filter sees the event as it is.
+        assert ctx.event_type == "message" && ctx.raw.get_view("custom-event") is .None && ctx.message()?.message_id == 1
+        r2.observe("custom-event") { mut o =>
+            o.register("no", [.Magic(aiogram.magic.F.path("id").eq(1i64))])
+            o.register("yes", [.Magic(aiogram.magic.F.path("id").eq(2i64))])
+        }
+        let _ = said()
+        assert r2.propagate_custom_event("custom-event", std.json.Value.parse("{\"id\":2}")?, mut ctx) is .Done && said() == "yes() in 2"
+    }
+    r1.observe("message") { mut o => o.register("x") }
+    assert r1.message.handlers.len() == 1 && r1.resolve_used_update_types() == ["custom-event", "message"]
+}
+
 pub layer Quiet = { std.sys.Clock.Fixed, std.Log.Sim, aiogram.client.Session.Offline }
 
 pub fn message_update(text: str) -> aiogram.types.Update fails { std.json.Bad } {

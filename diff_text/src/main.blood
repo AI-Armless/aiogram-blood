@@ -17,12 +17,13 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.sys
                 run(bot, job.op, std.json.encode(job.arg))?
             } catch {
                 std.json.Bad { at, field, expected, found } => "?bad at $at ${field ?? ""}: expected $expected, found $found",
-                aiogram.Error.Misuse { message } => "!$message",
-                aiogram.Error.Token { message } => "!$message",
-                aiogram.Error.File { path, message } => "!$path: $message",
-                aiogram.Error.Decode { message, original, .. } => "!$message: $original",
-                aiogram.Error.Api(_) => "?api",
-                aiogram.Error.Raised { class, message, .. } => "!$class: $message",
+                // The failures of the operations are all `aiogram.Error`.
+                aiogram.Error.Api(a) => told(.Api(a.clone())),
+                aiogram.Error.Decode { message, original, data } => told(.Decode { message: message.clone(), original: original.clone(), data: data.clone() }),
+                aiogram.Error.Token { message } => told(.Token { message: message.clone() }),
+                aiogram.Error.File { path, message, class } => told(.File { path: path.clone(), message: message.clone(), class: class.clone() }),
+                aiogram.Error.Misuse { message } => told(.Misuse { message: message.clone() }),
+                aiogram.Error.Raised { class, message, bases, .. } => told(.Raised { class: class.clone(), message: message.clone(), bases: bases.clone() }),
             }
             out.push_str(std.json.encode(answer))
             out.push_byte('\n')
@@ -80,7 +81,9 @@ fn rendered(t: aiogram.utils.formatting.Text) -> str {
     let md = show(try t.as_markdown())
     std.json.encode(((text, entities), (html, md), (t.as_pretty_string(), t.as_pretty_string(true)), t.len()))
 }
-fn show(r: Result<str, aiogram.Error>) -> str { match r { .Ok(s) => s.clone(), .Err(e) => "!${e.to_text()}" } }
+/// An exception as the driver writes it: class and text.
+fn told(e: aiogram.Error) -> str { "!${e.class_name()}: ${e.to_text()}" }
+fn show(r: Result<str, aiogram.Error>) -> str { match r { .Ok(s) => s.clone(), .Err(e) => told(e) } }
 
 fn node(v: std.json.Value) -> aiogram.utils.formatting.Node fails { std.json.Bad, aiogram.Error } {
     if v.as_str() is .Some(s) { return .Str(s.clone()) }
@@ -127,7 +130,7 @@ fn tree(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
     let a = std.json.decode<Steps>(arg)?
     let t = element(a.tree)?
     let out: Vec<str> = [rendered(t)]
-    for s in a.slices { out.push(match try t.slice(s.0, s.1) { .Ok(x) => rendered(x), .Err(e) => "!${e.to_text()}" }) }
+    for s in a.slices { out.push(match try t.slice(s.0, s.1) { .Ok(x) => rendered(x), .Err(e) => told(e) }) }
     for other in a.add {
         t = aiogram.utils.formatting.Text.add(move t, node(other)?)?
         out.push(rendered(t))
@@ -157,8 +160,11 @@ fn lists(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
     })
 }
 
+@derive(aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "press")
+struct Press { n: i64, what: str }
 @derive(std.Json)
-struct Step { op: str, n: i64 = 0, width: Option<i64> = .None, sizes: Vec<i64> = [], repeat: bool = false, rows: Vec<Vec<str>> = [] }
+struct Step { op: str, n: i64 = 0, what: str = "", width: Option<i64> = .None, sizes: Vec<i64> = [], repeat: bool = false, rows: Vec<Vec<str>> = [] }
 @derive(std.Json)
 struct Keyboard { inline: bool, from: std.json.Value, steps: Vec<Step>, options: std.json.Value }
 fn keyboard(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
@@ -172,13 +178,14 @@ fn keyboard(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
                 match s.op {
                     "add" => b.add(inline_buttons(s.n, mut made)),
                     "button" => b.button(text: "b$made", callback_data: .Some("c")),
+                    "typed" => b.callback_button(Press { n: s.n, what: s.what.clone() }, text: "b$made")?,
                     "row" => b.row(inline_buttons(s.n, mut made), s.width)?,
                     "adjust" => b.adjust(s.sizes, s.repeat)?,
                     "attach" => b.attach(aiogram.utils.keyboard.InlineKeyboardBuilder.with_rows([[ aiogram.types.InlineKeyboardButton { text: t.clone() } for t in r ] for r in s.rows])?),
                     _ => { b = b.duplicate()? },
                 }
                 "ok"
-            } catch { e => e.to_text() }
+            } catch { e => told(e) }
             log.push(move r)
         }
         let o = std.json.decode<aiogram.types.InlineKeyboardMarkup>(std.json.encode(a.options))?
@@ -196,7 +203,7 @@ fn keyboard(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
                 _ => { b = b.duplicate()? },
             }
             "ok"
-        } catch { e => e.to_text() }
+        } catch { e => told(e) }
         log.push(move r)
     }
     let o = std.json.decode<aiogram.types.ReplyKeyboardMarkup>(std.json.encode(a.options))?
@@ -297,7 +304,7 @@ fn widget(arg: str) -> str needs { crypto.Crypto } fails { std.json.Bad, aiogram
 fn plural(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
     let a = std.json.decode<(str, Vec<i64>)>(arg)?
     let p = aiogram.utils.i18n.Plural.parse(a.0)?
-    std.json.encode([ (match try p.form(n) { .Ok(x) => "$x", .Err(e) => "!${e.to_text()}" }) for n in a.1 ])
+    std.json.encode([ (match try p.form(n) { .Ok(x) => "$x", .Err(e) => told(e) }) for n in a.1 ])
 }
 @derive(std.Json)
 struct Mo { path: str, domain: str = "messages", ask: Vec<(str, Option<str>, i64, Option<str>)>, context: Vec<((str, str), (str, i64, str))> = [] }

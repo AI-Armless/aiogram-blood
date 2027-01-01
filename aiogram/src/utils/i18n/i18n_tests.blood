@@ -59,7 +59,7 @@ test "a locale that isn't compiled is an error" {
         std.sys.Fs.make_dir_all("/l/uk/LC_MESSAGES")?
         std.sys.write_text("/l/uk/LC_MESSAGES/messages.po", "")?
         assert (try I18n.load("/l")) is .Err(e) && e.to_text().contains("Found locale 'uk' but this language is not compiled!")
-        assert (try I18n.load("/nowhere")) is .Err(.File { .. })
+        assert (try I18n.load("/nowhere")) is .Err(.File { class: "FileNotFoundError", message, .. }) && message == "[Errno 2] No such file or directory: '/nowhere'"
     }
 }
 test "current_locale and use_locale" {
@@ -240,18 +240,20 @@ test "catalogues have plural forms and contexts" {
     assert t.gettext("apple") == "яблоко" && t.gettext("none") == "none" && t.pgettext("menu", "none") == "none" && t.npgettext("x", "file", "files", 3) == "files"
     assert t.info.get_view("language") is .Some(l) && l == "ru"
 }
-priv fn refused(bytes: [u8]) -> str { match try Translations.parse(bytes, "x.mo") { .Ok(_) => "", .Err(e) => e.to_text() } }
+priv fn refused(bytes: [u8]) -> str { match try Translations.parse(bytes, "x.mo") { .Ok(_) => "", .Err(e) => "${e.class_name()}: ${e.to_text()}" } }
 test "broken catalogues are refused" {
     let good = mo_file([("a", "b")])
     let magic = good.clone()
     magic[0] = 1
     let version = good.clone()
     version[6] = 2
-    assert refused([1, 2]) == "x.mo: File is corrupt" && refused(magic) == "x.mo: Bad magic number" && refused(version) == "x.mo: Bad version number 2"
-    assert refused(good[..good.len() - 5]) == "x.mo: File is corrupt" && refused(good) == ""
-    assert refused(mo_file([("", "Content-Type: text/plain; charset=klingon\n")])) == "x.mo: unknown encoding: klingon"
-    assert refused(mo_file([("", "Plural-Forms: nplurals=1; plural=x;\n")])) == "x.mo: invalid token in plural form: x"
-    assert refused(mo_file([("é", "b")])) == "x.mo: 'ascii' codec can't decode byte in position 0: ordinal not in range(128)"
+    assert refused([1, 2]) == "error: unpack requires a buffer of 4 bytes" && refused(good[..10]) == "error: unpack requires a buffer of 16 bytes"
+    assert refused(good[..30]) == "error: unpack requires a buffer of 8 bytes"
+    assert refused(magic) == "OSError: [Errno 0] Bad magic number: 'x.mo'" && refused(version) == "OSError: [Errno 0] Bad version number 2: 'x.mo'"
+    assert refused(good[..good.len() - 5]) == "OSError: [Errno 0] File is corrupt: 'x.mo'" && refused(good) == ""
+    assert refused(mo_file([("", "Content-Type: text/plain; charset=klingon\n")])) == "LookupError: unknown encoding: klingon"
+    assert refused(mo_file([("", "Plural-Forms: nplurals=1; plural=x;\n")])) == "ValueError: invalid token in plural form: x"
+    assert refused(mo_file([("é", "b")])).starts_with("UnicodeDecodeError: 'ascii' codec can't decode byte")
 }
 test "a form that divides by zero is a missing translation" {
     let t = Translations.parse(mo_file([("", "Plural-Forms: nplurals=2; plural=1/n;\n"), ("a\0b", "one\0two")]))?
@@ -290,4 +292,32 @@ test "locales are those of Babel" {
     ] { assert parsed(c.0, "-") == c.1 }
     assert parsed("en_US.UTF-8", "_") == "en_US/US" && parsed("de_DE@euro", "_") == "de_DE@euro/DE" && parsed("C", "_") == "en_US_POSIX/US"
     assert parsed("", "_").starts_with("!Empty locale identifier value: ''")
+}
+
+/// Python's subclass with a `gettext` of its own.
+layer Current.Loud(i18n: I18n): Current {
+    fn i18n() -> I18n { i18n.clone() }
+    fn translate(singular: str, options: TextOptions) -> str { i18n.gettext(singular, options).upper() }
+}
+priv fn said() -> str needs { Current } { "${get_i18n().current_locale} ${gettext("test")} ${lazy_gettext("test").now()}" }
+priv fn said_and_failed() -> str needs { Current } fails { aiogram.Error } { fail aiogram.raised("RuntimeError", "handler failed: ${said()}") }
+
+test "contexts nest and the outer one comes back" {
+    provide { std.sys.MemFs } {
+        let i = standard("/locales")?
+        provide { Current.Of(i) } {
+            assert said() == "en test test"
+            provide { Current.In(i, "uk") } {
+                assert said() == "uk тест тест" && gettext("test", locale: .Some("en")) == "test"
+                provide { Current.Loud(i) } {
+                    assert said() == "en TEST TEST"
+                    provide { Current.Of(i) } { assert said() == "en test test" }
+                    assert said() == "en TEST TEST"
+                    assert (try said_and_failed()) is .Err(e) && e.to_text() == "handler failed: en TEST TEST"
+                }
+                assert said() == "uk тест тест"
+            }
+            assert said() == "en test test"
+        }
+    }
 }

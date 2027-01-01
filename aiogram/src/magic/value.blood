@@ -20,11 +20,31 @@ pub enum Py {
     DateTime(i64),
     /// A span of time in microseconds (`timedelta`).
     Delta(i64),
+    /// A day (`date`), counted from 1970-01-01.
+    Date(i64),
+    /// A time of the day in microseconds (`time`).
+    Time(i64),
+    /// What `encode` gives (`bytes`).
+    Bytes(Vec<u8>),
     Match(Match),
     /// Python's `Default("name")`, the value of a field that stands for a setting of the bot.
     Default(str),
-    /// The exception of an error event: its text and its attributes.
-    Error { text: str, names: Vec<str>, values: Vec<Py> },
+    /// An object of Python that isn't a Telegram object: the bot, a router, an exception.
+    Instance(Box<Instance>),
+}
+/// What is known about an object of Python.
+pub struct Instance {
+    pub class: str,
+    /// `str(object)` and `repr(object)`, when this port can tell.
+    pub text: Option<str> = .None,
+    pub repr: Option<str> = .None,
+    pub names: Vec<str>,
+    pub values: Vec<Py>,
+    /// How many of the attributes, from the first one, are the fields of a dataclass: its text shows them.
+    pub fields: u64 = 0,
+    /// Names of attributes that only Python has, each with a space before and after it. Reading one is an
+    /// error, not a rejection.
+    pub hidden: str = "",
 }
 @derive(Copy, Eq, Show)
 pub enum SeqKind {
@@ -61,7 +81,7 @@ pub fn Raised.into_error(move e: Raised) -> aiogram.Error {
 }
 
 /// The exception Python has for an error of the library.
-priv fn Raised.from_error(e: aiogram.Error) -> Raised { Raised { class: aiogram.filters.class_names(e)[0].clone(), message: e.to_text() } }
+priv fn raised_from(e: aiogram.Error) -> Raised { Raised { class: aiogram.filters.class_names(e)[0].clone(), message: e.to_text() } }
 
 // Kinds of values in schema.blood ---------------------------------------------------------------
 
@@ -191,8 +211,9 @@ pub fn Py.to_json(p: Py) -> std.json.Value {
         .Object { value, .. } => value.clone(),
         .DateTime(us) => if us % 1_000_000 == 0 { std.json.Value.from_i64(us / 1_000_000) } else { std.json.Value.from_f64(us.to_f64() / 1_000_000.0) },
         .Delta(us) => std.json.Value.from_f64(us.to_f64() / 1_000_000.0),
+        .Date(_) | .Time(_) | .Bytes(_) => .Str { value: text(p) ?? "" },
         .Match(m) => std.json.Value.parse(std.json.encode(m)) ?? .Null,
-        .Error { text, .. } => .Str { value: text.clone() },
+        .Instance(i) => instance_json(i.view()),
     }
 }
 priv fn key_text(k: Py) -> str { match k { .Str(s) => s.clone(), _ => text(k) ?? "" } }
@@ -204,7 +225,7 @@ pub fn Py.type_name(p: Py) -> str {
         .Seq { kind, .. } => match kind { .List => "list", .Tuple => "tuple", .Set => "set", .Keys => "dict_keys", .Items => "dict_items", .Values => "dict_values", .Iter => "callable_iterator" },
         .Dict { attrs, .. } => if attrs { "AttrDict" } else { "dict" },
         .Object { kind, .. } => name_of(kind),
-        .DateTime(_) => "datetime.datetime", .Delta(_) => "datetime.timedelta", .Match(_) => "re.Match", .Default(_) => "Default", .Error { .. } => "Exception",
+        .DateTime(_) => "datetime.datetime", .Delta(_) => "datetime.timedelta", .Date(_) => "datetime.date", .Time(_) => "datetime.time", .Bytes(_) => "bytes", .Match(_) => "re.Match", .Default(_) => "Default", .Instance(i) => i.view().class.clone(),
     }
 }
 
@@ -219,7 +240,8 @@ pub fn Py.is_truthy(p: Py) -> bool {
         .Seq { kind, items } => kind == .Iter || !items.is_empty(),
         .Dict { keys, .. } => !keys.is_empty(),
         .Delta(us) => us != 0,
-        .Object { .. } | .DateTime(_) | .Match(_) | .Default(_) | .Error { .. } => true,
+        .Bytes(b) => !b.is_empty(),
+        .Object { .. } | .DateTime(_) | .Date(_) | .Time(_) | .Match(_) | .Default(_) | .Instance(_) => true,
     }
 }
 
@@ -229,6 +251,7 @@ priv fn items_of(p: Py) -> Option<Vec<Py>> {
         .Str(s) => .Some([Py.Str(std.text.from_scalar(c)) for c in chars_of(s)]),
         .Seq { items, .. } => .Some(items.clone()),
         .Dict { keys, .. } => .Some(keys.clone()),
+        .Bytes(b) => .Some([Py.Int(x.to_i64()) for x in b]),
         // A pydantic model gives pairs of names and values.
         .Object { kind, value } => {
             let out: Vec<Py> = []
@@ -281,15 +304,12 @@ priv fn attr_of(p: Place, name: str) -> Found from { p } {
             if !(v is .Object { .. }) {
                 let whole = load(v, kind)
                 let found = plain_attr(whole, name)
-                if move found is .Some(x) { return .Value(move x) }
-                let error = unported(whole, name)
-                return match move error { .Some(e) => .Fails(move e), .None => .Missing }
+                return match move found { .Some(x) => .Value(move x), .None => if is_builtin_method(whole, name) { .Value(bound_method(name)) } else { .Missing } }
             }
             let k = member_kind(kind, v)
             if k == DYNAMIC { return match v.get_view(name) { .Some(x) => .Place(.Json(x, DYNAMIC)), .None => .Missing } }
             if k < FIRST_TYPE {
-                let error = unported(load(v, kind), name)
-                return match move error { .Some(e) => .Fails(move e), .None => .Missing }
+                return if is_builtin_method(load(v, kind), name) { .Value(bound_method(name)) } else { .Missing }
             }
             object_attr(v, k, name)
         },
@@ -300,10 +320,16 @@ priv fn own_attr(v: Py, name: str) -> Found from { v } {
     match v {
         .Dict { keys, values, attrs } => {
             let at: Option<u64> = if attrs { keys.find_index({ k => k is .Str(s) && s == name }) } else { .None }
-            match at { .Some(i) => .Place(.Own(values[i])), .None => match unported(v, name) { .Some(e) => .Fails(move e), .None => .Missing } }
+            match at { .Some(i) => .Place(.Own(values[i])), .None => if is_builtin_method(v, name) { .Value(bound_method(name)) } else { .Missing } }
         },
-        .Error { names, values, .. } => match names.find_index({ n => n == name }) { .Some(i) => .Place(.Own(values[i])), .None => .Missing },
-        _ => match plain_attr(v, name) { .Some(x) => .Value(move x), .None => match unported(v, name) { .Some(e) => .Fails(move e), .None => .Missing } },
+        .Instance(boxed) => {
+            let at = boxed.view().names.find_index({ n => n == name })
+            match at {
+                .Some(k) => .Value(boxed.view().values[k].clone()),
+                .None => if boxed.view().hidden.contains(" $name ") { .Fails(no_method(v.type_name(), name)) } else { .Missing },
+            }
+        },
+        _ => match plain_attr(v, name) { .Some(x) => .Value(move x), .None => if is_builtin_method(v, name) { .Value(bound_method(name)) } else { .Missing } },
     }
 }
 /// Attributes that are computed from a value.
@@ -311,6 +337,8 @@ priv fn plain_attr(v: Py, name: str) -> Option<Py> {
     match v {
         .DateTime(us) => date_attr(us, name),
         .Delta(us) => delta_attr(us, name),
+        .Date(day) if name is "year" | "month" | "day" => date_attr(day * DAY, name),
+        .Time(us) if name is "hour" | "minute" | "second" | "microsecond" | "fold" => date_attr(us, name),
         .Match(m) => match name {
             "string" => .Some(.Str(m.string.clone())),
             "pos" => .Some(.Int(0)),
@@ -339,17 +367,18 @@ priv fn object_attr(v: std.json.Value, kind: u32, name: str) -> Found from { v }
     }
     if computed(v, kind, name) is .Some(x) { return .Value(move x) }
     if (name == "html_text" || name == "md_text") && is_type(kind, "Message") {
-        return match try message_text(v, name == "html_text") { .Ok(t) => .Value(.Str(move t)), .Err(e) => .Fails(Raised.from_error(e)) }
+        return match try message_text(v, name == "html_text") { .Ok(t) => .Value(.Str(move t)), .Err(e) => .Fails(raised_from(e)) }
     }
     // An unknown member is an attribute, unless a field took it (`from` is `from_user`).
     let t = fields_of(kind)
     for i in t.start..t.end { if FIELDS[i].wire == name { return .Missing } }
     if v.get_view(name) is .Some(x) { return .Place(.Json(x, PLAIN)) }
     if is_type(kind, "Update") && (name == "event" || name == "event_type") { return .Fails(raise("UpdateTypeLookupError", "Update does not contain any known event type.")) }
-    if has_method(kind, name) { .Fails(no_method(name_of(kind), name)) } else { .Missing }
+    if has_method(kind, name) { return .Value(bound_method(name)) }
+    if MODEL_PROPERTIES.contains(" $name ") { .Fails(no_method(name_of(kind), name)) } else { .Missing }
 }
-/// The error when Python's type of the value has a method of that name.
-priv fn unported(p: Py, name: str) -> Option<Raised> { if is_builtin_method(p, name) { .Some(no_method(p.type_name(), name)) } else { .None } }
+/// A method that isn't called: a truthy object.
+priv fn bound_method(name: str) -> Py { .Instance(Box.new(Instance { class: "method", names: ["__name__"], values: [Py.Str(name.clone())] })) }
 priv fn no_method(type_name: str, name: str) -> Raised { not_ported("`$name` of a $type_name") }
 priv fn has_method(kind: u32, name: str) -> bool {
     for i in 0..MODEL_MEMBERS.len() { if MODEL_MEMBERS[i] == name { return true } }
@@ -421,7 +450,7 @@ priv fn update_event(v: std.json.Value) -> Option<str> {
 
 /// `Message.html_text` and `Message.md_text`.
 priv fn message_text(v: std.json.Value, html: bool) -> str fails { aiogram.Error } {
-    let m: aiogram.types.Message = std.json.decode(std.json.encode(v)) catch { e => fail .Misuse { message: "$e" } }
+    let m: aiogram.types.Message = std.json.decode(std.json.encode(v)) catch { e => fail aiogram.raised("ValidationError", "$e") }
     if html { m.html_text()? } else { m.md_text()? }
 }
 
@@ -512,8 +541,17 @@ pub fn Py.equals(a: Py, b: Py) -> bool {
             true
         },
         (.DateTime(x), .DateTime(y)) => x == y,
-        (.Delta(x), .Delta(y)) => x == y,
+        (.Delta(x), .Delta(y)) | (.Date(x), .Date(y)) | (.Time(x), .Time(y)) => x == y,
+        (.Bytes(x), .Bytes(y)) => x == y,
         (.Default(x), .Default(y)) => x == y,
+        // Most of these are equal only to themselves in Python, and there is one of each in an event.
+        (.Instance(x), .Instance(y)) => {
+            let p = x.view()
+            let q = y.view()
+            if p.class != q.class || p.names != q.names { return false }
+            for i in 0..p.values.len() { if !p.values[i].equals(q.values[i]) { return false } }
+            true
+        },
         _ => false,
     }
 }
@@ -559,7 +597,8 @@ pub fn compare(a: Py, op: CompareOp, b: Py) -> bool fails { Raised } {
     if num_of(a) is .Some(x) && num_of(b) is .Some(y) { return match cmp_num(x, y) { .Some(o) => op.holds(o), .None => false } }
     match (a, b) {
         (.Str(x), .Str(y)) => return op.holds(x.cmp(y)),
-        (.DateTime(x), .DateTime(y)) | (.Delta(x), .Delta(y)) => return op.holds(x.cmp(y)),
+        (.DateTime(x), .DateTime(y)) | (.Delta(x), .Delta(y)) | (.Date(x), .Date(y)) | (.Time(x), .Time(y)) => return op.holds(x.cmp(y)),
+        (.Bytes(x), .Bytes(y)) => return op.holds(latin(x).cmp(latin(y))),
         (.Seq { kind: k1, items: x }, .Seq { kind: k2, items: y }) => {
             if k1 == k2 && (k1 == .List || k1 == .Tuple) {
                 for i in 0..std.num.min<u64>(x.len(), y.len()) { if !x[i].equals(y[i]) { return compare(x[i], op, y[i])? } }
@@ -583,7 +622,7 @@ priv fn is_in(x: Py, container: Py) -> bool fails { Raised } {
     match container {
         .Str(s) => match x { .Str(t) => s.contains(t), _ => fail type_error("'in <string>' requires string as left operand, not ${x.type_name()}") },
         .Seq { kind, items } => {
-            if kind.is_setlike() && kind != .Items && !is_hashable(x) { fail type_error("unhashable type: '${x.type_name()}'") }
+            if kind.is_setlike() && kind != .Items && !is_hashable(x) && !(kind == .Set && x is .Seq { kind: .Set, .. }) { fail type_error("unhashable type: '${x.type_name()}'") }
             contains(items, x)
         },
         .Dict { keys, .. } => {
@@ -591,6 +630,11 @@ priv fn is_in(x: Py, container: Py) -> bool fails { Raised } {
             contains(keys, x)
         },
         .Object { .. } => match items_of(container) { .Some(all) => contains(all, x), .None => false },
+        .Bytes(b) => match x {
+            .Bytes(part) => latin(b).contains(latin(part)),
+            .Int(n) => if n < 0 || n > 255 { fail raise("ValueError", "byte must be in range(0, 256)") } else { b.contains(n.to_u8()) },
+            _ => fail type_error("a bytes-like object is required, not '${x.type_name()}'"),
+        },
         _ => fail type_error("argument of type '${container.type_name()}' is not iterable"),
     }
 }
@@ -626,12 +670,77 @@ priv fn repr(p: Py, outer: bool) -> str fails { Raised } {
             for i in 0..keys.len() { all.push("${repr(keys[i], false)?}: ${repr(values[i], false)?}") }
             "{${std.text.join(all, ", ")}}"
         },
-        .DateTime(us) => if outer { date_text(us, " ") } else { fail not_ported("the text of a date inside a collection") },
-        .Delta(us) => if outer { delta_text(us) } else { fail not_ported("the text of a timedelta inside a collection") },
+        // pydantic's own time zone, as in the dates of updates.
+        .DateTime(us) => if outer { date_text(us, " ") } else { "datetime.datetime(${std.text.join(date_parts(us), ", ")}, tzinfo=TzInfo(0))" },
+        .Delta(us) => if outer { delta_text(us) } else { delta_repr(us) },
+        .Date(day) => if outer { date_text(day * DAY, " ")[0..10].clone() } else { let t = civil(day * DAY); "datetime.date(${t.year}, ${t.month}, ${t.day})" },
+        .Time(us) => if outer { time_text(us) } else { "datetime.time(${std.text.join(date_parts(us)[3..].to_vec(), ", ")})" },
+        .Bytes(b) => bytes_text(b),
+        .Object { kind, value } => object_text(kind, value, outer)?,
+        .Match(m) => "<re.Match object; ${repr_span(m)}, match=${slice_chars(quoted(m.group(0) ?? ""), 0, 50)}>",
         .Default(name) => if outer { "Default('$name')" } else { "<Default('$name')>" },
-        .Error { text, .. } if outer => text.clone(),
-        _ => fail not_ported("the text of a ${p.type_name()}"),
+        .Instance(boxed) => instance_text(boxed.view(), outer)?,
     }
+}
+/// Year, month, day, hour and minute, then seconds and microseconds unless they are zero.
+priv fn date_parts(us: i64) -> Vec<str> {
+    let t = civil(us)
+    let out: Vec<str> = ["${t.year}", "${t.month}", "${t.day}", "${t.hour}", "${t.minute}"]
+    let micro = std.i64.rem_floor(us, 1_000_000)
+    if t.second != 0 || micro != 0 { out.push("${t.second}") }
+    if micro != 0 { out.push("$micro") }
+    move out
+}
+priv fn delta_repr(us: i64) -> str {
+    let parts: Vec<str> = []
+    for name in ["days", "seconds", "microseconds"] { if delta_attr(us, name) is .Some(.Int(n)) && n != 0 { parts.push("$name=$n") } }
+    "datetime.timedelta(${if parts.is_empty() { "0" } else { std.text.join(parts, ", ") }})"
+}
+/// `time.isoformat()`.
+priv fn time_text(us: i64) -> str { let whole = date_text(us, " "); whole[11..whole.len() - 6].clone() }
+/// Bytes as the characters of the same numbers, to compare and search them.
+priv fn latin(b: [u8]) -> str {
+    let out = ""
+    for x in b { out.push_scalar(x.to_u32()) }
+    move out
+}
+priv fn bytes_text(b: [u8]) -> str {
+    let quote: u8 = if latin(b).contains("'") && !latin(b).contains("\"") { '"' } else { '\'' }
+    let out = "b"
+    out.push_byte(quote)
+    for x in b {
+        match x {
+            '\\' => out.push("\\\\"), '\n' => out.push("\\n"), '\r' => out.push("\\r"), '\t' => out.push("\\t"),
+            _ => if x == quote { out.push("\\"); out.push_byte(x) } else if x < 32 || x >= 127 { out.push("\\x${std.text.fmt_hex_u64(x.to_u64(), 2)}") } else { out.push_byte(x) },
+        }
+    }
+    out.push_byte(quote)
+    move out
+}
+priv fn repr_span(m: Match) -> str { match m.span(0) { .Some(s) => "span=(${s.start}, ${s.end})", .None => "span=(-1, -1)" } }
+/// A model of pydantic: `Chat(id=1, type='private', ..)`, and as `str` only what is in the parentheses, with
+/// spaces between.
+priv fn object_text(kind: u32, v: std.json.Value, outer: bool) -> str fails { Raised } {
+    let all: Vec<str> = []
+    let t = fields_of(kind)
+    for i in t.start..t.end { all.push("${FIELDS[i].name}=${repr(field_value(v, i), false)?}") }
+    for e in extras(kind, v) { all.push("${e.0}=${repr(e.1, false)?}") }
+    if outer { std.text.join(all, " ") } else { "${name_of(kind)}(${std.text.join(all, ", ")})" }
+}
+priv fn instance_text(i: Instance, outer: bool) -> str fails { Raised } {
+    if outer && i.text is .Some(t) { return t.clone() }
+    if i.repr is .Some(t) { return t.clone() }
+    if i.fields == 0 { fail not_ported("the text of a ${i.class}") }
+    let all: Vec<str> = []
+    for k in 0..i.fields { all.push("${i.names[k]}=${repr(i.values[k], false)?}") }
+    "${i.class}(${std.text.join(all, ", ")})"
+}
+/// An exception is its text, any other object its attributes.
+priv fn instance_json(i: Instance) -> std.json.Value {
+    if i.text is .Some(t) && i.fields == 0 { return .Str { value: t.clone() } }
+    let out = std.json.object()
+    for k in 0..i.names.len() { out.push(i.names[k], i.values[k].to_json()) }
+    std.json.ObjectBuilder.finish(move out)
 }
 /// `repr(float)`: the shortest text that reads back, `1e+16` from there on and `1e-05` from there down.
 priv fn float_text(f: f64) -> str {

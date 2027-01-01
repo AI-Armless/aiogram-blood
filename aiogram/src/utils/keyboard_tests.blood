@@ -107,3 +107,13 @@ test "attach adds the rows below" {
     b.attach(ReplyKeyboardBuilder.with_rows([reply(["test2"])])?)
     assert shape(b) == [2, 1, 1]
 }
+@derive(aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "test")
+priv struct MyCallback { value: str }
+test "a button packs typed data" {
+    let b = InlineKeyboardBuilder.new()
+    b.callback_button(MyCallback { value: "test" }, text: "test", style: .Some("danger"))?
+    assert b.buttons() == [aiogram.types.InlineKeyboardButton { text: "test", callback_data: .Some("test:test"), style: .Some("danger") }]
+    assert (try b.callback_button(MyCallback { value: "a:b" }, text: "test")) is .Err(.Raised { class: "ValueError", .. }) && b.buttons().len() == 1
+    assert aiogram.filters.callback_button(MyCallback { value: "x" }, text: "t")?.callback_data == .Some("test:x")
+}

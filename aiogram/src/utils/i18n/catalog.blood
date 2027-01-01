@@ -10,20 +10,24 @@ pub struct Translations {
 }
 
 priv struct Corrupt { message: str }
+// What a broken catalogue raises besides `OSError`.
+priv fn broken(class: str, message: str) -> aiogram.Error { .Raised { class: class.clone(), message: message.clone() } }
 
 /// Reads the contents of an `.mo` file. `path` is only named in errors.
 ///
 /// Charsets other than UTF-8, ASCII and Latin-1 are refused.
 pub fn Translations.parse(bytes: [u8], path: str = "") -> Translations fails { aiogram.Error } {
     read_catalog(bytes) catch {
-        Corrupt { message } => fail .File { path: path.clone(), message },
-        aiogram.Error.Misuse { message } => fail .File { path: path.clone(), message: message.clone() },
+        Corrupt { message } => fail .File { path: path.clone(), message: "[Errno 0] $message: ${aiogram.utils.pyrepr.text(path)}" },
         _ => ?,
     }
 }
 
-priv fn word_at(bytes: [u8], at: u64, big: bool) -> u64 fails { Corrupt } {
-    if at + 4 > bytes.len() { fail Corrupt { message: "File is corrupt" } }
+/// What `struct.unpack` says about too few bytes.
+priv fn need(bytes: [u8], at: u64, size: u64) fails { aiogram.Error } {
+    if at + size > bytes.len() { fail .Raised { class: "error", message: "unpack requires a buffer of $size bytes", bases: ["struct.error"] } }
+}
+priv fn word_at(bytes: [u8], at: u64, big: bool) -> u64 {
     let n: u64 = 0
     for i in 0..4 {
         let b = bytes[if big { at + i } else { at + 3 - i }]
@@ -34,22 +38,26 @@ priv fn word_at(bytes: [u8], at: u64, big: bool) -> u64 fails { Corrupt } {
 
 priv fn read_catalog(bytes: [u8]) -> Translations fails { Corrupt, aiogram.Error } {
     let out = Translations { messages: Map.new(), plurals: Map.new(), plural: Plural.germanic(), info: Map.new() }
-    let big = match word_at(bytes, 0, false)? {
+    need(bytes, 0, 4)?
+    let big = match word_at(bytes, 0, false) {
         0x950412de => false,
         0xde120495 => true,
         _ => fail Corrupt { message: "Bad magic number" },
     }
-    let major = word_at(bytes, 4, big)? >> 16
+    need(bytes, 4, 16)?
+    let major = word_at(bytes, 4, big) >> 16
     if major > 1 { fail Corrupt { message: "Bad version number $major" } }
-    let count = word_at(bytes, 8, big)?
-    let originals = word_at(bytes, 12, big)?
-    let translated = word_at(bytes, 16, big)?
+    let count = word_at(bytes, 8, big)
+    let originals = word_at(bytes, 12, big)
+    let translated = word_at(bytes, 16, big)
     let charset = "ascii"
     for i in 0..count {
-        let id_len = word_at(bytes, originals + 8 * i, big)?
-        let id_at = word_at(bytes, originals + 8 * i + 4, big)?
-        let text_len = word_at(bytes, translated + 8 * i, big)?
-        let text_at = word_at(bytes, translated + 8 * i + 4, big)?
+        need(bytes, originals + 8 * i, 8)?
+        need(bytes, translated + 8 * i, 8)?
+        let id_len = word_at(bytes, originals + 8 * i, big)
+        let id_at = word_at(bytes, originals + 8 * i + 4, big)
+        let text_len = word_at(bytes, translated + 8 * i, big)
+        let text_at = word_at(bytes, translated + 8 * i + 4, big)
         // Each string is followed by a NUL, so none ends at the end of the file.
         if id_at + id_len >= bytes.len() || text_at + text_len >= bytes.len() { fail Corrupt { message: "File is corrupt" } }
         let id = bytes[id_at..id_at + id_len]
@@ -59,7 +67,7 @@ priv fn read_catalog(bytes: [u8]) -> Translations fails { Corrupt, aiogram.Error
         if ids.len() == 1 {
             out.messages.insert(decoded(id, charset)?, decoded(text, charset)?)
         } else {
-            if ids.len() > 2 { fail Corrupt { message: "too many values to unpack (expected 2)" } }
+            if ids.len() > 2 { fail broken("ValueError", "too many values to unpack (expected 2)") }
             let forms: Vec<str> = []
             for part in split_nul(text) { forms.push(decoded(text[part.0..part.1], charset)?) }
             out.plurals.insert(decoded(id[ids[0].0..ids[0].1], charset)?, move forms)
@@ -80,11 +88,11 @@ priv fn split_nul(bytes: [u8]) -> Vec<(u64, u64)> {
     out.push((from, bytes.len()))
     move out
 }
-priv fn decoded(bytes: [u8], charset: str) -> str fails { Corrupt } {
+priv fn decoded(bytes: [u8], charset: str) -> str fails { aiogram.Error } {
     match std.text.ascii_lower_str(charset).replace("_", "-") {
-        "utf-8" | "utf8" => std.text.from_utf8_slice(bytes) catch { e => fail Corrupt { message: "'utf-8' codec can't decode byte in position ${e.at}" } },
+        "utf-8" | "utf8" => std.text.from_utf8_slice(bytes) catch { e => fail broken("UnicodeDecodeError", "'utf-8' codec can't decode byte in position ${e.at}") },
         "ascii" | "us-ascii" | "" => {
-            for i in 0..bytes.len() { if bytes[i] >= 128 { fail Corrupt { message: "'ascii' codec can't decode byte in position $i: ordinal not in range(128)" } } }
+            for i in 0..bytes.len() { if bytes[i] >= 128 { fail broken("UnicodeDecodeError", "'ascii' codec can't decode byte in position $i: ordinal not in range(128)") } }
             std.text.from_utf8_lossy(bytes)
         },
         "iso-8859-1" | "iso8859-1" | "latin-1" | "latin1" => {
@@ -92,10 +100,10 @@ priv fn decoded(bytes: [u8], charset: str) -> str fails { Corrupt } {
             for i in 0..bytes.len() { std.text.push_scalar(mut s, bytes[i].to_u32()) }
             move s
         },
-        _ => fail Corrupt { message: "unknown encoding: $charset" },
+        _ => fail broken("LookupError", "unknown encoding: $charset"),
     }
 }
-priv fn read_header(mut t: Translations, text: [u8], mut charset: str) fails { Corrupt, aiogram.Error } {
+priv fn read_header(mut t: Translations, text: [u8], mut charset: str) fails { aiogram.Error } {
     let header = decoded(text, "utf-8")?
     let last: Option<str> = .None
     for line in header.split("\n") {
@@ -122,8 +130,8 @@ priv fn read_header(mut t: Translations, text: [u8], mut charset: str) fails { C
     }
 }
 /// `s.split(sep)[index]`.
-priv fn piece(s: str, sep: str, index: u64) -> str fails { Corrupt } {
-    s.split(sep).get_cloned(index) ?? fail Corrupt { message: "list index out of range" }
+priv fn piece(s: str, sep: str, index: u64) -> str fails { aiogram.Error } {
+    s.split(sep).get_cloned(index) ?? fail broken("IndexError", "list index out of range")
 }
 
 // A form that can't be calculated (division by zero) is a missing one; Python raises at each lookup.

@@ -149,7 +149,7 @@ priv fn push_part(mut out: std.bytes.Bytes, boundary: str, content_type: str, na
     out.push_str("\r\n")
 }
 priv fn read_path(path: str) -> Vec<u8> needs { std.sys.Fs } fails { aiogram.Error } {
-    std.sys.Fs.read(path) catch { e => fail .File { path: path.clone(), message: "$e" } }
+    std.sys.Fs.read(path) catch { e => fail aiogram.os_error(e, path) }
 }
 priv fn read_file(file: aiogram.types.InputFile) -> Vec<u8> needs { aiogram.client.Session, std.sys.Fs } fails { aiogram.Error } {
     match file {

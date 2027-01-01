@@ -17,7 +17,7 @@ pub fn check_webapp_signature(bot_id: i64, init_data: str, public_key: [u8] = PR
     let _ = fields.shift_remove("hash")
     let message = "$bot_id:WebAppData\n${aiogram.utils.web_app.data_check_string(fields)}"
     let bytes = lenient_base64url(signature)?
-    if public_key.len() != 32 { fail .Misuse { message: "An Ed25519 public key is 32 bytes long" } }
+    if public_key.len() != 32 { fail .Raised { class: "ValueError", message: "An Ed25519 public key is 32 bytes long" } }
     let key = crypto.ed25519.PublicKey.from_bytes(public_key) catch { e => fail aiogram.utils.web_app.crypto_error(e) }
     let sig = crypto.ed25519.Signature.from_bytes(bytes) catch {
         crypto.Error.InvalidSignatureLength => return false,
@@ -28,14 +28,14 @@ pub fn check_webapp_signature(bot_id: i64, init_data: str, public_key: [u8] = PR
 
 /// Checks the signature and reads the data. Fails when the signature is wrong.
 pub fn safe_check_webapp_init_data_from_signature(bot_id: i64, init_data: str, public_key: [u8] = PRODUCTION_PUBLIC_KEY) -> aiogram.utils.web_app.WebAppInitData needs { crypto.Crypto } fails { aiogram.Error } {
-    if !check_webapp_signature(bot_id, init_data, public_key)? { fail .Misuse { message: "Invalid init data signature" } }
+    if !check_webapp_signature(bot_id, init_data, public_key)? { fail .Raised { class: "ValueError", message: "Invalid init data signature" } }
     aiogram.utils.web_app.parse_webapp_init_data(init_data)?
 }
 
 /// `base64.urlsafe_b64decode` after padding, as Python 3.13.18 does it: characters outside the
 /// alphabet are skipped, and padding counts only at the end.
 priv fn lenient_base64url(text: str) -> Vec<u8> fails { aiogram.Error } {
-    for i in 0..text.len() { if text.byte(i) >= 128 { fail .Misuse { message: "string argument should contain only ASCII characters" } } }
+    for i in 0..text.len() { if text.byte(i) >= 128 { fail .Raised { class: "ValueError", message: "string argument should contain only ASCII characters" } } }
     let out: Vec<u8> = []
     let padding = (4 - text.len() % 4) % 4
     let group: u64 = 0
@@ -56,7 +56,9 @@ priv fn lenient_base64url(text: str) -> Vec<u8> fails { aiogram.Error } {
     }
     if group == 0 || (group > 1 && group + pads >= 4) { return move out }
     if group == 1 {
-        fail .Misuse { message: "Invalid base64-encoded string: number of data characters (${out.len() / 3 * 4 + 1}) cannot be 1 more than a multiple of 4" }
+        fail binascii_error("Invalid base64-encoded string: number of data characters (${out.len() / 3 * 4 + 1}) cannot be 1 more than a multiple of 4")
     }
-    fail .Misuse { message: "Incorrect padding" }
+    fail binascii_error("Incorrect padding")
 }
+/// `binascii.Error`, a `ValueError`.
+priv fn binascii_error(message: str) -> aiogram.Error { .Raised { class: "Error", message: message.clone(), bases: ["binascii.Error", "ValueError"] } }

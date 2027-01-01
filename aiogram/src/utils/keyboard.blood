@@ -23,7 +23,7 @@ pub struct Limits {
 }
 pub fn KeyboardBuilder.new<B>(limits: Limits = Limits {}) -> KeyboardBuilder<B> { KeyboardBuilder<B> { markup: [], limits } }
 
-priv fn refuse(message: str) -> aiogram.Error { .Misuse { message: message.clone() } }
+priv fn refuse(message: str) -> aiogram.Error { .Raised { class: "ValueError", message: message.clone() } }
 
 /// Takes rows that exist already. Fails when a row is too long or there are too many buttons.
 pub fn KeyboardBuilder.with_markup<B: std.Json>(move k: KeyboardBuilder<B>, move markup: Vec<Vec<B>>) -> KeyboardBuilder<B> fails { aiogram.Error } {
@@ -145,6 +145,11 @@ pub fn InlineKeyboardBuilder.duplicate(b: InlineKeyboardBuilder) -> InlineKeyboa
 }
 /// Adds one button: `b.button(text: "Yes", callback_data: .Some("yes"))`.
 pub fn InlineKeyboardBuilder.button(mut b: InlineKeyboardBuilder, move button: aiogram.types.InlineKeyboardButton) { b.keyboard.add([move button]) }
+/// Adds one button that carries typed data: `b.callback_button(Vote { post: 7 }, text: "Up")?`. Python's
+/// `builder.button(text="Up", callback_data=Vote(post=7))`.
+pub fn InlineKeyboardBuilder.callback_button<T: aiogram.filters.CallbackData>(mut b: InlineKeyboardBuilder, data: T, move button: aiogram.types.InlineKeyboardButton) fails { aiogram.Error } {
+    b.keyboard.add([aiogram.filters.callback_button<T>(data, move button)?])
+}
 /// Adds buttons to the end of the last row while it has room, then on new rows.
 pub fn InlineKeyboardBuilder.add(mut b: InlineKeyboardBuilder, move buttons: Vec<aiogram.types.InlineKeyboardButton>) { b.keyboard.add(move buttons) }
 /// Starts a new row with the buttons, and more rows when there are more than `width` (by default

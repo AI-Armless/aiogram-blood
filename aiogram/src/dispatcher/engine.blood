@@ -54,6 +54,23 @@ pub fn Router.propagate_event(router: Router, event_type: str, inner: [str], mut
     move result
 }
 
+/// Offers an event of your own to the handlers of `event_type` in `router` and below, which
+/// [[Router.observe]] made. `event` is what [[Context.event_value]] and [[Context.event_as]] give them and
+/// what a magic filter sees; the rest of `ctx` stays as it is.
+pub fn Router.propagate_custom_event(router: Router, event_type: str, event: std.json.Value, mut ctx: Context) -> Outcome
+    needs { App, client.Session, std.sys.Clock }
+{
+    let raw = std.json.object()
+    raw.push(event_type, event)
+    if ctx.raw is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != event_type { raw.push(keys[i], values[i]) } } }
+    let old_raw = std.mem.replace(mut ctx.raw, std.json.ObjectBuilder.finish(move raw))
+    let old_type = std.mem.replace(mut ctx.event_type, event_type.clone())
+    let result = router.propagate_event(event_type, [], mut ctx)
+    ctx.raw = move old_raw
+    ctx.event_type = move old_type
+    move result
+}
+
 /// The router's filters, then its handlers, then its children.
 priv fn ask_router(router: Router, event_type: str, inner: [str], mut ctx: Context) -> Outcome needs { App, client.Session, std.sys.Clock } {
     let scope = enter_scope(ctx)
@@ -113,7 +130,7 @@ priv fn Observer.trigger_here(o: Observer, inner: [str], mut ctx: Context, call:
         let result = run_middlewares(inner, 0, mut ctx, { mut c => in_scope(mut c, { mut own => call(h.name, mut own) }) })
         // What the filters and inner middlewares of a skipped handler added stays for the handlers
         // after it, as in Python.
-        if result is .Skip { continue }
+        if result.is_skip() { continue }
         return move result
     }
     .Unhandled

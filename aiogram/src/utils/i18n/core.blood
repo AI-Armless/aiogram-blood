@@ -42,16 +42,16 @@ pub fn I18n.reload(mut i: I18n) needs { std.sys.Fs } fails { aiogram.Error } { i
 
 priv fn find_locales(path: str, domain: str) -> Map<str, Translations> needs { std.sys.Fs } fails { aiogram.Error } {
     let out: Map<str, Translations> = Map.new()
-    let entries = std.sys.Fs.list(path) catch { e => fail .File { path: path.clone(), message: "$e" } }
+    let entries = std.sys.Fs.list(path) catch { e => fail aiogram.os_error(e, path) }
     for entry in entries {
         // A file has nothing below it, so only directories and links to them pass.
         let base = std.path.join(std.path.join(path, entry.name), "LC_MESSAGES")
         let compiled = std.path.join(base, "$domain.mo")
         if std.sys.Fs.exists(compiled) ?? false {
-            let bytes = std.sys.Fs.read(compiled) catch { e => fail .File { path: move compiled, message: "$e" } }
+            let bytes = std.sys.Fs.read(compiled) catch { e => fail aiogram.os_error(e, compiled) }
             out.insert(entry.name.clone(), Translations.parse(bytes, compiled)?)
         } else if std.sys.Fs.exists(std.path.join(base, "$domain.po")) ?? false {
-            fail .File { path: move compiled, message: "Found locale '${entry.name}' but this language is not compiled!" }
+            fail .Raised { class: "RuntimeError", message: "Found locale '${entry.name}' but this language is not compiled!" }
         }
     }
     move out
@@ -87,9 +87,10 @@ pub fn I18n.use_locale<R>(mut i: I18n, locale: str, body: (mut I18n) -> R) -> R 
 /// Name in `ctx.data` of the locale chosen for the update.
 pub const CONTEXT_LOCALE: str = "aiogram_ctx_locale"
 
-/// The locale a middleware chose for this update. Fails when none has run.
+/// The locale a middleware chose for this update. With [[Current.In]] the functions called from a handler can
+/// use [[gettext]] without the context. Fails when none has run.
 pub fn current_locale(ctx: aiogram.Context) -> str fails { aiogram.Error } {
-    ctx.get<str>(CONTEXT_LOCALE) ?? fail .Misuse { message: "I18n context is not set" }
+    ctx.get<str>(CONTEXT_LOCALE) ?? fail .Raised { class: "LookupError", message: "I18n context is not set" }
 }
 /// The translation into the locale of this update: what the global `gettext(..)` and `_(..)` are in
 /// Python. Fails when no i18n middleware has run.
@@ -111,3 +112,5 @@ priv fn LazyText.options(l: LazyText) -> TextOptions { TextOptions { plural: l.p
 pub fn LazyText.text(l: LazyText, i18n: I18n) -> str { i18n.gettext(l.singular, l.options()) }
 /// The translation into the locale of the update.
 pub fn LazyText.text_in(l: LazyText, i18n: I18n, ctx: aiogram.Context) -> str fails { aiogram.Error } { i18n.gettext_in(ctx, l.singular, l.options())? }
+/// The translation by the [[I18n]] in use, see [[Current]].
+pub fn LazyText.now(l: LazyText) -> str needs { Current } { Current.translate(l.singular, l.options()) }

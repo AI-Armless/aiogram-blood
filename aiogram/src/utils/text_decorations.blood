@@ -141,7 +141,7 @@ impl TextDecoration for MarkdownDecoration {
         if date_time_format is .Some(f) && f.len() > 0 { query.push(("format", f.clone())) }
         "!${d.link(value, aiogram.utils.link.create_tg_link("time", query: move query))}"
     }
-    fn broken_link(_d: Self, _value: str) -> str fails { aiogram.Error } { fail .Misuse { message: "'NoneType' object has no attribute 'replace'" } }
+    fn broken_link(_d: Self, _value: str) -> str fails { aiogram.Error } { fail .Raised { class: "AttributeError", message: "'NoneType' object has no attribute 'replace'" } }
 }
 /// Splits on "\n" only, because "\r" separates italic and underline. A trailing newline belongs
 /// after the quote, not inside it as an empty quoted line.
@@ -198,7 +198,7 @@ pub fn remove_surrogates(units: [u16]) -> str fails { aiogram.Error } {
     move out
 }
 priv fn broken_pair(at: u64, reason: str) -> aiogram.Error {
-    .Misuse { message: "'utf-16-le' codec can't decode bytes in position ${at * 2}-${at * 2 + 1}: $reason" }
+    .Raised { class: "UnicodeDecodeError", message: "'utf-16-le' codec can't decode bytes in position ${at * 2}-${at * 2 + 1}: $reason" }
 }
 
 /// Python's `units[from:to]`: negative positions count from the end and nothing is out of range.
@@ -233,7 +233,7 @@ pub fn apply_entity<D: TextDecoration>(d: D, entity: aiogram.types.MessageEntity
         "pre" => if entity.language is .Some(l) && l.len() > 0 { TextDecoration.pre_language<D>(d, text, l) } else { TextDecoration.pre<D>(d, text) },
         "text_mention" => match aiogram.types.peek(entity.user) {
             .Some(u) => TextDecoration.link<D>(d, text, "tg://user?id=${u.id}"),
-            .None => fail .Misuse { message: "'NoneType' object has no attribute 'id'" },
+            .None => fail .Raised { class: "AttributeError", message: "'NoneType' object has no attribute 'id'" },
         },
         "text_link" => match entity.url { .Some(u) => TextDecoration.link<D>(d, text, u), .None => TextDecoration.broken_link<D>(d, text)? },
         "custom_emoji" => TextDecoration.custom_emoji<D>(d, text, match entity.custom_emoji_id { .Some(id) => id.clone(), .None => "None" }),

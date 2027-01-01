@@ -98,6 +98,8 @@ priv fn Dispatcher.workflow(dp: Dispatcher, extra: Map<str, std.json.Value>) -> 
     move all
 }
 
+priv fn Dispatcher.info(dp: Dispatcher) -> DispatcherInfo { DispatcherInfo { name: dp.router.name.clone(), fsm: dp.fsm.clone(), workflow_data: dp.data.clone() } }
+
 // Updates
 
 /// Handles one update. `data` is added to the workflow data. An error that no error handler took
@@ -137,11 +139,13 @@ fn Dispatcher.feed_and_learn(
 
 priv fn run_update(
     dp: Dispatcher, bot: Bot, move update: types.Update, move raw: std.json.Value, data: Map<str, std.json.Value>, polling: PollingStop,
+    bots: [Bot] = [],
 ) -> (Outcome, PollingStop, Bot) needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log } {
     let timer = std.time.Timer.start()
     let id = update.update_id
     let ctx = Context {
         bot: bot.clone(), update: move update, raw: move raw, event_type: "update", data: dp.workflow(data), polling,
+        bots: bots.to_vec(), dispatcher: .Some(dp.info()),
     }
     let outcome = dp.through_errors(mut ctx)
     let word = if outcome is .Unhandled | .Failed(_) | .Skip | .Cancel { "not handled" } else { "handled" }
@@ -151,29 +155,18 @@ priv fn run_update(
 
 /// The update and its JSON, or `.None` after reporting one that can't be read.
 priv fn validate_update(
-    dp: Dispatcher, bot: Bot, text: str, data: Map<str, std.json.Value>,
+    dp: Dispatcher, bot: Bot, text: str, data: Map<str, std.json.Value>, bots: [Bot] = [],
 ) -> Option<(types.Update, std.json.Value)> needs { App, client.Session, std.sys.Clock, std.Log } {
+    let refused = match move (try types.read_json<types.Update>("Update", text)) { .Ok(read) => return .Some(move read), .Err(e) => e }
     let raw: std.json.Value = std.json.Value.parse(text) ?? .Null
-    let reason = ""
-    let failure: Error = match (try std.json.decode<types.Update>(text)) {
-        .Ok(update) => return .Some((update.clone(), move raw)),
-        .Err(bad) => {
-            reason = match bad.path() {
-                .Some(path) if bad.found is .Missing => "missing at $path",
-                .Some(path) => "expected ${bad.expected}, found ${bad.found} at $path",
-                .None => bad.format_in(text),
-            }
-            .Decode { message: "Failed to deserialize object", original: bad.format(), data: text.clone() }
-        },
-    }
-    let id: Option<i64> = match raw.get_view("update_id") { .Some(v) => v.as_i64(), .None => .None }
+    let id: Option<i64> = match raw.get_view("update_id") { .Some(.Number(n)) => try std.num.parse_i64(n.text), _ => .None }
     let shown = match id { .Some(n) => "$n", .None => "None" }
-    std.Log.log(.Error, loggers.WEBHOOK, "Update id=$shown is skipped because it can't be validated by bot id=${bot.id()}: 1 validation errors, first: $reason")
+    std.Log.log(.Error, loggers.WEBHOOK, "Update id=$shown is skipped because it can't be validated by bot id=${bot.id()}: ${refused.issues.len()} validation errors, first: ${refused.issues[0].kind} at ${refused.issues[0].loc_text()}")
     std.Log.log(.Debug, loggers.WEBHOOK, "Skipped update: $text")
     let .Some(update_id) = id else { return .None }
     let ctx = Context {
         bot: bot.clone(), update: types.Update { update_id }, raw: move raw, event_type: "error",
-        error: .Some(types.Ref.new(move failure)), data: dp.workflow(data),
+        error: .Some(types.Ref.new(refused.into_error())), data: dp.workflow(data), bots: bots.to_vec(), dispatcher: .Some(dp.info()),
     }
     let answer = dp.router.propagate_event("error", [], mut ctx)
     // The update is skipped anyway: a failing error handler must not make Telegram send it again.
@@ -189,7 +182,8 @@ priv fn Dispatcher.through_errors(dp: Dispatcher, mut ctx: Context) -> Outcome
     needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log }
 {
     let result = dp.through_user_context(mut ctx)
-    if result is .Failed(e) {
+    // Like the exceptions of Python, these two go past the error handlers.
+    if result is .Failed(e) && !result.is_skip() && !result.is_cancel() {
         ctx.error = .Some(types.Ref.new(e.clone()))
         ctx.event_type = "error"
         let answer = dp.router.propagate_event("error", [], mut ctx)

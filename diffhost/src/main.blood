@@ -17,6 +17,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, st
             let job = std.json.decode<Job>(line)?
             match job.op {
                 "type" => round_trip(job.name, job.text)?,
+                "validate" => validated(job.name, job.text)?,
+                "response" => verdict(try aiogram.types.validate_response(job.name, std.json.Value.parse(job.text)?)),
                 "method" => form(bot, job.name, job.text)?,
                 "shortcut" => shortcut(bot, job.name, job.text, job.args)?,
                 _ => "unknown op",
@@ -31,4 +33,19 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, st
         out.push_byte('\n')
     }
     std.sys.Stdio.write_out(out)?
+}
+
+/// What the strict decoder takes after the conversions, or the errors pydantic has.
+priv fn validated(class: str, text: str) -> str fails { std.json.Bad } {
+    let r = try aiogram.types.validate(class, std.json.Value.parse(text)?)
+    match r { .Ok(v) => round_trip(class, std.json.encode(v))?, .Err(_) => verdict(r) }
+}
+priv fn verdict(r: Result<std.json.Value, aiogram.types.ValidationError>) -> str {
+    match r {
+        .Ok(v) => std.json.encode(v),
+        .Err(e) => {
+            let all: Vec<str> = ["${i.kind} ${i.loc_text()}" for i in e.issues]
+            "!${std.json.encode((all, e.to_text()))}"
+        },
+    }
 }
