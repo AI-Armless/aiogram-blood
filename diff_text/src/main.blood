@@ -124,6 +124,9 @@ fn element(v: std.json.Value) -> aiogram.utils.formatting.Text fails { std.json.
     }
 }
 
+@derive(aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "press")
+struct Press { n: i64, what: str }
 @derive(std.Json)
 struct Steps { tree: std.json.Value, slices: Vec<(Option<i64>, Option<i64>)> = [], add: Vec<std.json.Value> = [] }
 fn tree(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
@@ -160,8 +163,11 @@ fn lists(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
     })
 }
 
+@derive(aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "press")
+struct Press { n: i64, what: str }
 @derive(std.Json)
-struct Step { op: str, n: i64 = 0, width: Option<i64> = .None, sizes: Vec<i64> = [], repeat: bool = false, rows: Vec<Vec<str>> = [] }
+struct Step { op: str, n: i64 = 0, what: str = "", width: Option<i64> = .None, sizes: Vec<i64> = [], repeat: bool = false, rows: Vec<Vec<str>> = [] }
 @derive(std.Json)
 struct Keyboard { inline: bool, from: std.json.Value, steps: Vec<Step>, options: std.json.Value }
 fn keyboard(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
@@ -175,6 +181,7 @@ fn keyboard(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
                 match s.op {
                     "add" => b.add(inline_buttons(s.n, mut made)),
                     "button" => b.button(text: "b$made", callback_data: .Some("c")),
+                    "typed" => b.callback_button(Press { n: s.n, what: s.what.clone() }, text: "b$made")?,
                     "row" => b.row(inline_buttons(s.n, mut made), s.width)?,
                     "adjust" => b.adjust(s.sizes, s.repeat)?,
                     "attach" => b.attach(aiogram.utils.keyboard.InlineKeyboardBuilder.with_rows([[ aiogram.types.InlineKeyboardButton { text: t.clone() } for t in r ] for r in s.rows])?),

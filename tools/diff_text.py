@@ -20,6 +20,7 @@ R = random.Random(SEED); G["R"].seed(SEED)
 
 import aiogram.types as T, aiogram.utils.formatting as F, aiogram.utils.link as L, aiogram.utils.markdown as MD
 from aiogram import Bot
+from aiogram.filters.callback_data import CallbackData
 from aiogram.client.default import Default, DefaultBotProperties
 from aiogram.methods import SendMessage
 from aiogram.utils import auth_widget, keyboard, media_group, serialization, text_decorations as TD, web_app
@@ -127,6 +128,8 @@ def gen_lists():
             "numbered": lambda: F.as_numbered_list(*i, **n), "section": lambda: F.as_section(t, *i), "marked_section": lambda: F.as_marked_section(t, *i, **m),
             "numbered_section": lambda: F.as_numbered_section(t, *i, **n), "key_value": lambda: F.as_key_value(t, i[0])}[k]())
     return a, run
+class Press(CallbackData, prefix="press"):
+    n: int; what: str
 def gen_keyboard():
     inline = R.random() < .5; w = 8 if inline else 10
     B, M, K, key = (keyboard.InlineKeyboardBuilder, T.InlineKeyboardMarkup, T.InlineKeyboardButton, "inline_keyboard") if inline else (keyboard.ReplyKeyboardBuilder, T.ReplyKeyboardMarkup, T.KeyboardButton, "keyboard")
@@ -135,7 +138,8 @@ def gen_keyboard():
     rows = lambda big: [[{"text": f"r{i}.{j}"} for j in range(R.randrange(0, w + (3 if big else 1)))] for i in range(R.choice([0, 1, 3, 40 if big else 2]))]
     steps = []
     for _ in range(R.randrange(0, 7)):
-        o = R.choice(["add", "button", "row", "adjust", "adjust", "attach", "copy"]); s = {"op": o}
+        o = R.choice(["add", "button", "row", "adjust", "adjust", "attach", "copy"] + ["typed"] * inline); s = {"op": o}
+        if o == "typed": s["n"] = R.choice([0, -5, 2**40]); s["what"] = R.choice([text(3), "a:b", "x" * 50, "x" * 51, "ж" * 30])
         if o in ("add", "row"): s["n"] = R.choice([0, 1, 2, w, w + 1, 25, 60])
         if o == "row": s["width"] = R.choice([None, None, 1, 3, w, 0, w + 1, -1])
         if o == "adjust": s["sizes"] = [R.choice([1, 2, 3, w, 1, 2, 3, 0, w + 1, -1]) for _ in range(R.randrange(0, 4))]; s["repeat"] = R.random() < .5
@@ -148,11 +152,12 @@ def gen_keyboard():
         except ValueError as e: raise ValueError(row_error(str(e)))
         log, made = [], 0
         for s in steps:
-            bs = [K(text=str(made + i)) for i in range(s.get("n", 0))]
+            bs = [K(text=str(made + i)) for i in range(s["n"] if s["op"] in ("add", "row") else 0)]
             try:
                 if s["op"] == "add": made += len(bs); b.add(*bs)
                 elif s["op"] == "row": made += len(bs); b.row(*bs, width=s["width"])
                 elif s["op"] == "button": b.button(text=f"b{made}", **({"callback_data": "c"} if inline else {}))
+                elif s["op"] == "typed": b.button(text=f"b{made}", callback_data=Press(n=s["n"], what=s["what"]))
                 elif s["op"] == "adjust": b.adjust(*s["sizes"], repeat=s["repeat"])
                 elif s["op"] == "attach": b.attach(B(markup=[[K(text=t) for t in r] for r in s["rows"]]))
                 else: b = b.copy()
