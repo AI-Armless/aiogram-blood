@@ -151,7 +151,11 @@ priv fn handle_delete_business_messages(mut w: World, m: aiogram.methods.DeleteB
     let connection = w.business_connections[w.business_connection_at(m.business_connection_id)?].id.clone()
     let held: Vec<(u64, Vec<i64>)> = []
     for c in 0..w.chats.len() {
-        let ids = [x.message_id for x in w.chats[c].messages if m.message_ids.contains(x.message_id) && x.business_connection_id == .Some(connection.clone())]
+        let ids: Vec<i64> = []
+        for x in w.chats[c].messages {
+            // An update made by hand can bring a second message with the same id; one call deletes one.
+            if m.message_ids.contains(x.message_id) && x.business_connection_id == .Some(connection.clone()) && !ids.contains(x.message_id) { ids.push(x.message_id) }
+        }
         if ids.len() > 0 { held.push((c, move ids)) }
     }
     if held.len() > 1 { fail rejections.MIXED_CHATS.reject() }

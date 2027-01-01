@@ -161,6 +161,12 @@ test "a business chat" {
         bob.delete_business_messages([id])?
         bob.delete_business_messages([404])?
         assert saw("deleted_business_messages", "message_ids") == "[$id], [404]" && env.chat(customer)?.messages.is_empty()
+        // Of two messages with one id, which only a test can make, the bot deletes one at a time.
+        bob.send("one")?
+        let twin = env.last_message(customer)?.message_id
+        bob.send_with(.Some("other"), deliver: false) { m => m.message_id = twin }?
+        env.bot().delete_business_messages(business_connection_id: connection.clone(), message_ids: [twin, twin])?
+        assert env.chat(customer)?.messages.len() == 1 && env.last_text(customer)? == "other"
     }
 }
 
