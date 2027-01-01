@@ -325,13 +325,16 @@ def gen_mo():
             if R.random() < .4: c.add((i, i + "s"), tuple(f"{l}:ctx:{n}" for n in range(c.num_plurals)), context="menu") if R.random() < .5 else c.add(i, f"{l}:ctx", context="menu")
         os.makedirs(f"{root}/{l}/LC_MESSAGES")
         with open(f"{root}/{l}/LC_MESSAGES/messages.mo", "wb") as f: write_mo(f, c)
-    if R.random() < .4:
+    spoiled = R.random() < .4
+    if spoiled:
         p = f"{root}/{l}/LC_MESSAGES/messages.mo"
         with open(p, "wb") as f: f.write(raw_mo())
     open(f"{root}/messages.pot", "w").close()
     if R.random() < .2: os.makedirs(f"{root}/empty")
-    if R.random() < .05: os.makedirs(f"{root}/xx/LC_MESSAGES"); open(f"{root}/xx/LC_MESSAGES/messages.po", "w").close()
-    if R.random() < .1:
+    # One broken locale at most: with two, the order of the directory decides which is reported.
+    source_only = not spoiled and R.random() < .1
+    if source_only: os.makedirs(f"{root}/xx/LC_MESSAGES"); open(f"{root}/xx/LC_MESSAGES/messages.po", "w").close()
+    if not source_only and R.random() < .1:
         p = f"{root}/{l}/LC_MESSAGES/messages.mo"; b = bytearray(open(p, "rb").read())
         b[R.choice([0, 6, 8, 16, 30])] ^= 0xff; open(p, "wb").write(b[:R.choice([len(b), len(b) // 2, 10])])
     a = {"path": root, "ask": [[R.choice(ids + ["nope"]), R.choice([None, "many", ""]), R.choice([0, 1, 2, 5, 11, 21, 100, -1]), R.choice([None, "xx", *LANGS])] for _ in range(40)],

@@ -44,7 +44,13 @@ test "model_validate checks constants and reads by Python's names too" {
     assert aiogram.types.peek(m.from_user) is .Some(u) && u.id == 7 && m.date.unix == 5
 }
 
-test "the strict decoder takes fractions of a second and no milliseconds" {
+test "the strict decoder takes fractions of a second, and milliseconds far from 1970" {
     assert std.json.decode<aiogram.types.DateTime>("1.5")?.unix == 2 && std.json.decode<aiogram.types.DateTime>("-3")?.unix == -3
-    assert (try std.json.decode<aiogram.types.DateTime>("20000000001")) is .Err(_) && std.json.decode<aiogram.types.DateTimeUnion>("20000000001")? is .Unix(20000000001)
+    for c in [("20000000000", 20000000000i64), ("20000000001", 20000000), ("20000000000.5", 20000000), ("-20000000001", -20000000), ("1700000000500", 1700000000), ("1700000001500.0", 1700000002), ("253402300799000", 253402300799)] {
+        assert std.json.decode<aiogram.types.DateTime>(c.0)?.unix == c.1
+    }
+    for bad in ["253402300800000", "-62135596801000", "1e300", "\"5\""] { assert (try std.json.decode<aiogram.types.DateTime>(bad)) is .Err(_) }
+    assert std.json.decode<aiogram.types.DateTimeUnion>("20000000001")? is .Unix(20000000001) && std.json.decode<aiogram.types.DateTimeUnion>("1700000000499.5")? is .Unix(1700000000)
+    let link: aiogram.types.MessageOriginHiddenUser = aiogram.types.model_validate("MessageOriginHiddenUser", json(r#"{"date":"9999-12-31T23:59:59Z","sender_user_name":"x"}"#))?
+    assert link.date.unix == 253402300799
 }

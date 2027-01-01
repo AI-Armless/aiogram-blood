@@ -153,7 +153,7 @@ priv fn Checker.check(mut c: Checker, kind: str, v: std.json.Value) -> std.json.
         "i" => c.integer(v),
         "f" => c.float(v),
         "s" => if v is .Str(_) { v.clone() } else { c.refuse("string_type", "Input should be a valid string", v) },
-        "d" => c.datetime(v),
+        "d" | "e" | "r" => c.datetime(v, kind),
         "t" => c.refuse(if v is .Str(_) | .Number(_) { "time_delta_parsing" } else { "time_delta_type" }, "Input should be a valid timedelta", v),
         "x" => c.refuse("is_instance_of", "Input should be an instance of InputFile", v),
         "=" => c.constant(of, v),
@@ -403,8 +403,10 @@ priv fn Checker.float(mut c: Checker, v: std.json.Value) -> std.json.Value {
 
 // Dates -----------------------------------------------------------------------------------------
 
-/// Microseconds since 1970 of a date. Numbers are seconds, or milliseconds when they are too large for that.
-priv fn Checker.datetime(mut c: Checker, v: std.json.Value) -> std.json.Value {
+/// A date as a number. Numbers are seconds, or milliseconds when they are too large for that (years before 1336 and
+/// after 2603), which the decoder of [[DateTime]] knows too. Of the kind `e` the result is always in seconds, and of the
+/// kind `r` in whole ones.
+priv fn Checker.datetime(mut c: Checker, v: std.json.Value, kind: str) -> std.json.Value {
     let found: Result<i64, str> = match v {
         .Number(n) => if is_integer(n.text) {
             // More digits than that are out of range in any unit.
@@ -421,7 +423,11 @@ priv fn Checker.datetime(mut c: Checker, v: std.json.Value) -> std.json.Value {
     match found {
         .Ok(us) => {
             c.converted += 1
-            if us % 1_000_000 == 0 { std.json.Value.from_i64(us / 1_000_000) } else { std.json.Value.from_f64(us.to_f64() / 1_000_000.0) }
+            let seconds = std.i64.div_floor(us, 1_000_000)
+            let rest = std.i64.rem_floor(us, 1_000_000)
+            if kind == "r" { return std.json.Value.from_i64(if rest > 500_000 || (rest == 500_000 && seconds % 2 != 0) { seconds + 1 } else { seconds }) }
+            let unit: i64 = if kind == "d" && (seconds >= LAST_SECOND || seconds < 0 - LAST_SECOND) { 1000 } else { 1_000_000 }
+            if us % unit == 0 { std.json.Value.from_i64(us / unit) } else { std.json.Value.from_f64(us.to_f64() / unit.to_f64()) }
         },
         .Err(why) => c.refuse("datetime_parsing", "Input should be a valid datetime, $why", v),
     }
@@ -430,12 +436,13 @@ priv const TOO_LATE: str = "dates after 9999 are not supported as unix timestamp
 priv const TOO_EARLY: str = "dates before 0000 are not supported as unix timestamps"
 priv fn in_range(seconds: i64, us: i64) -> Result<i64, str> {
     if seconds > 253_402_300_799 { return .Err(TOO_LATE.clone()) }
-    if seconds < -62_135_596_800 { return .Err(TOO_EARLY.clone()) }
+    if seconds < -62_167_219_200 { return .Err(TOO_EARLY.clone()) }
+    if seconds < -62_135_596_800 { return .Err("year 0 is out of range") }
     .Ok(seconds * 1_000_000 + us)
 }
 /// `n` seconds or milliseconds and `us` microseconds.
 priv fn moment(n: i64, us: i64) -> Result<i64, str> {
-    if n <= LAST_SECOND && n >= 0 - LAST_SECOND { return in_range(n, us) }
+    if n < LAST_SECOND + (if us == 0 { 1 } else { 0 }) && n >= 0 - LAST_SECOND { return in_range(n, us) }
     in_range(std.i64.div_floor(n, 1000), std.i64.rem_floor(n, 1000) * 1000 + us / 1000)
 }
 priv fn moment_of(x: f64) -> Result<i64, str> {
