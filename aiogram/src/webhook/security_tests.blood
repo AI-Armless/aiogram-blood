@@ -1,0 +1,37 @@
+/// Ported from tests/test_webhook/test_security.py.
+namespace aiogram.webhook.security_tests
+
+test "addresses and networks" {
+    let f = aiogram.webhook.IPFilter.new(["127.0.0.1", "192.168.0.32", "10.111.0.0/24"])?
+    for (ip, want) in [
+        ("127.0.0.1", true), ("127.0.0.2", false), ("192.168.0.32", true), ("192.168.0.33", false), ("10.111.0.5", true),
+        ("10.111.0.100", true), ("10.111.1.100", false), ("10.111.0.0", false), ("10.111.0.255", false), ("10.111.0.1", true), ("10.111.0.254", true),
+    ] { assert f.check(ip)? == want }
+    assert !aiogram.webhook.IPFilter.new()?.check("127.0.0.1")?
+}
+
+test "Telegram's networks" {
+    let f = aiogram.webhook.IPFilter.telegram()
+    for ip in ["91.108.4.50", "149.154.160.20", "91.108.6.79", "149.154.167.220", "149.154.175.254"] { assert f.check(ip)? }
+    for ip in ["91.108.8.1", "149.154.176.1", "91.108.4.0", "91.108.7.255"] { assert !f.check(ip)? }
+}
+
+test "what is neither is refused" {
+    let f = aiogram.webhook.IPFilter.new()?
+    for ip in ["42", "", "1.2.3", "1.2.3.4.5", "1.2.3.256", "01.2.3.4", "1.2.3.", "1.2.3.4 ", "::1", "localhost", "1.2.3.4/33", "1.2.3.4/24", "1.2.3.0/x", "1.2.3.0/", "1.2.3.0/255.0.255.0"] {
+        assert (try f.allow(ip)) is .Err(.Raised { .. })
+    }
+    for ip in ["", "::1", "1.2.3.4/32", " 1.2.3.4"] { assert (try f.check(ip)) is .Err(.Raised { .. }) }
+}
+
+test "the forwarded address goes first, and the left-most one counts" {
+    let f = aiogram.webhook.IPFilter.telegram()
+    let good = "149.154.167.220"
+    assert aiogram.webhook.check_ip(f, .Some(good.clone()), .Some("10.0.0.1"))? == (good.clone(), true)
+    assert aiogram.webhook.check_ip(f, .Some("$good,10.111.0.2"), .None)? == (good.clone(), true)
+    assert aiogram.webhook.check_ip(f, .Some("10.111.0.2,$good"), .None)? == ("10.111.0.2", false)
+    assert aiogram.webhook.check_ip(f, .Some(""), .Some(good.clone()))? == (good.clone(), true)
+    assert aiogram.webhook.check_ip(f, .None, .Some("10.0.0.1"))? == ("10.0.0.1", false)
+    assert aiogram.webhook.check_ip(f, .None, .None)? == ("", false)
+    assert (try aiogram.webhook.check_ip(f, .Some("unknown"), .Some(good.clone()))) is .Err(_)
+}

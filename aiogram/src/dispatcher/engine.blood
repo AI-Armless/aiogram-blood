@@ -1,18 +1,42 @@
 /// How an event travels through routers, filters, middlewares and handlers.
 ///
-/// Python passes `data` as `**kwargs`, so every level works on its own copy: what a level adds is
-/// seen below it and forgotten when it returns. Here the levels share one [[Context]], and each
-/// one puts `data`, `handler` and `router` back on the way out.
+/// Python keeps `data` in a dict. The middlewares of one chain share the same dict, so what an
+/// inner one adds is there for an outer one after `next` returns; then `**kwargs` makes a copy for
+/// what the chain wraps (a router, a handler), and nothing that happens below comes back. Here
+/// everybody shares one [[Context]], and [[in_scope]] is that copy: it puts the parts that live in
+/// Python's `data` back on the way out.
 namespace aiogram
 
-/// The fields of a [[Context]] that are scoped to one level.
-priv struct Scope { data: Map<str, std.json.Value>, router: str }
-priv fn Scope.enter(ctx: Context) -> Scope { Scope { data: ctx.data.clone(), router: ctx.router.clone() } }
-priv fn Scope.leave(move s: Scope, mut ctx: Context) {
-    let Scope { data, router } = move s
+/// The parts of a [[Context]] that are entries of `data` in Python.
+priv struct Scope {
+    data: Map<str, std.json.Value>,
+    router: str,
+    handler: Option<HandlerInfo>,
+    event_context: EventContext,
+    state: Option<fsm.FSMContext>,
+    raw_state: Option<str>,
+}
+priv fn enter_scope(ctx: Context) -> Scope {
+    Scope {
+        data: ctx.data.clone(), router: ctx.router.clone(), handler: ctx.handler.clone(),
+        event_context: ctx.event_context.clone(), state: ctx.state.clone(), raw_state: ctx.raw_state.clone(),
+    }
+}
+priv fn leave_scope(move s: Scope, mut ctx: Context) {
+    let Scope { data, router, handler, event_context, state, raw_state } = move s
     ctx.data = move data
     ctx.router = move router
-    ctx.handler = .None
+    ctx.handler = move handler
+    ctx.event_context = move event_context
+    ctx.state = move state
+    ctx.raw_state = move raw_state
+}
+/// Runs `body` on a copy of `data`.
+pub fn in_scope(mut ctx: Context, body: (mut Context) -> Outcome) -> Outcome {
+    let scope = enter_scope(ctx)
+    let result = body(mut ctx)
+    leave_scope(move scope, mut ctx)
+    move result
 }
 
 /// Offers the event to `router` and the routers below it (`Router.propagate_event`). `inner` are
@@ -20,66 +44,78 @@ priv fn Scope.leave(move s: Scope, mut ctx: Context) {
 pub fn Router.propagate_event(router: Router, event_type: str, inner: [str], mut ctx: Context) -> Outcome
     needs { App, client.Session, std.sys.Clock }
 {
-    let scope = Scope.enter(ctx)
+    let scope = enter_scope(ctx)
     ctx.router = router.name.clone()
     let result: Outcome = match router.observer(event_type) {
         .Some(o) => run_middlewares(o.outer_middlewares, 0, mut ctx, { mut c => ask_router(router, event_type, inner, mut c) }),
         .None => ask_router(router, event_type, inner, mut ctx),
     }
-    Scope.leave(move scope, mut ctx)
+    leave_scope(move scope, mut ctx)
     move result
 }
 
 /// The router's filters, then its handlers, then its children.
 priv fn ask_router(router: Router, event_type: str, inner: [str], mut ctx: Context) -> Outcome needs { App, client.Session, std.sys.Clock } {
-    let scope = Scope.enter(ctx)
+    let scope = enter_scope(ctx)
+    let result = ask_router_here(router, event_type, inner, mut ctx)
+    leave_scope(move scope, mut ctx)
+    move result
+}
+priv fn ask_router_here(router: Router, event_type: str, inner: [str], mut ctx: Context) -> Outcome needs { App, client.Session, std.sys.Clock } {
     let chain: Vec<str> = inner.to_vec()
     if router.observer(event_type) is .Some(o) {
         let failure: Option<Error> = .None
         let passed = check_all(o.root_filters, mut ctx) catch { e => { failure = .Some(e); false } }
-        if !passed {
-            Scope.leave(move scope, mut ctx)
-            return match move failure { .Some(e) => .Failed(move e), .None => .Unhandled }
-        }
+        if move failure is .Some(e) { return .Failed(move e) }
+        if !passed { return .Unhandled }
         for m in o.inner_middlewares { chain.push(m.clone()) }
         let response = o.trigger(chain, mut ctx)
-        if !(response is .Unhandled) {
-            Scope.leave(move scope, mut ctx)
-            return if response is .Rejected { .Unhandled } else { move response }
-        }
+        if response is .Rejected { return .Unhandled }
+        if !(response is .Unhandled) { return move response }
     }
     let result: Outcome = .Unhandled
     for child in router.sub_routers {
         result = child.propagate_event(event_type, chain, mut ctx)
         if !(result is .Unhandled) { break }
     }
-    Scope.leave(move scope, mut ctx)
     move result
 }
 
 /// The first handler whose filters pass (`TelegramEventObserver.trigger`).
 pub fn Observer.trigger(o: Observer, inner: [str], mut ctx: Context) -> Outcome needs { App, client.Session, std.sys.Clock } {
-    let scope = Scope.enter(ctx)
+    o.trigger_with(inner, mut ctx, { name, mut c => call_handler(name, mut c) })
+}
+
+/// [[Observer.trigger]] with another way to run a handler: `call` gets its name.
+pub fn Observer.trigger_with(o: Observer, inner: [str], mut ctx: Context, call: (str, mut Context) -> Outcome) -> Outcome
+    needs { App, client.Session, std.sys.Clock }
+{
+    let scope = enter_scope(ctx)
+    let result = o.trigger_here(inner, mut ctx, call)
+    leave_scope(move scope, mut ctx)
+    move result
+}
+priv fn Observer.trigger_here(o: Observer, inner: [str], mut ctx: Context, call: (str, mut Context) -> Outcome) -> Outcome
+    needs { App, client.Session, std.sys.Clock }
+{
     for h in o.handlers {
-        let before = ctx.data.clone()
         ctx.handler = .Some(HandlerInfo { name: h.name.clone(), flags: h.flags.clone() })
-        let failure: Option<Error> = .None
-        let passed = check_all(h.filters, mut ctx) catch { e => { failure = .Some(e); false } }
-        if move failure is .Some(e) {
-            Scope.leave(move scope, mut ctx)
-            return .Failed(move e)
+        if !h.filters.is_empty() {
+            let before = enter_scope(ctx)
+            let failure: Option<Error> = .None
+            let passed = check_all(h.filters, mut ctx) catch { e => { failure = .Some(e); false } }
+            if move failure is .Some(e) { return .Failed(move e) }
+            if !passed {
+                leave_scope(move before, mut ctx)
+                continue
+            }
         }
-        if !passed {
-            ctx.data = move before
-            continue
-        }
-        let result = run_middlewares(inner, 0, mut ctx, { mut c => call_handler(h.name, mut c) })
-        // Python keeps the data of a skipped handler's filters for the handlers after it.
+        let result = run_middlewares(inner, 0, mut ctx, { mut c => in_scope(mut c, { mut own => call(h.name, mut own) }) })
+        // What the filters and inner middlewares of a skipped handler added stays for the handlers
+        // after it, as in Python.
         if result is .Skip { continue }
-        Scope.leave(move scope, mut ctx)
         return move result
     }
-    Scope.leave(move scope, mut ctx)
     .Unhandled
 }
 
@@ -87,16 +123,11 @@ priv fn call_handler(name: str, mut ctx: Context) -> Outcome needs { App } {
     App.handle(name, mut ctx) catch { e => .Failed(e) }
 }
 
-/// `middlewares[i..]` around `last`, the first one outermost. Each one sees its own changes of
-/// `data` after `next` returns, not those made below it.
+/// `middlewares[i..]` around `last`, the first one outermost. They all work on the same
+/// `ctx.data`; `last` copies it if it needs its own ([[in_scope]]).
 pub fn run_middlewares(middlewares: [str], i: u64, mut ctx: Context, last: (mut Context) -> Outcome) -> Outcome needs { App } {
     if i >= middlewares.len() { return last(mut ctx) }
-    App.around(middlewares[i], mut ctx, { mut c =>
-        let data = c.data.clone()
-        let result = run_middlewares(middlewares, i + 1, mut c, last)
-        c.data = move data
-        move result
-    }) catch { e => .Failed(e) }
+    App.around(middlewares[i], mut ctx, { mut c => run_middlewares(middlewares, i + 1, mut c, last) }) catch { e => .Failed(e) }
 }
 
 /// Whether every filter passes. Their data stays in `ctx`.

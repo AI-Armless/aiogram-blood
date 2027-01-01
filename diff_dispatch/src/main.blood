@@ -1,0 +1,313 @@
+/// Every named handler, filter and middleware of a case does what the case says, and logs what it
+/// sees. The log, with the framework's own records in between, is the answer.
+namespace diff_dispatch
+
+/// What one name does.
+@derive(std.Json)
+pub struct Act {
+    pub r#do: str = "",
+    /// What to return, or to raise.
+    pub out: str = "done",
+    pub add: Map<str, std.json.Value> = Map.new(),
+    pub drop: Vec<str> = [],
+    pub raw_state: Option<str> = .None,
+    pub key: str = "",
+}
+
+@derive(std.Json)
+pub struct FilterSpec {
+    pub kind: str,
+    pub name: str = "",
+    pub of: Vec<FilterSpec> = [],
+}
+@derive(std.Json)
+pub struct HandlerSpec { pub name: str, pub filters: Vec<FilterSpec> = [], pub flags: Map<str, std.json.Value> = Map.new() }
+@derive(std.Json)
+pub struct ObserverSpec {
+    pub filters: Vec<FilterSpec> = [],
+    pub outer: Vec<str> = [],
+    pub inner: Vec<str> = [],
+    pub handlers: Vec<HandlerSpec> = [],
+}
+@derive(std.Json)
+pub struct RouterSpec {
+    pub name: str,
+    pub observers: Map<str, ObserverSpec> = Map.new(),
+    pub startup: Vec<str> = [],
+    pub shutdown: Vec<str> = [],
+    pub children: Vec<RouterSpec> = [],
+}
+@derive(std.Json)
+pub struct Case {
+    pub op: str,
+    pub router: RouterSpec = RouterSpec { name: "" },
+    pub update_observer: ObserverSpec = ObserverSpec {},
+    pub acts: Map<str, Act> = Map.new(),
+    pub data: Map<str, std.json.Value> = Map.new(),
+    pub kwargs: Map<str, std.json.Value> = Map.new(),
+    pub strategy: str = "",
+    pub key_on_sender_chat: bool = false,
+    pub disable_fsm: bool = false,
+    pub storage: Act = Act {},
+    pub isolation: Act = Act {},
+    /// The update as text, invalid ones included.
+    pub update: str = "",
+    pub skip_events: Vec<str> = [],
+    /// What an IP filter allows, and what is asked.
+    pub allow: Vec<str> = [],
+    pub ask: Vec<str> = [],
+}
+
+// What a step sees
+
+priv fn sorted_json(m: Map<str, std.json.Value>) -> str {
+    let keys: Vec<str> = [k.clone() for k in m.keys_view()]
+    keys.sort()
+    let parts: Vec<str> = []
+    for k in keys { if m.get_view(k) is .Some(v) { parts.push("$k=${std.json.encode(v)}") } }
+    std.text.join(parts, ",")
+}
+priv fn show_id(v: Option<i64>) -> str { match v { .Some(n) => "$n", .None => "None" } }
+priv fn show_text(v: Option<str>) -> str { match v { .Some(s) => s.clone(), .None => "None" } }
+priv fn key_text(k: aiogram.fsm.StorageKey) -> str {
+    "${k.bot_id}:${k.chat_id}:${k.user_id}:${show_id(k.thread_id)}:${show_text(k.business_connection_id)}:${k.destiny}:${k.is_guest}"
+}
+priv fn context_text(e: aiogram.EventContext) -> str {
+    let sender: Option<i64> = match aiogram.types.peek(e.sender_chat) { .Some(c) => .Some(c.id), .None => .None }
+    "${show_id(e.chat_id())}/${show_id(e.user_id())}/${show_id(e.thread_id)}/${show_text(e.business_connection_id)}/${e.is_guest}/${show_id(sender)}"
+}
+priv fn seen(ctx: aiogram.Context) -> str {
+    let handler = match ctx.handler { .Some(h) => "${h.name}{${sorted_json(h.flags)}}", .None => "None" }
+    let state = match ctx.state { .Some(s) => key_text(s.key), .None => "None" }
+    let error = match aiogram.types.peek(ctx.error) { .Some(e) => e.to_text(), .None => "None" }
+    "${ctx.event_type} [${sorted_json(ctx.data)}] router=${ctx.router} handler=$handler state=$state raw=${show_text(ctx.raw_state)} ctx=${context_text(ctx.event_context)} error=$error"
+}
+priv fn shown(o: aiogram.Outcome) -> str {
+    match o {
+        .Done => "done",
+        .Reply(r) => "reply ${r.method}",
+        .Value(v) => "value ${std.json.encode(v)}",
+        .Unhandled => "unhandled",
+        .Rejected => "rejected",
+        .Skip => "raise skip",
+        .Cancel => "raise cancel",
+        .Failed(e) => "raise ${e.to_text()}",
+    }
+}
+priv fn note(line: str) needs { std.Log } { std.Log.log(.Info, "trace", line) }
+
+priv fn act_of(c: Case, name: str) -> view Act from { c } {
+    match c.acts.get_view(name) { .Some(a) => a, .None => c.storage }
+}
+/// The outcome called `out`.
+priv fn produce(out: str, name: str, ctx: aiogram.Context) -> aiogram.Outcome needs { std.sys.Clock } fails { aiogram.Error } {
+    match out {
+        "done" => .Done,
+        "value" => .Value(.Str(name.clone())),
+        "reply" => ctx.reply_with(aiogram.methods.SendMessage { chat_id: .Some(.Id(1)), text: name.clone() })?,
+        "unhandled" => .Unhandled,
+        "rejected" => .Rejected,
+        "skip" => .Skip,
+        "cancel" => .Cancel,
+        _ => { fail .Misuse { message: "boom $name" } },
+    }
+}
+priv fn change(a: Act, mut ctx: aiogram.Context) {
+    a.add.for_each { k, v => { ctx.data.insert(k.clone(), v.clone()) } }
+    for k in a.drop { let _ = ctx.data.shift_remove(k) }
+    if a.raw_state is .Some(s) { ctx.raw_state = .Some(s.clone()) }
+}
+priv fn is_exception(o: aiogram.Outcome) -> bool { o is .Failed(_) | .Skip | .Cancel }
+
+layer App.Tree(move c: Case): aiogram.App needs { std.Log, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) { fill(c.router, mut dp) }
+
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        note("handler $name ${seen(ctx)}")
+        let a = act_of(c, name)
+        let out = produce(a.out, name, ctx)?
+        // Nothing of this may be seen again.
+        ctx.put("leak", name)
+        ctx.raw_state = .Some("leak")
+        ctx.router = "leak"
+        ctx.handler = .None
+        ctx.state = .None
+        ctx.event_context = aiogram.EventContext {}
+        move out
+    }
+
+    fn check(name: str, mut ctx: aiogram.Context) -> bool fails { aiogram.Error } {
+        note("filter $name ${seen(ctx)}")
+        let a = act_of(c, name)
+        match a.r#do {
+            "raise" => { fail .Misuse { message: "boom $name" } },
+            "fail" => { change(a, mut ctx); false },
+            "has" => ctx.data.contains(a.key),
+            "raw_state" => ctx.raw_state is .Some(s) && s == a.key,
+            _ => { change(a, mut ctx); true },
+        }
+    }
+
+    fn around(name: str, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome fails { aiogram.Error } {
+        note("+$name ${seen(ctx)}")
+        let a = act_of(c, name)
+        if a.r#do == "stop" { return produce(a.out, name, ctx)? }
+        change(a, mut ctx)
+        if a.r#do == "raise_before" { return produce(a.out, name, ctx)? }
+        let result = if a.r#do == "new_data" {
+            aiogram.in_scope(mut ctx, { mut own => { own.put("own_$name", true); next(mut own) } })
+        } else {
+            next(mut ctx)
+        }
+        if a.r#do == "twice" {
+            note("=$name ${shown(result)} ${seen(ctx)}")
+            if !is_exception(result) { result = next(mut ctx) }
+        }
+        note("-$name ${shown(result)} ${seen(ctx)}")
+        match a.r#do {
+            "raise_after" => if is_exception(result) { move result } else { produce(a.out, name, ctx)? },
+            "swallow" => if is_exception(result) { produce(a.out, name, ctx)? } else { move result },
+            "override" => if is_exception(result) { move result } else { produce(a.out, name, ctx)? },
+            _ => move result,
+        }
+    }
+
+    fn on_startup(name: str, mut ctx: aiogram.LifecycleContext) fails { aiogram.Error } { lifecycle(c, name, mut ctx)? }
+    fn on_shutdown(name: str, mut ctx: aiogram.LifecycleContext) fails { aiogram.Error } { lifecycle(c, name, mut ctx)? }
+}
+
+priv fn lifecycle(c: Case, name: str, mut ctx: aiogram.LifecycleContext) needs { std.Log } fails { aiogram.Error } {
+    note("callback $name [${sorted_json(ctx.data)}] router=${ctx.router} bot=${ctx.bot.id()} bots=${ctx.bots.len()}")
+    if act_of(c, name).out == "boom" { fail .Misuse { message: "boom $name" } }
+    ctx.data.insert("leak", .Bool(true))
+}
+
+// Building the tree
+
+priv fn filter_of(f: FilterSpec) -> aiogram.Filter {
+    match f.kind {
+        "and" => .And([filter_of(x) for x in f.of]),
+        "or" => .Or([filter_of(x) for x in f.of]),
+        "not" => aiogram.invert_f(filter_of(f.of[0])),
+        _ => .Custom(f.name.clone()),
+    }
+}
+priv fn fill_observer(s: ObserverSpec, mut o: aiogram.Observer) {
+    for f in s.filters { o.filter(filter_of(f)) }
+    for m in s.outer { o.outer_middleware(m) }
+    for m in s.inner { o.middleware(m) }
+    for h in s.handlers { o.register(h.name, [filter_of(f) for f in h.filters], h.flags.clone()) }
+}
+priv fn fill(s: RouterSpec, mut r: aiogram.Router) {
+    for event in s.observers.keys_view() {
+        let .Some(o) = s.observers.get_view(event) else { continue }
+        match event {
+            "message" => fill_observer(o, mut r.message),
+            "edited_message" => fill_observer(o, mut r.edited_message),
+            "callback_query" => fill_observer(o, mut r.callback_query),
+            "poll" => fill_observer(o, mut r.poll),
+            "error" => fill_observer(o, mut r.error),
+            _ => {},
+        }
+    }
+    for n in s.startup { r.startup.push(n.clone()) }
+    for n in s.shutdown { r.shutdown.push(n.clone()) }
+    for child in s.children {
+        let below = aiogram.Router.new(child.name)
+        fill(child, mut below)
+        r.include_router(move below)
+    }
+}
+
+// FSM services that log what they are asked
+
+layer Storage.Logged(move c: Case): aiogram.fsm.Storage needs { std.Log } {
+    fn set_state(_key: aiogram.fsm.StorageKey, _state: Option<str>) {}
+    fn get_state(key: aiogram.fsm.StorageKey) -> Option<str> fails { aiogram.Error } {
+        note("get_state ${key_text(key)}")
+        if c.storage.r#do == "raise" { fail .Misuse { message: "boom storage" } }
+        c.storage.raw_state.clone()
+    }
+    fn set_data(_key: aiogram.fsm.StorageKey, _data: Map<str, std.json.Value>) {}
+    fn get_data(_key: aiogram.fsm.StorageKey) -> Map<str, std.json.Value> { Map.new() }
+    fn update_data(_key: aiogram.fsm.StorageKey, _data: Map<str, std.json.Value>) -> Map<str, std.json.Value> { Map.new() }
+    fn close() { note("storage closed") }
+}
+layer EventIsolation.Logged(move c: Case): aiogram.fsm.EventIsolation needs { std.Log } {
+    fn lock(key: aiogram.fsm.StorageKey, mut ctx: aiogram.Context, body: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome fails { aiogram.Error } {
+        note("lock ${key_text(key)}")
+        if c.isolation.r#do == "raise" { fail .Misuse { message: "boom isolation" } }
+        let result = body(mut ctx)
+        note("unlock ${key_text(key)}")
+        move result
+    }
+    fn close() { note("isolation closed") }
+}
+
+priv fn strategy_of(name: str) -> aiogram.fsm.Strategy {
+    match name {
+        "CHAT" => .Chat,
+        "GLOBAL_USER" => .GlobalUser,
+        "USER_IN_TOPIC" => .UserInTopic,
+        "CHAT_TOPIC" => .ChatTopic,
+        _ => .UserInChat,
+    }
+}
+
+priv fn run_case(c: Case, bot: aiogram.Bot) -> Vec<str> needs { std.sys.Clock } fails { std.json.Bad } {
+    provide {
+        std.Log.Sim, aiogram.client.Session.Offline, App.Tree(c.clone()), Storage.Logged(c.clone()), EventIsolation.Logged(c.clone()),
+    } {
+        let dp = aiogram.Dispatcher.new(aiogram.DispatcherOptions {
+            name: c.router.name.clone(),
+            fsm: aiogram.FsmConfig { strategy: strategy_of(c.strategy), key_on_sender_chat: c.key_on_sender_chat, disabled: c.disable_fsm },
+            data: c.data.clone(),
+        })
+        fill_observer(c.update_observer, mut dp.update)
+        match c.op {
+            "feed" => {
+                let result = dp.feed_update(bot, std.json.decode<aiogram.types.Update>(c.update)?, c.kwargs)
+                note("result ${shown(result)}")
+            },
+            "feed_raw" => {
+                let result = dp.feed_raw_update(bot, c.update, c.kwargs)
+                note("result ${shown(result)}")
+            },
+            "startup" => try { dp.emit_startup([bot.clone(), bot.clone()], c.kwargs)?; note("result ok") } catch { e => note("result raise ${e.to_text()}") },
+            "shutdown" => try { dp.emit_shutdown([bot.clone()], c.kwargs)?; note("result ok") } catch { e => note("result raise ${e.to_text()}") },
+            "context" => {
+                let event = aiogram.EventContext.of_update(std.json.decode<aiogram.types.Update>(c.update)?)
+                let user = match aiogram.types.peek(event.user) { .Some(u) => std.json.encode(u), .None => "None" }
+                let chat = match aiogram.types.peek(event.chat) { .Some(x) => std.json.encode(x), .None => "None" }
+                note(context_text(event))
+                note(user)
+                note(chat)
+                note(match dp.fsm.resolve_event_context(bot.id(), event) { .Some(s) => key_text(s.key), .None => "None" })
+            },
+            "ip" => {
+                let f = aiogram.webhook.IPFilter.telegram()
+                for ip in c.allow { note("allow ${(try f.allow(ip)).is_ok()}") }
+                for ip in c.ask { note("check ${match (try f.check(ip)) { .Ok(yes) => "$yes", .Err(_) => "error" }}") }
+            },
+            _ => note(std.text.join(dp.router.resolve_used_update_types(c.skip_events), " ")),
+        }
+        let out: Vec<str> = []
+        for r in std.sim.Log.records() { out.push(if r.target == "trace" { r.msg.clone() } else { "${r.level.as_str()} ${r.target}: ${r.msg}" }) }
+        move out
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, aiogram.Error } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    let bot = aiogram.Bot.new("42:TEST")?
+    let out = std.bytes.Bytes.new()
+    provide { std.sys.Clock.Fixed } {
+        for line in input.lines() {
+            if line.is_empty() { continue }
+            let answer = try { std.json.encode(run_case(std.json.decode<Case>(line)?, bot)?) } catch { bad => "!bad ${bad.format()}" }
+            out.push_str(answer)
+            out.push_byte('\n')
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}

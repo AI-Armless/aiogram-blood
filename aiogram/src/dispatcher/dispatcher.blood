@@ -1,0 +1,339 @@
+/// The root of the program: it takes updates, prepares their [[Context]] and sends them through
+/// the routers.
+///
+/// Around every update run, outermost first: the error handlers, the event context, the FSM
+/// context, and then the outer middlewares of [[Dispatcher.update]].
+namespace aiogram
+
+/// Which FSM record an update gets, and whether it gets one.
+pub struct FsmConfig {
+    pub strategy: fsm.Strategy = .UserInChat,
+    /// For messages sent on behalf of a chat in non-channel chats (anonymous administrators, users
+    /// posting as a channel) use `sender_chat.id` as the user id of the key.
+    pub key_on_sender_chat: bool = false,
+    /// No state, and no event isolation either, because it is a part of the FSM.
+    pub disabled: bool = false,
+}
+
+/// The FSM context of an event; `.None` when it has neither a user nor a chat to keep it for
+/// (`FSMContextMiddleware.resolve_event_context`).
+pub fn FsmConfig.resolve_event_context(c: FsmConfig, bot_id: i64, event: EventContext, destiny: str = fsm.DEFAULT_DESTINY) -> Option<fsm.FSMContext> {
+    let user_id = event.user_id()
+    if c.key_on_sender_chat && types.peek(event.sender_chat) is .Some(sender) && types.peek(event.chat) is .Some(chat) {
+        if chat.r#type != enums.ChatType.CHANNEL { user_id = .Some(sender.id) }
+    }
+    let key = c.resolve_key(bot_id, event.chat_id(), user_id, event.thread_id, event.business_connection_id, destiny, event.is_guest)
+    match move key { .Some(k) => .Some(fsm.FSMContext { key: move k }), .None => .None }
+}
+
+/// The storage key for a chat and a user (`FSMContextMiddleware.resolve_context`).
+pub fn FsmConfig.resolve_key(
+    c: FsmConfig, bot_id: i64, chat_id: Option<i64>, user_id: Option<i64>, thread_id: Option<i64> = .None,
+    business_connection_id: Option<str> = .None, destiny: str = fsm.DEFAULT_DESTINY, is_guest: bool = false,
+) -> Option<fsm.StorageKey> {
+    let chat = if chat_id is .Some(_) { chat_id } else { user_id }
+    // A chat-wide state doesn't need to know the user.
+    let per_chat = c.strategy is .Chat | .ChatTopic
+    let user = if user_id is .None && per_chat { chat_id } else { user_id }
+    let .Some(chat_found) = chat else { return .None }
+    let .Some(user_found) = user else { return .None }
+    let (key_chat, key_user, key_thread) = c.strategy.apply(chat_found, user_found, thread_id)
+    .Some(fsm.StorageKey {
+        bot_id, chat_id: key_chat, user_id: key_user, thread_id: key_thread,
+        business_connection_id: business_connection_id.clone(), destiny: destiny.clone(), is_guest,
+    })
+}
+
+pub struct DispatcherOptions {
+    pub name: str = "dispatcher",
+    pub fsm: FsmConfig = FsmConfig {},
+    /// Workflow data: entries of `ctx.data` for every handler, filter and callback.
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
+
+pub struct Dispatcher {
+    /// The root router.
+    pub router: Router,
+    /// The updates themselves, before they become events. Its outer middlewares see every update
+    /// after the built-in ones, its filters can refuse one, and its inner middlewares wrap the
+    /// routers. Handlers added here get what no router could take ([[Outcome.Skip]]), such as
+    /// updates of a type this version doesn't know.
+    pub update: Observer,
+    pub fsm: FsmConfig,
+    /// Workflow data, as `dispatcher["key"]` in Python.
+    pub data: Map<str, std.json.Value>,
+    priv polling: PollingState,
+    priv warned_unknown: std.sync.Atomic<bool>,
+}
+
+/// The handler of [[Dispatcher.update]] that passes the event on to the routers.
+pub const LISTEN_UPDATE: str = "Dispatcher._listen_update"
+
+/// Builds the dispatcher and lets [[App.routes]] fill its router.
+pub fn Dispatcher.new(move options: DispatcherOptions = DispatcherOptions {}) -> Dispatcher needs { App } {
+    let DispatcherOptions { name, fsm: config, data } = move options
+    let router = Router.new(name)
+    App.routes(mut router)
+    let update = Observer {}
+    update.register(LISTEN_UPDATE)
+    Dispatcher {
+        router: move router, update: move update, fsm: move config, data: move data,
+        polling: new_polling_state(), warned_unknown: std.sync.Atomic.new(false),
+    }
+}
+
+/// Sets an entry of the workflow data.
+pub fn Dispatcher.put<T: std.Json>(mut dp: Dispatcher, key: str, value: T) {
+    dp.data.insert(key.clone(), std.json.Value.parse(std.json.encode(value)) ?? .Null)
+}
+/// Reads the workflow data, `.None` when `key` is missing or isn't a `T`.
+pub fn Dispatcher.get<T: std.Json>(dp: Dispatcher, key: str) -> Option<T> {
+    match dp.data.get_view(key) { .Some(v) => try std.json.decode<T>(std.json.encode(v)), .None => .None }
+}
+
+/// The workflow data with `extra` over it.
+priv fn Dispatcher.workflow(dp: Dispatcher, extra: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+    let all = dp.data.clone()
+    extra.for_each { k, v => { all.insert(k.clone(), v.clone()) } }
+    move all
+}
+
+// Updates
+
+/// Handles one update. `data` is added to the workflow data. An error that no error handler took
+/// comes back as [[Outcome.Failed]].
+pub fn Dispatcher.feed_update(
+    dp: Dispatcher, bot: Bot, move update: types.Update, data: Map<str, std.json.Value> = Map.new(),
+) -> Outcome needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log } {
+    let raw = std.json.Value.parse(std.json.encode(update)) ?? .Null
+    let (outcome, _) = run_update(dp, bot, move update, move raw, data, .NotPolling)
+    move outcome
+}
+
+/// Handles one update given as the JSON Telegram sent, and logs the error when it fails.
+///
+/// An update that can't be read counts as [[Outcome.Unhandled]]: Telegram would send it again and
+/// again, so it is logged and reported to the error handlers with an update that has only its id.
+pub fn Dispatcher.feed_raw_update(
+    dp: Dispatcher, bot: Bot, text: str, data: Map<str, std.json.Value> = Map.new(),
+) -> Outcome needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log } {
+    match validate_update(dp, bot, text, data) {
+        .Some((update, raw)) => {
+            let id = update.update_id
+            let (outcome, _) = run_update(dp, bot, move update, move raw, data, .NotPolling)
+            log_failure(outcome, id, bot)
+            move outcome
+        },
+        .None => .Unhandled,
+    }
+}
+
+priv fn run_update(
+    dp: Dispatcher, bot: Bot, move update: types.Update, move raw: std.json.Value, data: Map<str, std.json.Value>, polling: PollingStop,
+) -> (Outcome, PollingStop) needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log } {
+    let timer = std.time.Timer.start()
+    let id = update.update_id
+    let ctx = Context {
+        bot: bot.clone(), update: move update, raw: move raw, event_type: "update", data: dp.workflow(data), polling,
+    }
+    let outcome = dp.through_errors(mut ctx)
+    let word = if outcome is .Unhandled | .Failed(_) | .Skip | .Cancel { "not handled" } else { "handled" }
+    std.Log.log(.Info, loggers.EVENT, "Update id=$id is $word. Duration ${timer.elapsed_ms()} ms by bot id=${bot.id()}")
+    (move outcome, ctx.polling)
+}
+
+/// The update and its JSON, or `.None` after reporting one that can't be read.
+priv fn validate_update(
+    dp: Dispatcher, bot: Bot, text: str, data: Map<str, std.json.Value>,
+) -> Option<(types.Update, std.json.Value)> needs { App, client.Session, std.sys.Clock, std.Log } {
+    let raw: std.json.Value = std.json.Value.parse(text) ?? .Null
+    let reason = ""
+    let failure: Error = match (try std.json.decode<types.Update>(text)) {
+        .Ok(update) => return .Some((update.clone(), move raw)),
+        .Err(bad) => {
+            reason = match bad.path() {
+                .Some(path) if bad.found is .Missing => "missing at $path",
+                .Some(path) => "expected ${bad.expected}, found ${bad.found} at $path",
+                .None => bad.format_in(text),
+            }
+            .Decode { message: "Failed to deserialize object", original: bad.format(), data: text.clone() }
+        },
+    }
+    let id: Option<i64> = match raw.get_view("update_id") { .Some(v) => v.as_i64(), .None => .None }
+    let shown = match id { .Some(n) => "$n", .None => "None" }
+    std.Log.log(.Error, loggers.WEBHOOK, "Update id=$shown is skipped because it can't be validated by bot id=${bot.id()}: 1 validation errors, first: $reason")
+    std.Log.log(.Debug, loggers.WEBHOOK, "Skipped update: $text")
+    let .Some(update_id) = id else { return .None }
+    let ctx = Context {
+        bot: bot.clone(), update: types.Update { update_id }, raw: move raw, event_type: "error",
+        error: .Some(types.Ref.new(move failure)), data: dp.workflow(data),
+    }
+    let answer = dp.router.propagate_event("error", [], mut ctx)
+    // The update is skipped anyway: a failing error handler must not make Telegram send it again.
+    if failure_text(answer) is .Some(why) {
+        std.Log.log(.Error, loggers.EVENT, "Error handler failed for skipped update id=$update_id by bot id=${bot.id()}\n$why")
+    }
+    .None
+}
+
+// The built-in outer middlewares
+
+priv fn Dispatcher.through_errors(dp: Dispatcher, mut ctx: Context) -> Outcome
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log }
+{
+    let result = dp.through_user_context(mut ctx)
+    if result is .Failed(e) {
+        ctx.error = .Some(types.Ref.new(e.clone()))
+        ctx.event_type = "error"
+        let answer = dp.router.propagate_event("error", [], mut ctx)
+        ctx.event_type = "update"
+        ctx.error = .None
+        if !(answer is .Unhandled) { return move answer }
+    }
+    move result
+}
+
+priv fn Dispatcher.through_user_context(dp: Dispatcher, mut ctx: Context) -> Outcome
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log }
+{
+    ctx.event_context = EventContext.of_update(ctx.update)
+    if !dp.fsm.disabled {
+        let found = dp.fsm.resolve_event_context(ctx.bot.id(), ctx.event_context)
+        if found is .Some(state) { return dp.through_state(state, mut ctx) }
+    }
+    dp.through_user_middlewares(mut ctx)
+}
+
+/// Holds the lock of the key from before the state is read until the update is handled.
+priv fn Dispatcher.through_state(dp: Dispatcher, state: fsm.FSMContext, mut ctx: Context) -> Outcome
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log }
+{
+    let result = fsm.EventIsolation.lock(state.key, mut ctx, { mut c => dp.with_state(state, mut c) }) catch { e => .Failed(e) }
+    move result
+}
+priv fn Dispatcher.with_state(dp: Dispatcher, state: fsm.FSMContext, mut ctx: Context) -> Outcome
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, std.Log }
+{
+    let failure: Option<Error> = .None
+    let raw_state = state.get_state() catch { e => { failure = .Some(e); .None } }
+    if move failure is .Some(e) { return .Failed(move e) }
+    ctx.state = .Some(state.clone())
+    ctx.raw_state = move raw_state
+    dp.through_user_middlewares(mut ctx)
+}
+
+priv fn Dispatcher.through_user_middlewares(dp: Dispatcher, mut ctx: Context) -> Outcome needs { App, client.Session, std.sys.Clock, std.Log } {
+    run_middlewares(dp.update.outer_middlewares, 0, mut ctx, { mut c => in_scope(mut c, { mut own => dp.trigger_update(mut own) }) })
+}
+
+/// The filters and handlers of [[Dispatcher.update]] (`_trigger_update`).
+priv fn Dispatcher.trigger_update(dp: Dispatcher, mut ctx: Context) -> Outcome needs { App, client.Session, std.sys.Clock, std.Log } {
+    let failure: Option<Error> = .None
+    let passed = check_all(dp.update.root_filters, mut ctx) catch { e => { failure = .Some(e); false } }
+    if move failure is .Some(e) { return .Failed(move e) }
+    if !passed { return .Unhandled }
+    dp.update.trigger_with(dp.update.inner_middlewares, mut ctx, { name, mut c =>
+        if name == LISTEN_UPDATE { dp.listen_update(mut c) } else { call_handler(name, mut c) }
+    })
+}
+
+/// Finds the event inside the update and offers it to the routers (`_listen_update`).
+priv fn Dispatcher.listen_update(dp: Dispatcher, mut ctx: Context) -> Outcome needs { App, client.Session, std.sys.Clock, std.Log } {
+    let .Some(event_type) = ctx.update.event_type() else {
+        if !dp.warned_unknown.load(.Relaxed) {
+            dp.warned_unknown.store(true, .Relaxed)
+            std.Log.log(.Warn, loggers.DISPATCHER, "Detected unknown update type.\nSeems like Telegram Bot API was updated and you have installed not latest version of aiogram framework")
+        }
+        std.Log.log(.Debug, loggers.EVENT, "Unknown update type: ${std.json.encode(ctx.raw)}")
+        return .Skip
+    }
+    ctx.event_type = event_type.clone()
+    let result = dp.router.propagate_event(event_type, [], mut ctx)
+    ctx.event_type = "update"
+    move result
+}
+
+// Answers and errors
+
+/// Makes the request a handler returned (`silent_call_request`). Telegram's refusal is only logged,
+/// because a webhook response wouldn't show it either.
+pub fn silent_call_request(bot: Bot, request: client.Request) needs { client.Session, std.Log } fails { Error } {
+    try { let _ = send_request(bot, request)? } catch {
+        e => {
+            if !(e is .Api(_)) { fail e }
+            std.Log.log(.Error, loggers.EVENT, "Failed to make answer: ${error_class(e)}: ${e.to_text()}")
+        },
+    }
+}
+priv fn send_request(bot: Bot, request: client.Request) -> std.json.Value needs { client.Session } fails { Error } {
+    let raw = client.Session.send(bot, request, bot.timeout)?
+    client.check_response<std.json.Value>(request, raw)?
+}
+
+/// Python class name of the error.
+pub fn error_class(e: Error) -> str { filters.class_names(e)[0].clone() }
+
+/// `class: text` of an outcome that is an exception in Python.
+priv fn failure_text(o: Outcome) -> Option<str> {
+    match o {
+        .Failed(e) => .Some("${error_class(e)}: ${e.to_text()}"),
+        .Skip => .Some("SkipHandler: "),
+        .Cancel => .Some("CancelHandler: "),
+        _ => .None,
+    }
+}
+priv fn log_failure(o: Outcome, update_id: i64, bot: Bot) needs { std.Log } {
+    if failure_text(o) is .Some(why) {
+        std.Log.log(.Error, loggers.EVENT, "Cause exception while process update id=$update_id by bot id=${bot.id()}\n$why")
+    }
+}
+
+// Startup and shutdown
+
+/// Calls the startup callbacks of this router and the routers below it.
+pub fn Router.emit_startup(r: Router, mut ctx: LifecycleContext) needs { App } fails { Error } {
+    ctx.router = r.name.clone()
+    for name in r.startup {
+        let before = ctx.data.clone()
+        App.on_startup(name, mut ctx)?
+        ctx.data = move before
+    }
+    for child in r.sub_routers { child.emit_startup(mut ctx)? }
+}
+/// Calls the shutdown callbacks of this router and the routers below it.
+pub fn Router.emit_shutdown(r: Router, mut ctx: LifecycleContext) needs { App } fails { Error } {
+    ctx.router = r.name.clone()
+    for name in r.shutdown {
+        let before = ctx.data.clone()
+        App.on_shutdown(name, mut ctx)?
+        ctx.data = move before
+    }
+    for child in r.sub_routers { child.emit_shutdown(mut ctx)? }
+}
+
+/// Calls every startup callback with the last of `bots`, as Python does. Without bots it fails with
+/// `.Misuse` if there is a callback to call.
+pub fn Dispatcher.emit_startup(dp: Dispatcher, bots: [Bot], data: Map<str, std.json.Value> = Map.new()) needs { App } fails { Error } {
+    if bots.len() == 0 && !has_callbacks(dp.router, true) { return }
+    let ctx = dp.lifecycle(bots, data)?
+    dp.router.emit_startup(mut ctx)?
+}
+/// Closes the FSM storage and the event isolation, then calls every shutdown callback.
+pub fn Dispatcher.emit_shutdown(dp: Dispatcher, bots: [Bot], data: Map<str, std.json.Value> = Map.new())
+    needs { App, fsm.Storage, fsm.EventIsolation } fails { Error }
+{
+    fsm.Storage.close()
+    fsm.EventIsolation.close()
+    if bots.len() == 0 && !has_callbacks(dp.router, false) { return }
+    let ctx = dp.lifecycle(bots, data)?
+    dp.router.emit_shutdown(mut ctx)?
+}
+priv fn has_callbacks(r: Router, startup: bool) -> bool {
+    if !(if startup { r.startup.is_empty() } else { r.shutdown.is_empty() }) { return true }
+    for child in r.sub_routers { if has_callbacks(child, startup) { return true } }
+    false
+}
+priv fn Dispatcher.lifecycle(dp: Dispatcher, bots: [Bot], data: Map<str, std.json.Value>) -> LifecycleContext fails { Error } {
+    if bots.len() == 0 { fail .Misuse { message: "Startup and shutdown callbacks need a bot" } }
+    LifecycleContext { bot: bots[bots.len() - 1].clone(), bots: [b.clone() for b in bots], data: dp.workflow(data) }
+}

@@ -1,80 +1,251 @@
 namespace aiogram.engine_tests
 
-layer App.Onion: aiogram.App {
-    fn routes(mut dp: aiogram.Router) {
-        dp.message.outer_middleware("outer")
-        dp.message.middleware("inner")
-        dp.message.register("first", [.Custom("adds")])
-        let child = aiogram.Router.new("child")
-        child.message.middleware("child-inner")
-        child.message.register("second", [.Custom("no")])
-        child.message.register("third")
-        dp.include_router(move child)
+/// An app whose routes are a router the test has built. Names say what they do: a handler called `skip.2` skips,
+/// a filter `fail.x` doesn't pass, `add.k` adds the key `k`, and everything is logged.
+pub layer App.Named(move tree: aiogram.Router): aiogram.App needs { std.Log, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) { dp = tree.clone() }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        say("$name(${keys(ctx)}) in ${ctx.router}")
+        match first_part(name) {
+            "skip" => .Skip,
+            "cancel" => .Cancel,
+            "reject" => .Rejected,
+            "unhandled" => .Unhandled,
+            "boom" => { fail .Raised { class: "RuntimeError", message: "KABOOM" } },
+            "text" => .Value(.Str(ctx.message()?.text.clone() ?? "")),
+            "answer" => ctx.reply_with(aiogram.methods.SendMessage { chat_id: .Some(.Id(42)), text: "ok" })?,
+            "error" => .Value(.Str(match aiogram.types.peek(ctx.error) { .Some(e) => e.to_text(), .None => "none" })),
+            "state" => .Value(.Str(match ctx.state { .Some(s) => "${s.key.chat_id}:${s.key.user_id}", .None => "none" })),
+            "value" => .Value(.Str(name.clone())),
+            _ => .Done,
+        }
     }
-    fn check(name: str, mut ctx: aiogram.Context) -> bool {
-        note(mut ctx, "check $name")
-        name == "adds"
+    fn check(name: str, mut ctx: aiogram.Context) -> bool fails { aiogram.Error } {
+        say("check $name(${keys(ctx)})")
+        match first_part(name) {
+            "fail" => false,
+            "boom" => { fail .Raised { class: "RuntimeError", message: "filter KABOOM" } },
+            "add" => { ctx.put(name[4..name.len()].clone(), name); true },
+            _ => true,
+        }
     }
     fn around(name: str, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome {
-        note(mut ctx, "+$name")
+        say("+$name(${keys(ctx)})")
         ctx.put("from_$name", true)
+        if first_part(name) == "stop" { return .Unhandled }
         let result = next(mut ctx)
-        note(mut ctx, "-$name")
+        say("-$name(${keys(ctx)})")
         move result
     }
-    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
-        let seen = [k.clone() for k in ctx.data.keys_view()]
-        seen.sort()
-        note(mut ctx, "$name(${std.text.join(seen, " ")}) in ${ctx.router}")
-        if name == "first" { return .Skip }
-        if ctx.message()?.text == .Some("boom") { fail .Misuse { message: "boom" } }
-        .Done
-    }
+    fn on_startup(name: str, mut ctx: aiogram.LifecycleContext) fails { aiogram.Error } { callback("startup $name", mut ctx)? }
+    fn on_shutdown(name: str, mut ctx: aiogram.LifecycleContext) fails { aiogram.Error } { callback("shutdown $name", mut ctx)? }
 }
-// The log lives in the update's text-free corner that no scope restores.
-priv fn note(mut ctx: aiogram.Context, line: str) {
-    ctx.raw_state = .Some("${ctx.raw_state ?? ""}$line\n")
+priv fn callback(what: str, mut ctx: aiogram.LifecycleContext) needs { std.Log } fails { aiogram.Error } {
+    say("$what in ${ctx.router} with ${ctx.data.len()}")
+    ctx.data.insert("leak", .Null)
+    if what.contains("boom") { fail .Raised { class: "RuntimeError", message: "KABOOM" } }
+}
+priv fn first_part(name: str) -> str { name.split(".")[0].clone() }
+priv fn keys(ctx: aiogram.Context) -> str {
+    let all: Vec<str> = [k.clone() for k in ctx.data.keys_view()]
+    all.sort()
+    std.text.join(all, " ")
+}
+pub fn say(line: str) needs { std.Log } { std.Log.log(.Info, "test", line) }
+/// What was said so far, and forgets it.
+pub fn said() -> str needs { std.sim.Log } {
+    let all: Vec<str> = []
+    for r in std.sim.Log.drain() { if r.target == "test" { all.push(r.msg.clone()) } }
+    std.text.join(all, "\n")
+}
+pub layer Quiet = { std.sys.Clock.Fixed, std.Log.Sim, aiogram.client.Session.Offline }
+
+pub fn message_update(text: str) -> aiogram.types.Update fails { std.json.Bad } {
+    std.json.decode("{\"update_id\":1,\"message\":{\"message_id\":1,\"date\":1,\"chat\":{\"id\":42,\"type\":\"private\"},\"from\":{\"id\":42,\"is_bot\":false,\"first_name\":\"Test\"},\"text\":\"$text\"}}")?
+}
+pub fn message_context(text: str = "test") -> aiogram.Context fails { aiogram.Error, std.json.Bad } {
+    let update = message_update(text)?
+    let raw = std.json.Value.parse(std.json.encode(update))?
+    aiogram.Context { bot: aiogram.Bot.new("42:TEST")?, update: move update, raw: move raw, event_type: "message" }
+}
+priv fn router() -> aiogram.Router needs { aiogram.App } {
+    let r = aiogram.Router.new("root")
+    aiogram.App.routes(mut r)
+    move r
 }
 
-priv fn context(text: str) -> aiogram.Context fails { aiogram.Error, std.json.Bad } {
-    let raw = "{\"update_id\":1,\"message\":{\"message_id\":1,\"date\":1,\"chat\":{\"id\":1,\"type\":\"private\"},\"text\":\"$text\"}}"
-    aiogram.Context {
-        bot: aiogram.Bot.new("42:TEST")?, update: std.json.decode(raw)?, raw: std.json.Value.parse(raw)?, event_type: "message",
+test "the middlewares of a chain share their data, and what they wrap works on a copy" {
+    let dp = aiogram.Router.new("root")
+    dp.message.outer_middleware("o1")
+    dp.message.outer_middleware("o2")
+    dp.message.middleware("i1")
+    dp.message.middleware("i2")
+    dp.message.register("skip.1", [.Custom("add.a")])
+    dp.message.register("h2", [.Custom("add.b"), .Custom("fail.no")])
+    let child = aiogram.Router.new("child")
+    child.message.middleware("i3")
+    child.message.register("h3")
+    dp.include_router(move child)
+    provide { Quiet, App.Named(move dp) } {
+        let ctx = message_context()?
+        assert router().propagate_event("message", [], mut ctx) is .Done
+        assert said() == """
+            +o1()
+            +o2(from_o1)
+            check add.a(from_o1 from_o2)
+            +i1(a from_o1 from_o2)
+            +i2(a from_i1 from_o1 from_o2)
+            skip.1(a from_i1 from_i2 from_o1 from_o2) in root
+            -i2(a from_i1 from_i2 from_o1 from_o2)
+            -i1(a from_i1 from_i2 from_o1 from_o2)
+            check add.b(a from_i1 from_i2 from_o1 from_o2)
+            check fail.no(a b from_i1 from_i2 from_o1 from_o2)
+            +i1(from_o1 from_o2)
+            +i2(from_i1 from_o1 from_o2)
+            +i3(from_i1 from_i2 from_o1 from_o2)
+            h3(from_i1 from_i2 from_i3 from_o1 from_o2) in child
+            -i3(from_i1 from_i2 from_i3 from_o1 from_o2)
+            -i2(from_i1 from_i2 from_i3 from_o1 from_o2)
+            -i1(from_i1 from_i2 from_i3 from_o1 from_o2)
+            -o2(from_o1 from_o2)
+            -o1(from_o1 from_o2)
+            """
+        assert ctx.data.len() == 0 && ctx.router == "" && ctx.handler is .None
     }
 }
 
-test "middlewares wrap handlers as an onion and data stays in its scope" {
-    provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Onion } {
+test "a filter of a router guards everything below it" {
+    let dp = aiogram.Router.new("root")
+    dp.message.filter(.Custom("fail.root"))
+    dp.message.register("h1")
+    let child = aiogram.Router.new("child")
+    child.message.register("h2")
+    dp.include_router(move child)
+    provide { Quiet, App.Named(move dp) } {
+        let ctx = message_context()?
+        assert router().propagate_event("message", [], mut ctx) is .Unhandled
+        assert said() == "check fail.root()"
+        // The observer alone doesn't look at them.
+        assert router().message.trigger([], mut ctx) is .Done
+    }
+}
+
+test "every filter must pass, and data of a handler that didn't match is gone" {
+    let dp = aiogram.Router.new("root")
+    dp.message.register("h1", [.Custom("add.a"), .Custom("fail.x"), .Custom("add.never")])
+    dp.message.register("h2", [.Custom("pass.1"), .Custom("add.b"), .Custom("add.c")])
+    provide { Quiet, App.Named(move dp) } {
+        let ctx = message_context()?
+        assert router().propagate_event("message", [], mut ctx) is .Done
+        assert said() == """
+            check add.a()
+            check fail.x(a)
+            check pass.1()
+            check add.b()
+            check add.c(b)
+            h2(b c) in root
+            """
+    }
+}
+
+test "what a handler returns decides who is asked next" {
+    for case in [("unhandled.1", "h3"), ("skip.1", "h2"), ("reject.1", "")] {
         let dp = aiogram.Router.new("root")
-        aiogram.App.routes(mut dp)
-        let ctx = context("hi")?
-        let r = dp.propagate_event("message", [], mut ctx)
-        assert r is .Done
-        assert ctx.raw_state == .Some("""
-            +outer
-            check adds
-            +inner
-            first(from_inner from_outer) in root
-            -inner
-            check no
-            +inner
-            +child-inner
-            third(from_child-inner from_inner from_outer) in child
-            -child-inner
-            -inner
-            -outer
-
-            """)
-        assert ctx.data.len() == 0
-        assert dp.resolve_used_update_types() == ["message"]
+        dp.message.register("unhandled.1", [.Custom("fail.unless")])
+        dp.message.register("h2")
+        let child = aiogram.Router.new("child")
+        child.message.register("h3")
+        dp.include_router(move child)
+        provide { Quiet, App.Named(move dp) } {
+            let r = router()
+            r.message.handlers[0] = aiogram.Handler { name: case.0.clone() }
+            let ctx = message_context()?
+            let result = r.propagate_event("message", [], mut ctx)
+            assert result.is_handled() == (case.1 != "")
+            let steps = said()
+            assert if case.1 == "" { steps == "reject.1() in root" } else { steps.contains("\n${case.1}()") }
+        }
     }
 }
 
-test "a failing handler is reported as an outcome" {
-    provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Onion } {
+test "errors and cancellation end the search" {
+    for name in ["boom.1", "cancel.1"] {
         let dp = aiogram.Router.new("root")
-        aiogram.App.routes(mut dp)
-        let ctx = context("boom")?
-        assert dp.propagate_event("message", [], mut ctx) is .Failed(.Misuse { message }) && message == "boom"
+        let one = aiogram.Router.new("one")
+        one.message.register("x")
+        let two = aiogram.Router.new("two")
+        two.message.register("h2")
+        dp.include_router(move one)
+        dp.include_router(move two)
+        provide { Quiet, App.Named(move dp) } {
+            let r = router()
+            r.sub_routers[0].message.handlers[0] = aiogram.Handler { name: name.clone() }
+            let ctx = message_context()?
+            let result = r.propagate_event("message", [], mut ctx)
+            assert if name == "boom.1" { result is .Failed(.Raised { message, .. }) && message == "KABOOM" } else { result is .Cancel }
+            assert said() == "$name() in one"
+        }
     }
+    let dp = aiogram.Router.new("root")
+    dp.message.register("h1", [.Custom("boom.f")])
+    dp.message.register("h2")
+    provide { Quiet, App.Named(move dp) } {
+        let ctx = message_context()?
+        assert router().propagate_event("message", [], mut ctx) is .Failed(_)
+        assert said() == "check boom.f()"
+    }
+}
+
+test "an outer middleware can keep an event away from its router only" {
+    let dp = aiogram.Router.new("root")
+    let one = aiogram.Router.new("one")
+    one.message.outer_middleware("stop.1")
+    one.message.register("h1")
+    let two = aiogram.Router.new("two")
+    two.message.register("h2")
+    dp.include_router(move one)
+    dp.include_router(move two)
+    provide { Quiet, App.Named(move dp) } {
+        let ctx = message_context()?
+        assert router().propagate_event("message", [], mut ctx) is .Done
+        assert said() == "+stop.1()\nh2() in two"
+    }
+}
+
+test "handlers see their name and flags" {
+    let flags: Map<str, std.json.Value> = Map.new()
+    flags.insert("f", .Bool(true))
+    let o = aiogram.Observer {}
+    o.register("h", [], move flags)
+    o.middleware("m1")
+    o.outer_middleware("m2")
+    o.filter(.Custom("x"))
+    assert o.handlers.len() == 1 && o.handlers[0].name == "h" && o.handlers[0].filters.is_empty()
+    assert o.handlers[0].flags.get_view("f") is .Some(.Bool(true))
+    assert o.inner_middlewares == ["m1"] && o.outer_middlewares == ["m2"] && o.root_filters.len() == 1
+}
+
+test "used update types of a tree" {
+    let dp = aiogram.Router.new("dp")
+    dp.message.register("h")
+    dp.error.register("h")
+    assert dp.resolve_used_update_types() == ["message"]
+    let one = aiogram.Router.new("one")
+    one.callback_query.register("h")
+    dp.include_router(move one)
+    let two = aiogram.Router.new("two")
+    two.poll.register("h")
+    let below = aiogram.Router.new("below")
+    below.edited_message.register("h")
+    two.include_router(move below)
+    assert two.resolve_used_update_types() == ["edited_message", "poll"]
+    dp.include_router(move two)
+    assert dp.resolve_used_update_types() == ["callback_query", "edited_message", "message", "poll"]
+    assert dp.resolve_used_update_types(["poll", "message"]) == ["callback_query", "edited_message"]
+}
+
+test "every event type has its observer" {
+    let r = aiogram.Router.new("r")
+    for t in aiogram.event_types() { assert r.observer(t) is .Some(_) }
+    assert r.observer("update") is .None && r.observer("nonsense") is .None
 }

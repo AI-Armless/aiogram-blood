@@ -1,0 +1,76 @@
+/// A real process for tools/check_live.py: threads, sockets, the clock and signals of the system.
+/// Only Telegram is made up.
+namespace diff_dispatch.live
+
+priv const ME: str = r#"{"ok":true,"result":{"id":42,"is_bot":true,"first_name":"Bot","username":"tbot","can_join_groups":false,"can_read_all_group_messages":false,"supports_guest_queries":false,"supports_inline_queries":false,"needs_inline_query_location":false,"can_connect_to_business":false,"has_main_web_app":false,"has_topics_enabled":false,"allows_users_to_create_topics":false,"has_topic_sidebar":false,"can_manage_bots":false,"supports_join_request_queries":false}}"#
+
+/// One slow update, then long polls that stay quiet.
+layer Session.Quiet: aiogram.client.Session needs { std.tasks.Tasks, std.Log } {
+    fn send(_bot: aiogram.Bot, request: aiogram.client.Request, _timeout: std.time.Duration) -> aiogram.client.RawResponse fails { aiogram.Error } {
+        if request.method == "getMe" { return aiogram.client.RawResponse { status: 200, body: ME } }
+        if request.method != "getUpdates" {
+            std.Log.info("call ${request.method}")
+            return aiogram.client.RawResponse { status: 200, body: r#"{"ok":true,"result":true}"# }
+        }
+        if request.field("offset") is .None {
+            return aiogram.client.RawResponse { status: 200, body: r#"{"ok":true,"result":[{"update_id":1,"message":{"message_id":1,"date":1,"chat":{"id":1,"type":"private"},"text":"slow"}}]}"# }
+        }
+        std.tasks.sleep(std.time.seconds(30)) catch {
+            std.tasks.Cancelled {} => fail .Api(aiogram.ApiError { kind: .Network, method: "getUpdates", message: "cancelled" })
+        }
+        aiogram.client.RawResponse { status: 200, body: r#"{"ok":true,"result":[]}"# }
+    }
+    fn stream(_url: str, _headers: [(str, str)], _timeout: std.time.Duration, _chunk_size: u64, _on_chunk: ([u8]) -> bool) {}
+}
+layer App.Slow: aiogram.App needs { std.tasks.Tasks, std.Log, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) {
+        dp.message.register("slow")
+        dp.shutdown.push("down")
+    }
+    fn handle(_name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        let text = ctx.message()?.text.clone() ?? ""
+        std.Log.info("start $text")
+        let wait: i64 = if text == "slow" { 1000 } else { 300 }
+        std.tasks.sleep(std.time.millis(wait)) catch { std.tasks.Cancelled {} => {
+            std.Log.info("cancelled $text")
+            return .Done
+        } }
+        std.Log.info("end $text")
+        ctx.reply_with(aiogram.methods.SendMessage { chat_id: .Some(.Id(1)), text: move text })?
+    }
+    fn on_shutdown(name: str, mut _ctx: aiogram.LifecycleContext) { std.Log.info("shutdown $name") }
+}
+layer Storage.Nothing: aiogram.fsm.Storage {
+    fn set_state(_key: aiogram.fsm.StorageKey, _state: Option<str>) {}
+    fn get_state(_key: aiogram.fsm.StorageKey) -> Option<str> { .None }
+    fn set_data(_key: aiogram.fsm.StorageKey, _data: Map<str, std.json.Value>) {}
+    fn get_data(_key: aiogram.fsm.StorageKey) -> Map<str, std.json.Value> { Map.new() }
+    fn update_data(_key: aiogram.fsm.StorageKey, _data: Map<str, std.json.Value>) -> Map<str, std.json.Value> { Map.new() }
+}
+/// Every record as a line on standard error.
+layer Log.Lines: std.Log needs { std.sys.Stdio } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) { std.sys.Stdio.eprintln("${level.as_str()} $msg") }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+priv layer Parts = { std.tasks.PoolTasks, Log.Lines, aiogram.fsm.EventIsolation.Disabled, Storage.Nothing, Session.Quiet, App.Slow }
+
+/// Arguments: `polling` or `webhook`, and the shutdown timeout in seconds, `-1` for none.
+pub fn main() fails { aiogram.Error, std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, Parts } {
+        let args = std.os.args()
+        let seconds = std.num.parse_i64(args[1]) ?? -1
+        let limit: Option<std.time.Duration> = if seconds < 0 { .None } else { .Some(std.time.seconds(seconds)) }
+        let dp = aiogram.Dispatcher.new()
+        let bot = aiogram.Bot.new("42:TEST")?
+        if args[0] == "polling" {
+            dp.run_polling([bot], aiogram.PollingOptions { tasks_shutdown_timeout: limit })?
+        } else {
+            let options = aiogram.webhook.ServeOptions { port: 0, addr: http.LOOPBACK, tasks_shutdown_timeout: limit }
+            let handlers = [aiogram.webhook.RequestHandler.simple("/wait", bot, .None, false), aiogram.webhook.RequestHandler.simple("/go", bot)]
+            aiogram.webhook.serve_with(dp, handlers, options, { h => std.Log.info("port ${h.port()}") })?
+        }
+        std.Log.info("returned")
+    }
+}

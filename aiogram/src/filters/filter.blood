@@ -39,10 +39,10 @@ pub fn Filter.check(f: Filter, mut ctx: Context) -> bool needs { App, client.Ses
         .ExceptionType(e) => e.check(ctx),
         .ExceptionMessage(e) => e.check(mut ctx)?,
         .And(all) => {
-            let saved = ctx.data.clone()
+            let saved = enter_scope(ctx)
             for one in all {
                 if !one.check(mut ctx)? {
-                    ctx.data = move saved
+                    leave_scope(move saved, mut ctx)
                     return false
                 }
             }
@@ -53,15 +53,15 @@ pub fn Filter.check(f: Filter, mut ctx: Context) -> bool needs { App, client.Ses
             false
         },
         .Not(inner) => {
-            let saved = ctx.data.clone()
+            let saved = enter_scope(ctx)
             let passed = inner.view().check(mut ctx)?
-            ctx.data = move saved
+            leave_scope(move saved, mut ctx)
             !passed
         },
         .Custom(name) => {
-            let saved = ctx.data.clone()
+            let saved = enter_scope(ctx)
             let passed = App.check(name, mut ctx)?
-            if !passed { ctx.data = move saved }
+            if !passed { leave_scope(move saved, mut ctx) }
             passed
         },
     }

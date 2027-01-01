@@ -1,0 +1,328 @@
+/// A web server that Telegram sends updates to (`aiogram.webhook.aiohttp_server`).
+///
+/// ```blood
+/// pub fn main() fails { aiogram.Error, std.sys.IoError, http.RouteConflict } {
+///     provide { std.sys.Host, std.tasks.PoolTasks, aiogram.client.Session.Http, aiogram.fsm.Storage.Memory,
+///               aiogram.fsm.EventIsolation.Disabled, App.Mine } {
+///         let dp = aiogram.Dispatcher.new()
+///         let bot = aiogram.Bot.new("42:TOKEN")?
+///         aiogram.webhook.serve(dp, [aiogram.webhook.RequestHandler.simple("/webhook", bot, .Some("secret"))])?
+///     }
+/// }
+/// ```
+/// The server speaks plain HTTP: put a proxy with TLS in front of it, as with the one in Python.
+///
+/// For a server of your own, [[App.Webhook]] is an `http.App` with the routes of the handlers, and
+/// [[RequestHandler.handle]] answers one request. Both take updates to their handlers through
+/// [[Updates]], so run [[aiogram.Dispatcher.handle_webhook_queue]] beside them.
+namespace aiogram.webhook
+
+/// The way from a request to the handlers of its update.
+pub shareable service Updates {
+    /// See [[aiogram.WebhookQueue.feed]].
+    fn feed(bot: aiogram.Bot, text: str, data: Map<str, std.json.Value>) -> Option<aiogram.client.Request> fails { aiogram.Error }
+    /// See [[aiogram.WebhookQueue.feed_in_background]].
+    fn feed_in_background(bot: aiogram.Bot, text: str, data: Map<str, std.json.Value>) fails { aiogram.Error }
+}
+/// Through a queue that [[aiogram.Dispatcher.handle_webhook_queue]] empties.
+pub layer Updates.Queue(move queue: std.sync.Shared<aiogram.WebhookQueue>, timeout: std.time.Duration): Updates {
+    defer release_queue(move queue)
+    fn feed(bot: aiogram.Bot, text: str, data: Map<str, std.json.Value>) -> Option<aiogram.client.Request> fails { aiogram.Error } {
+        let got = queue.with { q => try q.feed(bot, text, data, timeout) }
+        got?
+    }
+    fn feed_in_background(bot: aiogram.Bot, text: str, data: Map<str, std.json.Value>) fails { aiogram.Error } {
+        let got = queue.with { q => try q.feed_in_background(bot, text, data) }
+        got?
+    }
+}
+priv fn release_queue(move queue: std.sync.Shared<aiogram.WebhookQueue>) { std.sync.Shared.release_with(move queue) { move q => q.release() } }
+
+/// Whose updates come to a path.
+pub enum Bots {
+    /// Those of one bot. With a `secret_token`, the one given to `setWebhook`, other requests are refused.
+    One { bot: aiogram.Bot, secret_token: Option<str> },
+    /// Those of any bot whose token is in the path.
+    ByToken(aiogram.BotOptions),
+}
+
+/// Takes updates at one path.
+pub struct RequestHandler {
+    pub path: str,
+    pub bots: Bots,
+    /// Respond to Telegram at once. Otherwise the response waits for the handler and carries the request
+    /// it returns, which saves one.
+    pub handle_in_background: bool = true,
+    /// Added to the workflow data.
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
+
+/// Updates of one bot (`SimpleRequestHandler`).
+pub fn RequestHandler.simple(path: str, bot: aiogram.Bot, secret_token: Option<str> = .None, handle_in_background: bool = true) -> RequestHandler {
+    RequestHandler { path: path.clone(), bots: .One { bot: bot.clone(), secret_token: secret_token.clone() }, handle_in_background }
+}
+/// Updates of many bots (`TokenBasedRequestHandler`): `path` contains `{bot_token}`, and a bot is made
+/// with `options` from what stands there. Fails with `ValueError` when `path` lacks it.
+///
+/// Tokens in URLs end up in the logs of proxies; prefer a path of its own for each bot.
+pub fn RequestHandler.token_based(path: str, move options: aiogram.BotOptions = aiogram.BotOptions {}, handle_in_background: bool = true) -> RequestHandler fails { aiogram.Error } {
+    if !path.contains(TOKEN_PARAM) { fail .Raised { class: "ValueError", message: "Path should contains '{bot_token}' substring" } }
+    RequestHandler { path: path.clone(), bots: .ByToken(move options), handle_in_background }
+}
+priv const TOKEN_PARAM: str = "{bot_token}"
+
+/// Responds to a request that the router gave to this handler. Failures are logged and respond with 500,
+/// so Telegram sends the update again.
+pub fn RequestHandler.handle(h: RequestHandler, req: http.Request) -> http.Response
+    needs { Updates, aiogram.client.Session, std.sys.Fs, std.sys.Random, std.Log }
+{
+    try { h.respond(req)? } catch {
+        e => {
+            std.Log.log(.Error, aiogram.loggers.WEBHOOK, "Error handling request: ${aiogram.error_class(e)}: ${e.to_text()}")
+            plain(500, "500 Internal Server Error\n\nServer got itself in trouble")
+        },
+    }
+}
+
+priv fn RequestHandler.respond(h: RequestHandler, req: http.Request) -> http.Response
+    needs { Updates, aiogram.client.Session, std.sys.Fs, std.sys.Random } fails { aiogram.Error }
+{
+    let bot = h.resolve_bot(req)?
+    if !h.verify_secret(req.header("X-Telegram-Bot-Api-Secret-Token") ?? "") { return plain(401, "Unauthorized") }
+    // Telegram always sends UTF-8, whatever charset the request claims.
+    let text = std.bytes.to_str(req.body_bytes()) catch { _ => fail bad_body("it isn't UTF-8") }
+    let _ = std.json.Value.parse(text) catch { bad => fail bad_body(bad.format_in(text)) }
+    if h.handle_in_background {
+        Updates.feed_in_background(bot, text, h.data)?
+        return empty_answer("application/json; charset=utf-8")
+    }
+    match Updates.feed(bot, text, h.data)? {
+        .Some(request) => multipart_answer(request)?,
+        .None => empty_answer("application/json"),
+    }
+}
+priv fn bad_body(why: str) -> aiogram.Error { .Decode { message: "Failed to decode object", original: why.clone(), data: "" } }
+
+/// The bot of a request.
+pub fn RequestHandler.resolve_bot(h: RequestHandler, req: http.Request) -> aiogram.Bot fails { aiogram.Error } {
+    match h.bots {
+        .One { bot, .. } => bot.clone(),
+        .ByToken(options) => {
+            // Parameters are numbered from left to right.
+            let end = h.path.find(TOKEN_PARAM) ?? 0
+            let index: u64 = 0
+            for i in 0..end { if h.path.byte(i) == '{' { index += 1 } }
+            aiogram.Bot.new(req.param(index) ?? "", options.clone())?
+        },
+    }
+}
+/// Whether the request proves to come from Telegram.
+pub fn RequestHandler.verify_secret(h: RequestHandler, telegram_secret_token: str) -> bool {
+    match h.bots {
+        .One { secret_token: .Some(secret), .. } if secret.len() > 0 => std.crypto.ct_eq(telegram_secret_token, secret),
+        _ => true,
+    }
+}
+
+priv fn plain(status: u16, move text: str) -> http.Response { http.Response.text(status, move text).with_content_type("text/plain; charset=utf-8") }
+priv fn empty_answer(content_type: str) -> http.Response { http.Response.text(200, "{}").with_content_type(content_type) }
+
+/// A request to the Bot API as the response to an update, files included.
+priv fn multipart_answer(request: aiogram.client.Request) -> http.Response needs { aiogram.client.Session, std.sys.Fs, std.sys.Random } fails { aiogram.Error } {
+    let noise = std.sys.Random.bytes(16) catch { e => fail .Misuse { message: "No random bytes for the boundary: $e" } }
+    let boundary = "webhookBoundary${std.enc.base64_str(noise, .UrlNoPad)}"
+    let out = std.bytes.Bytes.new()
+    push_part(mut out, boundary, "text/plain; charset=utf-8", "name=\"method\"", request.method)
+    for f in request.fields { push_part(mut out, boundary, "text/plain; charset=utf-8", "name=\"${f.0}\"", aiogram.client.form_value(f.1)) }
+    for a in request.files {
+        let filename = ""
+        std.url.encode_component(mut filename, a.file.filename() ?? a.name)
+        push_part(mut out, boundary, "application/octet-stream", "name=\"${a.name}\"; filename=\"$filename\"", read_file(a.file)?)
+    }
+    out.push_str("--$boundary--\r\n")
+    http.Response.bytes(200, std.bytes.Bytes.into_vec(move out)).with_content_type("multipart/form-data; boundary=$boundary")
+}
+priv fn push_part(mut out: std.bytes.Bytes, boundary: str, content_type: str, name: str, content: [u8]) {
+    out.push_str("--$boundary\r\nContent-Type: $content_type\r\nContent-Disposition: form-data; $name\r\n\r\n")
+    out.push_bytes(content)
+    out.push_str("\r\n")
+}
+priv fn read_file(file: aiogram.types.InputFile) -> Vec<u8> needs { aiogram.client.Session, std.sys.Fs } fails { aiogram.Error } {
+    match file {
+        .Buffered(b) => b.data.clone(),
+        .Fs(f) => std.sys.Fs.read(f.path) catch { e => fail .File { path: f.path.clone(), message: "$e" } },
+        .Url(u) => {
+            let all: Vec<u8> = []
+            aiogram.client.Session.stream(u.url, u.headers, std.time.seconds(u.timeout.to_i64()), u.chunk_size, { chunk =>
+                all.append_move(chunk.to_vec())
+                true
+            })?
+            move all
+        },
+    }
+}
+
+/// The routes of `handlers` as an `http.App`. Requests that wait for a handler are marked for workers;
+/// without an `http.WorkerLane` they hold up the server.
+pub layer App.Webhook(move handlers: Vec<RequestHandler>): http.App needs { Updates, aiogram.client.Session, std.sys.Fs, std.sys.Random, std.Log } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..handlers.len() {
+            let plan: http.BodyPlan = if handlers[i].handle_in_background { .Buffer {} } else { .Worker {} }
+            b.add(.Post, handlers[i].path, i.to_u32(), http.RoutePolicy { body_plan: plan })?
+        }
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        match http.unmatched_response(req) {
+            .Some(r) => r,
+            .None => handlers[req.route_id().to_u64()].handle(req),
+        }
+    }
+}
+/// Answers the requests that [[App.Webhook]] marks for workers.
+pub layer WorkerHandler.Webhook(move handlers: Vec<RequestHandler>): http.WorkerHandler needs { Updates, aiogram.client.Session, std.sys.Fs, std.sys.Random, std.Log } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(handlers[meta.route_id.to_u64()].handle(req))
+    }
+}
+
+/// Refuses requests from elsewhere (`ip_filter_middleware`), looking at `X-Forwarded-For`.
+///
+/// Unlike aiohttp, the server doesn't tell who is on the other end of a connection. So the filter works
+/// behind a proxy that sets the header, and without one it refuses everything.
+pub layer App.IPFilter(move filter: IPFilter): http.App needs { http.App, std.Log } {
+    fn handle(mut req: http.Request) -> http.Response {
+        match refusal(filter, req) { .Some(r) => r, .None => http.App.handle(mut req) }
+    }
+    ..
+}
+/// [[App.IPFilter]] before the body is read, and for requests that go to workers too.
+pub layer HeadGate.IPFilter(move filter: Option<IPFilter>): http.HeadGate needs { std.Log } {
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        if filter is .Some(f) && refusal(f, req) is .Some(r) { return .Reply(r) }
+        http.HeadVerdict.for_head(req.head())
+    }
+}
+priv fn refusal(filter: IPFilter, req: http.Request) -> Option<http.Response> needs { std.Log } {
+    let (ip, accepted) = check_ip(filter, req.header("X-Forwarded-For"), .None) catch {
+        e => {
+            std.Log.log(.Error, aiogram.loggers.WEBHOOK, "Error handling request: ${e.to_text()}")
+            return .Some(plain(500, "500 Internal Server Error\n\nServer got itself in trouble"))
+        },
+    }
+    if accepted { return .None }
+    std.Log.log(.Warn, aiogram.loggers.WEBHOOK, "Blocking request from an unauthorized IP: $ip")
+    .Some(plain(401, "401: Unauthorized"))
+}
+
+pub struct ServeOptions {
+    pub port: u16 = 8080,
+    /// The IPv4 address to listen on as a number; `0` is every interface.
+    pub addr: u32 = 0,
+    /// Lets in only these addresses; see [[App.IPFilter]].
+    pub ip_filter: Option<IPFilter> = .None,
+    /// How many requests may wait for their handlers at once; Telegram sends up to `max_connections`, 40
+    /// unless `setWebhook` says otherwise. More are told to come later.
+    pub workers: u64 = 40,
+    /// How long a request waits for its handler.
+    pub timeout: std.time.Duration = aiogram.WEBHOOK_TIMEOUT,
+    /// Stop on SIGINT and SIGTERM.
+    pub handle_signals: bool = true,
+    /// As in [[aiogram.PollingOptions]].
+    pub tasks_shutdown_timeout: Option<std.time.Duration> = .None,
+    /// Bots for the startup and shutdown callbacks besides those of [[RequestHandler.simple]].
+    pub bots: Vec<aiogram.Bot> = [],
+    /// Added to the workflow data of the startup and shutdown callbacks.
+    pub data: Map<str, std.json.Value> = Map.new(),
+    pub config: http.Config = http.Config {},
+}
+
+/// The biggest response: a file of 50 MB, the most that bots may send, and what goes around it.
+priv const MAX_RESPONSE: u64 = 52_500_000
+
+/// Serves until a signal comes. The startup callbacks run before it and the shutdown callbacks after it
+/// (`setup_application` and `web.run_app`).
+pub fn serve(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: ServeOptions = ServeOptions {})
+    needs {
+        aiogram.App, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, std.Log, std.tasks.Tasks,
+        std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Random,
+    } fails { aiogram.Error, std.sys.IoError, http.RouteConflict }
+{
+    serve_with(dp, handlers, options, { _ => () })?
+}
+
+/// [[serve]] that tells `on_ready` when it listens: the handle knows the port and can stop the server.
+pub fn serve_with(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: ServeOptions, on_ready: (http.ServerHandle) -> ())
+    needs {
+        aiogram.App, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, std.Log, std.tasks.Tasks,
+        std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Random,
+    } fails { aiogram.Error, std.sys.IoError, http.RouteConflict }
+{
+    let bots: Vec<aiogram.Bot> = options.bots.clone()
+    for h in handlers { if h.bots is .One { bot, .. } { bots.push(bot.clone()) } }
+    let watched: Vec<std.sys.Signal> = if options.handle_signals { [.Int, .Term] } else { [] }
+    let signals = std.sys.Signals.open(watched)?
+    defer std.sys.Signals.close(move signals)?
+    let pool = http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: options.workers }, workers: options.workers, max_response_bytes: MAX_RESPONSE,
+    }) catch { e => fail aiogram.Error.Misuse { message: "Only ${e.limit} workers are possible here, not ${e.requested}" } }
+    defer pool.release()
+    let (server, control) = http.BoundServer.bind(http.ServerConfig { addr: options.addr, port: options.port, config: options.config })?
+    defer control.release()
+    dp.emit_startup(bots, options.data) catch { e => {
+        server.close()
+        fail e
+    } }
+    let queue = std.sync.Shared.new(aiogram.WebhookQueue.new())
+    defer release_queue(move queue)
+    let served: Result<(), ServeProblem> = scope {
+        let handling = fork { queue.with { q => dp.handle_webhook_queue(q, options.tasks_shutdown_timeout) } }
+        let waiting = fork {
+            provide { Updates.Queue(queue.share(), options.timeout), WorkerHandler.Webhook(handlers.to_vec()), http.SseHub.None } { pool.run() }
+        }
+        let result = provide {
+            Updates.Queue(queue.share(), options.timeout), App.Webhook(handlers.to_vec()), HeadGate.IPFilter(options.ip_filter.clone()),
+            http.Exchange.FromAppGated, http.SseHub.None, http.WorkerLane.FromPool(pool), http.Ticker.None, http.PipeLane.None,
+        } {
+            on_ready(control)
+            run_server(move server, signals, options.handle_signals)
+        }
+        queue.with { q => q.close() }
+        pool.close()
+        std.tasks.Task.join_ok(move waiting)
+        let ending: Result<(), ServeProblem> = .Ok(())
+        if options.tasks_shutdown_timeout is .Some(_) {
+            std.tasks.Task.join_ok(move handling)
+            ending = finish(dp, bots, options.data)
+        } else {
+            // As with polling: the callbacks run beside the handlers, which are cancelled after them.
+            ending = finish(dp, bots, options.data)
+            queue.with { q => q.finish() }
+            std.tasks.Task.join_ok(move handling)
+        }
+        if ending is .Err(_) { move ending } else { move result }
+    }
+    match move served {
+        .Ok(_) => {},
+        .Err(.Io(e)) => { fail e },
+        .Err(.Route(e)) => { fail e },
+        .Err(.Callback(e)) => { fail e },
+    }
+}
+priv enum ServeProblem { Io(std.sys.IoError), Route(http.RouteConflict), Callback(aiogram.Error) }
+
+priv fn finish(dp: aiogram.Dispatcher, bots: [aiogram.Bot], data: Map<str, std.json.Value>) -> Result<(), ServeProblem>
+    needs { aiogram.App, aiogram.fsm.Storage, aiogram.fsm.EventIsolation }
+{
+    try { dp.emit_shutdown(bots, data)?; .Ok(()) } catch { e => .Err(.Callback(e)) }
+}
+priv fn run_server(move server: http.BoundServer, signals: std.sys.SignalWatcher, handle_signals: bool) -> Result<(), ServeProblem>
+    needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+{
+    try {
+        if handle_signals { server.run_on_signals(signals)? } else { server.run()? }
+        .Ok(())
+    } catch {
+        std.sys.IoError { path, kind } => .Err(.Io(std.sys.IoError { path, kind })),
+        e => .Err(.Route(e)),
+    }
+}
