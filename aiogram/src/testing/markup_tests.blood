@@ -1,0 +1,300 @@
+namespace aiogram.testing
+
+/// What a text parses to, as `text | entities as JSON`.
+priv fn parsed(text: str, mode: str) -> str {
+    let (plain, entities) = parse_entities(text, mode, { _ => .None }) catch { e => return "!${e.description}" }
+    let shown: Vec<str> = []
+    for e in entities {
+        let extra = ""
+        if e.url is .Some(u) { extra.push(" url=$u") }
+        if e.language is .Some(l) { extra.push(" language=$l") }
+        if e.custom_emoji_id is .Some(id) { extra.push(" emoji=$id") }
+        if e.unix_time is .Some(t) { extra.push(" unix=$t") }
+        if e.date_time_format is .Some(f) { extra.push(" format=$f") }
+        if e.user is .Some(_) { extra.push(" user") }
+        shown.push("${e.r#type} ${e.offset} ${e.length}$extra")
+    }
+    "$plain|${std.text.join(shown, ", ")}"
+}
+priv fn html(text: str) -> str { parsed(text, "HTML") }
+priv fn v2(text: str) -> str { parsed(text, "MarkdownV2") }
+priv fn legacy(text: str) -> str { parsed(text, "Markdown") }
+
+test "html tags become entities" {
+    assert html("<b>bold</b> <i>it</i> <u>u</u> <s>s</s>") == "bold it u s|bold 0 4, italic 5 2, underline 8 1, strikethrough 10 1"
+    let spellings: [(str, str); 7] = [
+        ("strong", "bold"), ("em", "italic"), ("ins", "underline"), ("strike", "strikethrough"), ("del", "strikethrough"),
+        ("tg-spoiler", "spoiler"), ("B", "bold"),
+    ]
+    for s in spellings { assert html("<${s.0}>x</${s.0}>") == "x|${s.1} 0 1" }
+}
+
+test "offsets count utf-16 units" {
+    assert html("😀 <b>ё</b>") == "😀 ё|bold 3 1"
+}
+
+test "nested tags are ordered outermost first" {
+    assert html("<i><b>x</b></i>") == "x|bold 0 1, italic 0 1"
+    assert html("<b>a <i>b</i></b>") == "a b|bold 0 3, italic 2 1"
+}
+
+test "character references are decoded" {
+    assert html("&lt;&gt;&amp;&quot; &#65;&#x42 &nbsp; &#0; &#x110000;") == "<>&\" AB &nbsp; &#0; &#x110000;|"
+    assert html("&#0000000065; &#xD800; &#99999999;") == "&#0000000065; &#xD800; &#99999999;|"
+}
+
+test "an empty tag makes no entity" { assert html("a<b></b>b") == "ab|" }
+
+test "links are stored as telegram normalizes them" {
+    let cases: [(str, str); 6] = [
+        ("<a href=\"https://example.com/x?y=1\">x</a>", "https://example.com/x?y=1"),
+        ("<a href='Example.COM'>x</a>", "http://example.com/"),
+        ("<a href=\"https://t.me?start=1\">x</a>", "https://t.me/?start=1"),
+        ("<a href=\"tg://resolve?domain=bot\">x</a>", "tg://resolve?domain=bot"),
+        ("<a href=\"tg://Resolve/?domain=bot\">x</a>", "tg://resolve?domain=bot"),
+        ("<a href=\"ton://site\">x</a>", "ton://site"),
+    ]
+    for c in cases { assert html(c.0) == "x|text_link 0 1 url=${c.1}" }
+    assert html("<a>https://t.me/x</a>") == "https://t.me/x|text_link 0 14 url=https://t.me/x"
+}
+
+test "a bad link makes no entity" {
+    for href in ["ftp://example.com", "https://localhost", "https://user@example.com", "https://example.com:port", "with space.com", "tg://bad!host", "tg://", "ton://a.b", ""] {
+        assert html("<a href=\"$href\">x</a>") == "x|"
+    }
+}
+
+test "a user link mentions a known user" {
+    for c in [("<a href=\"tg://user?id=1\">Alice</a>", "HTML"), ("[Alice](tg://user?id=1)", "MarkdownV2")] {
+        let (text, entities) = parse_entities(c.0, c.1, { id => if id == 1 { .Some(aiogram.types.User { id: 1, is_bot: false, first_name: "Alice" }) } else { .None } })?
+        assert text == "Alice" && entities.len() == 1 && entities[0].r#type == "text_mention"
+        assert match aiogram.types.peek(entities[0].user) { .Some(u) => u.first_name == "Alice" && u.id == 1, .None => false }
+    }
+    for href in ["tg://user?id=2", "tg:user/?id=2#x", "TG://USER?x=1&id=2"] { assert html("<a href=\"$href\">x</a>") == "x|" }
+    for href in ["tg://user?id=x", "tg://user?x=1", "tg://user", "tg://users?id=1"] { assert html("<a href=\"$href\">x</a>").starts_with("x|text_link 0 1") }
+}
+
+test "pre and code" {
+    assert html("<pre><code class=\"language-python\">x</code></pre>") == "x|pre 0 1 language=python"
+    assert html("<code class=\"language-python\"><pre>x</pre></code>") == "x|pre 0 1 language=python"
+    assert html("<pre>x</pre> <code>y</code>") == "x y|pre 0 1, code 2 1"
+    assert html("<code class=\"language-python\">x</code>") == "x|code 0 1"
+    assert html("<pre><code class=\"other\">x</code></pre>") == "x|pre 0 1"
+    assert html("<code><b>x</b> y</code> <b>z</b>") == "x y z|code 0 3, bold 4 1"
+}
+
+test "spoilers, quotes, emoji and dates" {
+    assert html("<span class=\"tg-spoiler\">x</span>") == "x|spoiler 0 1"
+    assert html("<blockquote>a</blockquote><blockquote expandable>b</blockquote>") == "ab|blockquote 0 1, expandable_blockquote 1 1"
+    assert html("<tg-emoji emoji-id=\"5368324170671202286\">👍</tg-emoji>") == "👍|custom_emoji 0 2 emoji=5368324170671202286"
+    assert html("<tg-time unix=\"1647531900\" format=\"wDT\">then</tg-time>") == "then|date_time 0 4 unix=1647531900 format=wDT"
+    assert html("<tg-time unix=1647531900>then</tg-time>") == "then|date_time 0 4 unix=1647531900"
+}
+
+test "attribute values take every form" {
+    assert html("<a href = 'https://t.me/a?b&amp;c' title=x.y-z >x</a>") == "x|text_link 0 1 url=https://t.me/a?b&c"
+    assert html("<a href=\"https://t.me/&nbsp;\">x</a>") == "x|text_link 0 1 url=https://t.me/&nbsp;"
+    assert html("<a href=\"x>y") == "!can't parse entities: Unclosed start tag at byte offset 0"
+}
+
+test "broken html gets telegram's words" {
+    let cases: [(str, str); 16] = [
+        ("a < b", "Unsupported start tag \"\" at byte offset 2"),
+        ("ё<br>", "Unsupported start tag \"br\" at byte offset 2"),
+        ("<b", "Unclosed start tag at byte offset 0"),
+        ("<a href=", "Unclosed start tag \"a\" at byte offset 0"),
+        ("<a href=x", "Unclosed start tag at byte offset 0"),
+        ("<a =x>", "Empty attribute name in the tag \"a\" at byte offset 0"),
+        ("<a href>", "Expected equal sign in declaration of an attribute of the tag \"a\" at byte offset 0"),
+        ("<a href=x:y>", "Unexpected end of name token at byte offset 8"),
+        ("<span>x</span>", "Tag \"span\" must have class \"tg-spoiler\" at byte offset 0"),
+        ("x</b>", "Unexpected end tag at byte offset 1"),
+        ("<b>x</b", "Unclosed end tag at byte offset 4"),
+        ("<b>x</i>", "Unmatched end tag at byte offset 4, expected \"</b>\", found \"</i>\""),
+        ("<b><i>x</i>", "Can't find end tag corresponding to start tag \"b\""),
+        ("<tg-emoji>x</tg-emoji>", "Invalid custom emoji identifier specified"),
+        ("<tg-emoji emoji-id=\"0\">x</tg-emoji>", "Invalid custom emoji identifier specified"),
+        ("<tg-emoji emoji-id=\"9223372036854775808\">x</tg-emoji>", "Invalid custom emoji identifier specified"),
+    ]
+    for c in cases { assert html(c.0) == "!can't parse entities: ${c.1}" }
+}
+
+test "a broken date and time is refused" {
+    for text in ["<tg-time>x</tg-time>", "<tg-time unix=\"-1\">x</tg-time>", "<tg-time unix=\"1\" format=\"x\">x</tg-time>", "<tg-time unix='--5'>x</tg-time>"] {
+        let r = (try parse_entities(text, "HTML", { _ => .None })).err()
+        assert match r { .Some(e) => rejections.origin(e) == .Some(rejections.INVALID_DATE_TIME_ENTITY), .None => false }
+    }
+    assert v2("![x](tg://time?format=t)") == "!can't parse the date and time entity: Invalid Unix time specified"
+}
+
+test "an empty end tag closes the innermost" {
+    assert html("<b>x</>") == "x|bold 0 1"
+    assert html("<b>x</b >") == "x|bold 0 1"
+}
+
+test "markdown v2 marks become entities" {
+    assert v2("*b* _i_ __u__ ~s~ ||p|| `c`") == "b i u s p c|bold 0 1, italic 2 1, underline 4 1, strikethrough 6 1, spoiler 8 1, code 10 1"
+    assert v2(r"1\.5 \* \\ \a \ё") == r"1.5 * \ a \ё|"
+}
+
+test "a reserved character must be escaped" {
+    for c in ["]", "(", ")", ">", "#", "+", "-", "=", "|", "{", "}", ".", "!"] {
+        assert v2("x$c") == "!can't parse entities: Character '$c' is reserved and must be escaped with the preceding '\\'"
+    }
+}
+
+test "broken markdown v2 gets telegram's words" {
+    let cases: [(str, str); 19] = [
+        ("*bold", "Can't find end of Bold entity at byte offset 0"),
+        ("ёё _x", "Can't find end of Italic entity at byte offset 5"),
+        ("__x", "Can't find end of Underline entity at byte offset 0"),
+        ("||x", "Can't find end of Spoiler entity at byte offset 0"),
+        ("`x", "Can't find end of Code entity at byte offset 0"),
+        ("```x", "Can't find end of Pre entity at byte offset 0"),
+        ("```py\nx", "Can't find end of PreCode entity at byte offset 0"),
+        ("[x", "Can't find end of TextUrl entity at byte offset 0"),
+        ("![x", "Can't find end of CustomEmoji entity at byte offset 0"),
+        ("[x](https://t.me", "Can't find end of a URL at byte offset 4"),
+        ("![x]", "Custom emoji entity must contain a tg://emoji URL"),
+        ("![x](tg://emoji?id=1", "Can't find end of a custom emoji URL at byte offset 5"),
+        ("![x](https://t.me)", "Custom emoji URL must have scheme tg"),
+        ("![x](tg://emojis?id=1)", "Custom emoji URL must have host \"emoji\""),
+        ("![x](tg://emoji)", "Custom emoji URL must have an emoji identifier"),
+        ("![x](tg://emoji?x=1)", "Custom emoji URL must have an emoji identifier"),
+        ("![x](tg://emoji?id=y)", "Invalid custom emoji identifier specified"),
+        ("|x", "Character '|' is reserved and must be escaped with the preceding '\\'"),
+        ("!x", "Character '!' is reserved and must be escaped with the preceding '\\'"),
+    ]
+    for c in cases { assert v2(c.0) == "!can't parse entities: ${c.1}" }
+}
+
+test "markdown v2 code" {
+    assert v2("```python\nx = 1\n```\n```\ny\n```") == "x = 1\n\ny|pre 0 6 language=python, pre 7 1"
+    assert v2("```\r\nx```") == "x|pre 0 1"
+    assert v2("```x```") == "x|pre 0 1"
+    assert v2(r"`a.b*c\`` ```p\`.```") == "a.b*c` p`.|code 0 6, pre 7 3"
+}
+
+test "markdown v2 links, emoji and dates" {
+    assert v2(r"[a](https://t.me/x\)) [https://t\.me/y]") == "a https://t.me/y|text_link 0 1 url=https://t.me/x), text_link 2 14 url=https://t.me/y"
+    assert v2("[a](ftp://x)") == "a|"
+    assert v2("![👍](tg://emoji?id=5368324170671202286) ![now](tg://time?unix=10&format=r)") == "👍 now|custom_emoji 0 2 emoji=5368324170671202286, date_time 3 3 unix=10 format=r"
+    assert v2("a** b") == "a b|"
+    // The `\r` trick TDLib documents, which Telegram removes.
+    assert v2("___iu_\r__") == "iu|italic 0 2, underline 0 2"
+}
+
+test "markdown v2 quotes" {
+    assert v2(">a\n>*b*\nc") == "a\nb\nc|blockquote 0 3, bold 2 1"
+    assert v2(">a\n>b||\nc") == "a\nb\nc|expandable_blockquote 0 3"
+    assert v2(">a\n**>b||") == "a\nb|blockquote 0 1, expandable_blockquote 2 1"
+    assert v2(">a\n") == "a|blockquote 0 1"
+    assert v2(">\n>") == "|"
+    assert v2(">||s||") == "s|blockquote 0 1, spoiler 0 1"
+    assert v2("a>b").contains("Character '>' is reserved")
+    assert v2("```\n>x```") == ">x|pre 0 2"
+}
+
+test "legacy markdown" {
+    assert legacy("*b* _i_ `c` [l](http://x.org) [t.me/z]") == "b i c l t.me/z|bold 0 1, italic 2 1, code 4 1, text_link 6 1 url=http://x.org/, text_link 8 6 url=http://t.me/z"
+    assert legacy(r"\_ \* \` \[ a.b ё") == "_ * ` [ a.b ё|"
+    assert legacy("```python\nx```") == "x|pre 0 1 language=python"
+    assert legacy("```\nx```") == "x|pre 0 1"
+    assert legacy("[](http://x.org) **") == "(http://x.org)|"
+    assert legacy("[a](http://x.org") == "a|text_link 0 1 url=http://x.org/"
+    assert legacy("ё *b") == "!can't parse entities: Can't find end of the entity starting at byte offset 3"
+}
+
+test "what happens after parsing" {
+    assert parsed("x", "BBCode") == "!unsupported parse_mode"
+    assert parsed("<b>x</b>", "html") == "x|bold 0 1" && parsed("*x*", "MARKDOWNV2") == "x|bold 0 1"
+    assert html("a\r\n<b>b\rc</b>\r") == "a\nbc|bold 2 2"
+    assert html("<b>a </b>\n\n<i> </i>") == "a|bold 0 1"
+    assert html(" \n <b>a</b>") == "a|bold 0 1"
+    assert html("<b> a</b>") == " a|bold 0 2"
+    assert html("\n x \n") == "x|"
+}
+
+test "malformed integers are no integers" {
+    for value in ["--5", "+5", "05", "-0", "5x", "", "١"] { assert !html("<a href='tg://user?id=$value'>x</a>").contains("text_mention") }
+    assert v2("[x](tg://user?id=--5)") == "x|text_link 0 1 url=tg://user?id=--5"
+    assert html("<tg-emoji emoji-id='--5'>x</tg-emoji>") == "!can't parse entities: Invalid custom emoji identifier specified"
+}
+
+priv fn as_call(method: str, fields: str) -> aiogram.client.Request fails { std.json.Bad } {
+    aiogram.client.Request { method: method.clone(), fields: pairs_of(std.json.Value.parse(fields)?) }
+}
+priv fn applied(method: str, fields: str) -> str fails { std.json.Bad } {
+    let sent = as_call(method, fields)?
+    let call = apply_parse_modes(sent, { _ => .None }) catch { e => return "!${e.rejection ?? ""}" }
+    std.json.encode(call_object(call))
+}
+
+test "a call without parse modes is left alone" {
+    let fields = "{\"chat_id\":1,\"text\":\"<b>x</b>\"}"
+    assert applied("sendMessage", fields)? == fields
+    assert applied("sendMessage", "{\"text\":\"<b>\",\"parse_mode\":\"None\",\"entities\":[]}")? == "{\"text\":\"<b>\",\"entities\":[]}"
+}
+
+test "parse modes of nested items are applied" {
+    let result = applied("answerInlineQuery", "{\"inline_query_id\":\"q\",\"results\":[{\"type\":\"article\",\"id\":\"1\",\"title\":\"t\",\"input_message_content\":{\"message_text\":\"<b>x</b>\",\"parse_mode\":\"HTML\"}}]}")?
+    assert result == "{\"inline_query_id\":\"q\",\"results\":[{\"type\":\"article\",\"id\":\"1\",\"title\":\"t\",\"input_message_content\":{\"message_text\":\"x\",\"entities\":[{\"type\":\"bold\",\"offset\":0,\"length\":1}]}}]}"
+    assert applied("sendPhoto", "{\"photo\":\"f\",\"caption\":\"<u>day</u> 1\",\"parse_mode\":\"HTML\"}")? == "{\"photo\":\"f\",\"caption\":\"day 1\",\"caption_entities\":[{\"type\":\"underline\",\"offset\":0,\"length\":3}]}"
+}
+
+test "a parse mode wins over explicit entities" {
+    let result = applied("sendMessage", "{\"text\":\"<i>x</i>\",\"parse_mode\":\"HTML\",\"entities\":[{\"type\":\"bold\",\"offset\":0,\"length\":3}]}")?
+    assert result == "{\"text\":\"x\",\"entities\":[{\"type\":\"italic\",\"offset\":0,\"length\":1}]}"
+}
+
+test "an optional text that parses to nothing is cleared, an inline result's is refused" {
+    assert applied("sendGift", "{\"gift_id\":\"g\",\"user_id\":1,\"text\":\"<b> </b>\",\"text_parse_mode\":\"HTML\"}")? == "{\"gift_id\":\"g\",\"user_id\":1}"
+    assert applied("giftPremiumSubscription", "{\"user_id\":1,\"text\":\"<i></i>\",\"text_parse_mode\":\"HTML\"}")? == "{\"user_id\":1}"
+    assert applied("answerInlineQuery", "{\"results\":[{\"type\":\"article\",\"id\":\"a\",\"title\":\"A\",\"input_message_content\":{\"message_text\":\"<b> </b>\",\"parse_mode\":\"HTML\"}}]}")? == "!TEXT_MUST_BE_NON_EMPTY"
+    assert applied("sendPhoto", "{\"photo\":\"f\",\"caption\":\"<b> </b>\",\"parse_mode\":\"HTML\"}")? == "{\"photo\":\"f\"}"
+}
+
+priv fn refused(call: aiogram.client.Request) -> str {
+    if (try refuse_empty_text(call)).err() is .Some(e) { return e.rejection ?? "" }
+    if (try refuse_blank_text(call)).err() is .Some(e) { return e.rejection ?? "" }
+    "sent"
+}
+test "empty and blank texts are refused in their turn" {
+    assert refused(as_call("sendMessage", "{\"chat_id\":1}")?) == "MESSAGE_TEXT_EMPTY"
+    assert refused(as_call("sendMessage", "{\"text\":\" \\n\"}")?) == "TEXT_MUST_BE_NON_EMPTY"
+    assert refused(as_call("sendMessage", "{\"text\":\"\\t\"}")?) == "TEXT_MUST_BE_NON_EMPTY"
+    assert refused(as_call("sendMessage", "{\"text\":\"x\"}")?) == "sent"
+    assert refused(as_call("editMessageText", "{\"rich_message\":{}}")?) == "sent"
+    assert refused(as_call("sendPhoto", "{\"photo\":\"f\"}")?) == "sent"
+    let parsed_to_nothing = apply_parse_modes(as_call("sendMessage", "{\"text\":\"*\\n*\",\"parse_mode\":\"MarkdownV2\"}")?, { _ => .None })?
+    assert (try refuse_blank_text(parsed_to_nothing)) is .Err(_)
+}
+
+/// `offset length` of each command in `text`.
+priv fn spans(text: str) -> str { std.text.join(["${e.offset} ${e.length}" for e in bot_command_entities(text)], ", ") }
+priv fn repeated(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    move out
+}
+
+test "commands are found where they stand" {
+    let cases: [(str, str); 17] = [
+        ("/start", "0 6"), ("/start@my_bot", "0 13"), ("/start@abc", "0 10"), ("/start@bot-name", "0 10"), ("hello /start", "6 6"),
+        ("hello\n/start", "6 6"), ("hello\t/start now", "6 6"), ("/a /b", "0 2, 3 2"), ("/a@bot_1 text /b_2", "0 8, 14 4"),
+        ("(/start)", "1 6"), ("\"/start\"", "1 6"), ("go: /start.", "4 6"), ("/start?arg", "0 6"), ("/Start_1", "0 8"),
+        ("😀 /start", "3 6"), ("😀/start", "2 6"), ("é /start 😀 /go", "2 6, 12 3"),
+    ]
+    for c in cases { assert spans(c.0) == c.1 }
+    assert spans("/${repeated("a", 64)}") == "0 65" && spans("/start@${repeated("b", 32)}") == "0 39"
+    assert spans("/a@ab /b") == "6 2"
+    assert bot_command_entities("/start")[0].r#type == "bot_command"
+}
+
+test "everything else is not a command" {
+    for text in [
+        "", "/", "hello", "a/start", "1/start", "_/start", "é/start", "//start", "<b>/start", "</start", ">/start", "/start>", "/start<",
+        "/start/more", "/start_é", "/startй", "/привет", "/ start", "/@bot", "/start@", "/start@ab", "http://example.com/start",
+    ] { assert spans(text) == "" }
+    assert spans("/start@${repeated("b", 33)}") == "" && spans("/${repeated("a", 65)}") == ""
+}

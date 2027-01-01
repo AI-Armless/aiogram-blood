@@ -1,0 +1,66 @@
+namespace aiogram.testing
+
+priv fn stored(input: str) -> aiogram.types.RichMessage fails { std.json.Bad, SynthesisError } {
+    let ctx = SynthesisContext {}
+    let value = materialize_rich_message(std.json.Value.parse(input)?, aiogram.client.Request { method: "sendRichMessage" }, mut ctx)?
+    from_value<aiogram.types.RichMessage>(value)?
+}
+/// The `InputRich*` types an `InputRichMessage` can hold.
+priv fn reachable() -> Vec<str> {
+    let seen: Vec<str> = ["InputRichMessage"]
+    let i: u64 = 0
+    while i < seen.len() {
+        if type_named(seen[i]) is .Some(t) {
+            for f in t.first..t.first + t.count {
+                let name = SCHEMA_FIELDS[f].ty.replace("?", "").replace("!", "").replace("[", "").replace("@", "")
+                if name.len() > 1 && !seen.contains(name) { seen.push(move name) }
+            }
+        }
+        i += 1
+    }
+    move seen
+}
+
+test "every input rich type has a stored counterpart" {
+    let all = reachable()
+    assert all.len() > 20
+    let missing: Vec<str> = []
+    for name in all {
+        let .Some(t) = type_named(name) else { continue }
+        if t.kind == .Object && name.starts_with("InputRich") && counterpart(name) is .None { missing.push(name.clone()) }
+    }
+    assert missing == ["InputRichMessageMedia"]
+    assert counterpart("InputRichNothing") is .None && counterpart("InputMediaPhoto") is .None
+}
+
+test "blocks are stored in order as the stored types" {
+    let message = stored("{\"is_rtl\":true,\"blocks\":[{\"type\":\"paragraph\",\"text\":[\"Hello \",{\"type\":\"bold\",\"text\":\"world\"}]},{\"type\":\"list\",\"items\":[{\"blocks\":[{\"type\":\"paragraph\",\"text\":\"one\"}],\"type\":\"A\",\"value\":3}]},{\"type\":\"details\",\"summary\":\"s\",\"blocks\":[{\"type\":\"paragraph\",\"text\":\"p\"}]}]}")?
+    assert message.is_rtl == .Some(true) && message.blocks.len() == 3
+    assert message.blocks[0] is .Paragraph(_) && message.blocks[1] is .List(_) && message.blocks[2] is .Details(_)
+    assert match message.blocks[1] { .List(l) => l.items[0].r#type == .Some("A") && l.items[0].value == .Some(3) && l.items[0].label == "", _ => false }
+}
+
+test "media becomes a file, with its spoiler and without its caption" {
+    let message = stored("{\"blocks\":[{\"type\":\"photo\",\"photo\":{\"type\":\"photo\",\"media\":\"id\",\"has_spoiler\":true,\"caption\":\"hi\"}}]}")?
+    assert match message.blocks[0] { .Photo(p) => p.photo.len() == 1 && p.photo[0].file_id == "id" && p.has_spoiler == .Some(true) && p.caption is .None, _ => false }
+}
+
+test "what the stored shape requires is zero unless it was stated" {
+    let plain = stored("{\"blocks\":[{\"type\":\"map\",\"location\":{\"latitude\":1,\"longitude\":2}}]}")?
+    assert match plain.blocks[0] { .Map(m) => m.zoom == 0 && m.width == 0 && m.height == 0, _ => false }
+    let zoomed = stored("{\"blocks\":[{\"type\":\"map\",\"location\":{\"latitude\":1,\"longitude\":2},\"zoom\":13}]}")?
+    assert match zoomed.blocks[0] { .Map(m) => m.zoom == 13, _ => false }
+}
+
+test "content given as markup stores no blocks" {
+    assert stored("{\"html\":\"<p>hi</p>\"}")?.blocks.is_empty() && stored("{\"markdown\":\"*hi*\"}")?.blocks.is_empty()
+}
+
+test "fallbacks for types the schema doesn't have yet" {
+    let ctx = SynthesisContext {}
+    let location: aiogram.types.Location = from_value(zero_value("Location", mut ctx, "location")?)?
+    assert location.latitude == 1.0
+    assert list_item("?[i") == .Some("i") && list_item("[s") == .Some("s") && list_item("i") is .None
+    let call = aiogram.client.Request { method: "x" }
+    assert std.json.encode(convert_value(std.json.Value.parse("[\"a\",\"b\"]")?, "s", "s", "x", call, mut ctx)?) == "[\"a\",\"b\"]"
+}

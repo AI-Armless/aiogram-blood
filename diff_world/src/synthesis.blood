@@ -1,0 +1,57 @@
+namespace diff_world
+
+@derive(std.Json)
+pub struct ContextSpec {
+    pub chat: Option<aiogram.types.Chat> = .None,
+    pub user: Option<aiogram.types.User> = .None,
+    pub date: i64,
+    pub counter: i64,
+    pub files: Option<Vec<str>> = .None,
+    pub last_number: i64,
+}
+@derive(std.Json)
+pub struct SynthesisJob { pub ty: str, pub name: str, pub context: ContextSpec }
+@derive(std.Json)
+pub struct Synthesized { pub value: std.json.Value, pub counter: i64, pub last_number: i64, pub files: Map<str, str> }
+
+pub fn ContextSpec.build(move spec: ContextSpec) -> aiogram.testing.SynthesisContext {
+    let ctx = aiogram.testing.SynthesisContext { chat: move spec.chat, user: move spec.user, date: aiogram.types.DateTime { unix: spec.date }, counter: spec.counter }
+    if spec.files is .Some(held) {
+        let store = aiogram.testing.FileStore { last_number: spec.last_number }
+        for id in held { store.contents.insert(id.clone(), []) }
+        ctx.files = .Some(move store)
+    }
+    move ctx
+}
+pub fn report(move value: std.json.Value, ctx: aiogram.testing.SynthesisContext) -> str {
+    let out = Synthesized { value: move value, counter: ctx.counter, last_number: 0, files: Map.new() }
+    if ctx.files is .Some(store) {
+        out.last_number = store.last_number
+        store.contents.for_each { id, data => out.files.insert(id.clone(), std.text.from_utf8_lossy(data)) }
+    }
+    std.json.encode(out)
+}
+
+priv fn synthesis(line: Job) -> str {
+    let job = std.json.decode<SynthesisJob>(line.text) catch { e => return "!job ${e.format_in(line.text)}" }
+    let SynthesisJob { ty, name, context } = move job
+    let ctx = (move context).build()
+    let value = try {
+        match line.mode {
+            "result" => aiogram.testing.synthesize_result(ty, mut ctx)?,
+            "synthesize" => aiogram.testing.synthesize(ty, mut ctx, name)?,
+            "field" => aiogram.testing.nonempty_field(ty, name, mut ctx)?,
+            "nonempty" => aiogram.testing.nonempty(ty, mut ctx, name)?,
+            "rich" => aiogram.testing.materialize_rich_message(std.json.Value.parse(ty) ?? .Null, uploads(), mut ctx)?,
+            _ => aiogram.testing.with_passed_file(std.json.Value.parse(ty) ?? .Null, name, uploads(), mut ctx),
+        }
+    } catch { aiogram.testing.SynthesisError { message } => return std.json.encode("!$message") }
+    report(move value, ctx)
+}
+/// `file0` has bytes, `file1` is a URL nobody reads.
+priv fn uploads() -> aiogram.client.Request {
+    aiogram.client.Request { method: "sendDocument", files: [
+        aiogram.types.Attachment { name: "file0", file: .Buffered(aiogram.types.BufferedInputFile { data: b"data", filename: "n" }) },
+        aiogram.types.Attachment { name: "file1", file: .Url(aiogram.types.URLInputFile { url: "https://x.y" }) },
+    ] }
+}

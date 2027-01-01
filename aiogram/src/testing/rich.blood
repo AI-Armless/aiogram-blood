@@ -1,0 +1,95 @@
+/// Rich message content in the shape Telegram stores it.
+///
+/// A bot describes rich content with the `InputRich*` types, and Telegram returns it as the `Rich*`
+/// types of the same name without the prefix. Most fields keep their name and type across the two,
+/// so the conversion reads the schema instead of listing block types.
+namespace aiogram.testing
+
+/// The stored `Rich*` type an `InputRich*` type converts to, by name.
+pub fn counterpart(type_name: str) -> Option<str> {
+    if !type_name.starts_with("InputRich") { return .None }
+    let stored = strip_prefix(type_name, "Input")
+    match type_named(stored) { .Some(t) if t.kind == .Object => .Some(move stored), _ => .None }
+}
+
+/// Converts the `InputRichMessage` a request carried into the `RichMessage` a chat stores.
+///
+/// `call` is the request it came with, whose uploads are stored in `ctx`. What the stored shape
+/// requires but the request left out is zero, as Telegram doesn't document its own fill-ins.
+pub fn materialize_rich_message(value: std.json.Value, call: aiogram.client.Request, mut ctx: SynthesisContext) -> std.json.Value fails { SynthesisError } {
+    let .Some(source) = type_named("InputRichMessage") else { fail cant_synthesize("result", "InputRichMessage") }
+    convert_object(source, value, call, mut ctx)?
+}
+
+priv fn convert_object(source: TypeEntry, value: std.json.Value, call: aiogram.client.Request, mut ctx: SynthesisContext) -> std.json.Value fails { SynthesisError } {
+    let target_name = counterpart(source.name) ?? fail SynthesisError { message: "${source.name} has no stored counterpart" }
+    let .Some(target) = type_named(target_name) else { fail cant_synthesize("result", target_name) }
+    let pairs: Vec<(str, std.json.Value)> = []
+    for i in target.first..target.first + target.count {
+        let field = SCHEMA_FIELDS[i].clone()
+        // The input and stored discriminators are different enums, so the target keeps its own. A
+        // plain `type`, such as a list item's label type, is content.
+        if field.name == "type" && field.ty.starts_with("=") {
+            pairs.push((field.wire.clone(), std.json.Value.parse(field.value) ?? .Null))
+            continue
+        }
+        let given = source.field(field.name)
+        let raw = match value.get_view(field.wire) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        let stored: std.json.Value = .Null
+        if given is .Some(f) && !raw.is_null() {
+            stored = if f.ty == field.ty { move raw } else { convert_value(raw, f.ty, field.ty, field.name, call, mut ctx)? }
+        } else {
+            // Only a field the input block lacks is read off its media: one it has, such as
+            // `caption`, has its own type on the block.
+            if given is .None { stored = media_attribute(source, value, target, field.wire) }
+            if stored.is_null() {
+                if field.required { stored = zero_value(field.ty, mut ctx, field.name)? }
+                else if field.value.len() > 0 { stored = std.json.Value.parse(field.value) ?? .Null }
+            }
+        }
+        if !stored.is_null() { pairs.push((field.wire.clone(), move stored)) }
+    }
+    object_of(pairs)
+}
+
+/// `from` and `to` are the field's spellings in the input and the stored type.
+priv fn convert_value(raw: std.json.Value, from: str, to: str, name: str, call: aiogram.client.Request, mut ctx: SynthesisContext) -> std.json.Value fails { SynthesisError } {
+    if raw is .List(items) {
+        let item_from = list_item(from) ?? from.clone()
+        let item_to = list_item(to) ?? to.clone()
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() { out.push(convert_value(items[i], item_from, item_to, name, call, mut ctx)?) }
+        return list_of(move out)
+    }
+    let .Some(source) = type_of_value(from, raw) else { return raw.clone() }
+    if counterpart(source.name) is .Some(_) { return convert_object(source, raw, call, mut ctx)? }
+    if accepts(to, source.name) { return raw.clone() }
+    // Media the stored shape holds as a file: `InputMediaPhoto` becomes a list of `PhotoSize`.
+    let file = nonempty(to, mut ctx, name)?
+    match raw.get_view("media") {
+        .Some(media) => with_passed_file(file, media.as_str() ?? "", call, mut ctx),
+        .None => move file,
+    }
+}
+
+/// A media attribute the stored block carries itself: `has_spoiler` sits on the input media but on
+/// the stored block, so it is read off whichever media field the block has.
+priv fn media_attribute(source: TypeEntry, value: std.json.Value, target: TypeEntry, wire: str) -> std.json.Value {
+    for i in source.first..source.first + source.count {
+        let .Some(media) = value.get_view(SCHEMA_FIELDS[i].wire) else { continue }
+        let .Some(stored) = target.field(SCHEMA_FIELDS[i].name) else { continue }
+        let .Some(kind) = type_of_value(SCHEMA_FIELDS[i].ty, media) else { continue }
+        if counterpart(kind.name) is .Some(_) || accepts(stored.ty, kind.name) { continue }
+        if media.get_view(wire) is .Some(attribute) && !attribute.is_null() { return attribute.to_owned() }
+    }
+    .Null
+}
+
+priv fn zero_value(ty: str, mut ctx: SynthesisContext, name: str) -> std.json.Value fails { SynthesisError } {
+    match ty {
+        "i" | "f" => std.json.Value.from_i64(0),
+        "s" => .Str(""),
+        "b" => .Bool(false),
+        _ => if ty.starts_with("[") { list_of([]) } else { synthesize(ty, mut ctx, name)? },
+    }
+}

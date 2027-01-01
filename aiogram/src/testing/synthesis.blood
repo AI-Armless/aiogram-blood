@@ -1,0 +1,217 @@
+/// A plausible result for any method, from its return type.
+///
+/// Values are JSON, as an answer of the Bot API is; [[from_value]] makes the typed object of one.
+/// Types are spelled as in [[FieldEntry.ty]]: `Message`, `[Message]`, `@ChatMemberUnion`, `b`.
+namespace aiogram.testing
+
+/// A fixed moment for a world's clock to start at, for dates that are the same on every run:
+/// 2026-01-01 12:00 UTC.
+pub const BASE_DATE: aiogram.types.DateTime = aiogram.types.DateTime { unix: 1767268800 }
+
+/// No schema-valid value can be built for a type.
+@derive(Eq)
+pub struct SynthesisError { pub message: str }
+impl std.Show for SynthesisError { fn show(x: Self, mut s: str) { s.push(x.message) } }
+
+/// The downloadable content a world holds, by `file_id`.
+pub struct FileStore {
+    /// The number of the last file synthesized, so no two share an id.
+    pub last_number: i64 = 0,
+    pub contents: Map<str, Vec<u8>> = Map.new(),
+}
+
+/// Values the synthesizer seeds into results so they belong to the test world.
+///
+/// [[World.synthesize_with]] builds one that numbers and stores files in the world.
+pub struct SynthesisContext {
+    pub chat: Option<aiogram.types.Chat> = .None,
+    pub user: Option<aiogram.types.User> = .None,
+    pub date: aiogram.types.DateTime = BASE_DATE,
+    pub counter: i64 = 0,
+    /// The world's file store. Without one, files are numbered by `counter` and uploads aren't kept.
+    pub files: Option<FileStore> = .None,
+}
+
+pub fn SynthesisContext.next_int(mut ctx: SynthesisContext) -> i64 {
+    ctx.counter += 1
+    ctx.counter
+}
+/// Takes the number of a new file: a declared file may already hold an id of this shape, and a
+/// synthesized one doesn't take it over.
+pub fn SynthesisContext.next_file_number(mut ctx: SynthesisContext) -> i64 {
+    match move ctx.files {
+        .Some(files) => {
+            files.last_number += 1
+            while files.contents.contains("file-${files.last_number}") { files.last_number += 1 }
+            let number = files.last_number
+            ctx.files = .Some(move files)
+            number
+        },
+        .None => {
+            ctx.files = .None
+            ctx.next_int()
+        },
+    }
+}
+
+/// The file id a request passed as its media, if it passed one. An HTTP URL, which Telegram
+/// downloads, and an uploaded file get an id of their own.
+pub fn passed_file_id(media: str) -> Option<str> {
+    if media.starts_with("http://") || media.starts_with("https://") || media.starts_with("attach://") { .None } else { .Some(media.clone()) }
+}
+
+/// `payload`, a file object or a list of them, holding the file `call` passed as `media`.
+///
+/// A passed file id replaces the synthesized one. The bytes of a `BufferedInputFile` are stored
+/// under the synthesized id; no other upload is read, since a test environment must not touch the
+/// disk or the network.
+pub fn with_passed_file(payload: std.json.Value, media: str, call: aiogram.client.Request, mut ctx: SynthesisContext) -> std.json.Value {
+    if passed_file_id(media) is .Some(file_id) {
+        return match payload {
+            .List(items) => list_of([with_file_id(items[i], file_id) for i in 0..items.len()]),
+            _ => with_file_id(payload, file_id),
+        }
+    }
+    if uploaded_file(call, media) is .Some(file) && file is .Buffered(content) {
+        match payload {
+            .List(items) => { for i in 0..items.len() { ctx.store_file(items[i], content.data) } },
+            _ => ctx.store_file(payload, content.data),
+        }
+    }
+    payload.clone()
+}
+priv fn SynthesisContext.store_file(mut ctx: SynthesisContext, item: std.json.Value, data: [u8]) {
+    let .Some(id) = item.get_view("file_id") else { return }
+    let file_id = id.as_str() ?? return
+    match move ctx.files {
+        .Some(files) => {
+            files.contents.insert(move file_id, data.to_vec())
+            ctx.files = .Some(move files)
+        },
+        .None => { ctx.files = .None },
+    }
+}
+
+/// The `file_unique_id` of the file `file_id` names. It follows the id, as a file's does in
+/// Telegram, so every place that names a file agrees on it: `unique-N` for a synthesized `file-N`,
+/// `<file_id>-unique` for any other.
+pub fn unique_file_id(file_id: str) -> str {
+    if file_id.starts_with("file-") { "unique-${strip_prefix(file_id, "file-")}" } else { "$file_id-unique" }
+}
+priv fn with_file_id(item: std.json.Value, file_id: str) -> std.json.Value {
+    let pairs = pairs_of(item)
+    set_pair(mut pairs, "file_id", .Str(file_id.clone()))
+    set_pair(mut pairs, "file_unique_id", .Str(unique_file_id(file_id)))
+    object_of(pairs)
+}
+
+/// Whether a field spelled `ty` takes a `target`, a type's name or its letter; a subclass is fine.
+pub fn accepts(ty: str, target: str) -> bool {
+    let inner = without_none(ty)
+    if inner.starts_with("@") {
+        let .Some(union) = type_named(inner[1..]) else { return false }
+        for i in union.first..union.first + union.count { if accepts(SCHEMA_FIELDS[i].ty, target) { return true } }
+        return false
+    }
+    match type_named(target) { .Some(t) => t.is_a(inner), .None => inner == target || (inner == "i" && target == "b") }
+}
+
+/// A value for `ty`, giving a list one element.
+pub fn nonempty(ty: str, mut ctx: SynthesisContext, name: str) -> std.json.Value fails { SynthesisError } {
+    match list_item(ty) {
+        .Some(item) => list_of([synthesize(item, mut ctx, name)?]),
+        .None => synthesize(without_none(ty), mut ctx, name)?,
+    }
+}
+
+/// A value for one field of a Bot API type, by its Python name: `nonempty_field("Message", "photo", mut ctx)`.
+pub fn nonempty_field(type_name: str, field: str, mut ctx: SynthesisContext) -> std.json.Value fails { SynthesisError } {
+    let .Some(t) = type_named(type_name) else { fail cant_synthesize(field, type_name) }
+    let .Some(f) = t.field(field) else { fail cant_synthesize(field, type_name) }
+    if without_none(f.ty).starts_with("=") { return std.json.Value.parse(f.value) ?? .Null }
+    nonempty(f.ty, mut ctx, field)?
+}
+
+/// Builds a schema-valid value for `ty`; `name` is the field it is for.
+///
+/// Required fields are filled and the others left out. Integers count up from `ctx`, a text is its
+/// field's name or the first value its enum has, lists are empty, and the chat, the user and the
+/// date are the context's.
+pub fn synthesize(ty: str, mut ctx: SynthesisContext, name: str = "result") -> std.json.Value fails { SynthesisError } {
+    build(ty, mut ctx, name, .None, "", [])?
+}
+
+/// A result for a method by its class name, such as `SendMessage`. A method that returns a boolean
+/// returns `true` on success.
+pub fn synthesize_result(method: str, mut ctx: SynthesisContext) -> std.json.Value fails { SynthesisError } {
+    let .Some(t) = type_named(method) else { fail cant_synthesize("result", method) }
+    if t.returns == "b" { return .Bool(true) }
+    synthesize(t.returns, mut ctx)?
+}
+
+priv fn cant_synthesize(path: str, ty: str) -> SynthesisError { no_value(path, quoted(ty)) }
+priv fn no_value(path: str, ty: str) -> SynthesisError {
+    SynthesisError { message: "Cannot synthesize a value for ${quoted(path)} of type $ty. Register an explicit result for this method with `env.on(...).returns(...)`." }
+}
+
+/// The counts of what a list holds. Synthesized lists are empty, so these are zero; other counts, a
+/// price or a winner count, are not.
+priv fn counts_a_list(name: str) -> bool { name is "total_count" | "voter_count" | "total_voter_count" | "pending_update_count" }
+
+priv fn build(
+    ty: str, mut ctx: SynthesisContext, name: str, field: Option<view FieldEntry>, path: str, inside: Vec<str>,
+) -> std.json.Value fails { SynthesisError } {
+    let place = if path.is_empty() { name.clone() } else { "$path.$name" }
+    let inner = without_none(ty)
+    if inner.starts_with("=") { return match field { .Some(f) => std.json.Value.parse(f.value) ?? .Null, .None => fail cant_synthesize(place, ty) } }
+    if inner.starts_with("[") { return list_of([]) }
+    if inner.starts_with("@") {
+        // Python's synthesizer doesn't look into the one recursive union.
+        if inner == "@RichTextUnion" { fail no_value(place, "RichTextUnion") }
+        let .Some(union) = type_named(inner[1..]) else { fail cant_synthesize(place, ty) }
+        return build(SCHEMA_FIELDS[union.first].ty, mut ctx, name, .None, path, inside)?
+    }
+    match inner {
+        // The absent-flag reading every optional Bot API flag has.
+        "b" => .Bool(false),
+        "i" => std.json.Value.from_i64(if counts_a_list(name) { 0 } else { ctx.next_int() }),
+        "f" => std.json.Value.from_f64(ctx.next_int().to_f64()),
+        "d" => std.json.Value.from_i64(ctx.date.unix),
+        "t" => std.json.Value.from_i64(0),
+        "s" => match field { .Some(f) => std.json.Value.parse(f.value) ?? .Str(name.clone()), .None => .Str(name.clone()) },
+        _ => match type_named(inner) {
+            .Some(t) if t.kind == .Object => build_object(t, mut ctx, place, inside)?,
+            _ => fail cant_synthesize(place, if inner == "F" { "InputFile" } else { inner }),
+        },
+    }
+}
+
+priv fn build_object(t: TypeEntry, mut ctx: SynthesisContext, path: str, inside: Vec<str>) -> std.json.Value fails { SynthesisError } {
+    let chain = inside.clone()
+    chain.push(t.name.clone())
+    if inside.contains(t.name) {
+        fail SynthesisError { message: "Cannot synthesize ${quoted(path)}: recursive required field chain ${std.text.join(chain, " -> ")}. Register an explicit result for this method with `env.on(...).returns(...)`." }
+    }
+    let file_id: Option<str> = if t.field("file_id") is .Some(_) && t.field("file_unique_id") is .Some(_) { .Some("file-${ctx.next_file_number()}") } else { .None }
+    let pairs: Vec<(str, std.json.Value)> = []
+    for i in t.first..t.first + t.count {
+        let name = SCHEMA_FIELDS[i].name.clone()
+        let wire = SCHEMA_FIELDS[i].wire.clone()
+        if file_id is .Some(id) && name == "file_id" { pairs.push((move wire, .Str(id.clone()))) }
+        else if file_id is .Some(id) && name == "file_unique_id" { pairs.push((move wire, .Str(unique_file_id(id)))) }
+        else if SCHEMA_FIELDS[i].required {
+            let seed = seeded(name, SCHEMA_FIELDS[i].ty, ctx)
+            pairs.push((move wire, if seed.is_null() { build(SCHEMA_FIELDS[i].ty, mut ctx, name, .Some(SCHEMA_FIELDS[i]), path, chain)? } else { move seed }))
+        } else if SCHEMA_FIELDS[i].value.len() > 0 {
+            pairs.push((move wire, std.json.Value.parse(SCHEMA_FIELDS[i].value) ?? .Null))
+        }
+    }
+    object_of(pairs)
+}
+
+/// Fields whose meaning is unambiguous come from the environment itself; `.Null` for the others.
+priv fn seeded(name: str, ty: str, ctx: SynthesisContext) -> std.json.Value {
+    if name == "chat" && accepts(ty, "Chat") && ctx.chat is .Some(chat) { return to_value(chat) }
+    if (name == "from_user" || name == "user") && accepts(ty, "User") && ctx.user is .Some(user) { return to_value(user) }
+    .Null
+}

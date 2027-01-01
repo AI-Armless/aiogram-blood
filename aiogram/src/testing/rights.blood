@@ -1,0 +1,129 @@
+/// Administrator rights and member permissions: flat masks of flags.
+namespace aiogram.testing
+
+/// Administrator rights the Bot API only reports in some chat types, and in which. Outside them the
+/// field is unset however the right was declared.
+pub const CHAT_TYPE_SCOPED_RIGHTS: [(str, [str; 2]); 6] = [
+    ("can_post_messages", ["channel", ""]),
+    ("can_edit_messages", ["channel", ""]),
+    ("can_manage_direct_messages", ["channel", ""]),
+    ("can_pin_messages", ["group", "supergroup"]),
+    ("can_manage_tags", ["group", "supergroup"]),
+    ("can_manage_topics", ["supergroup", ""]),
+]
+/// Whether the Bot API knows the administrator right `name` in a chat of `chat_type`.
+pub fn right_exists_in(name: str, chat_type: str) -> bool {
+    for scope in CHAT_TYPE_SCOPED_RIGHTS { if scope.0 == name { return chat_type.len() > 0 && (scope.1[0] == chat_type || scope.1[1] == chat_type) } }
+    true
+}
+
+/// Every field of the type `type_name` read off `source` by name, such as `ChatPermissions` off the
+/// fields of a request.
+///
+/// `coerce` turns an unset flag into a denied one, which is what an omitted request parameter and
+/// an unset permission both mean.
+pub fn mask(type_name: str, source: std.json.Value, coerce: bool = false) -> Vec<(str, Option<bool>)> {
+    let out: Vec<(str, Option<bool>)> = []
+    let .Some(t) = type_named(type_name) else { return move out }
+    for i in t.first..t.first + t.count {
+        let flag: Option<bool> = match source.get_view(SCHEMA_FIELDS[i].wire) { .Some(v) => v.as_bool(), .None => .None }
+        out.push((SCHEMA_FIELDS[i].name.clone(), if coerce { .Some(flag ?? false) } else { flag }))
+    }
+    move out
+}
+/// One flag of a mask by its name; `.None` when it is unset or there is no such flag.
+pub fn flag<T: std.Json>(source: T, name: str) -> Option<bool> {
+    match to_value(source).get_view(name) { .Some(v) => v.as_bool(), .None => .None }
+}
+/// A mask as the object of its type: `from_mask<ChatPermissions>(values)?`.
+pub fn from_mask<T: std.Json>(values: [(str, Option<bool>)]) -> T fails { std.json.Bad } {
+    let pairs: Vec<(str, std.json.Value)> = []
+    for v in values { if v.1 is .Some(flag) { pairs.push((v.0.clone(), .Bool(flag))) } }
+    from_value<T>(object_of(pairs))?
+}
+
+priv fn scoped(name: str, value: Option<bool>, chat_type: str) -> Option<bool> {
+    if right_exists_in(name, chat_type) { .Some(value ?? false) } else { .None }
+}
+/// The rights as the Bot API reports them for a chat of `chat_type`.
+///
+/// A right that can't exist there reads back as `.None` however it was set, and one that can reads
+/// back as a plain boolean even when it was left unstated.
+pub fn scoped_rights(rights: aiogram.types.ChatAdministratorRights, chat_type: str) -> aiogram.types.ChatAdministratorRights {
+    aiogram.types.ChatAdministratorRights {
+        can_post_messages: scoped("can_post_messages", rights.can_post_messages, chat_type),
+        can_edit_messages: scoped("can_edit_messages", rights.can_edit_messages, chat_type),
+        can_manage_direct_messages: scoped("can_manage_direct_messages", rights.can_manage_direct_messages, chat_type),
+        can_pin_messages: scoped("can_pin_messages", rights.can_pin_messages, chat_type),
+        can_manage_tags: scoped("can_manage_tags", rights.can_manage_tags, chat_type),
+        can_manage_topics: scoped("can_manage_topics", rights.can_manage_topics, chat_type),
+        ..rights.clone()
+    }
+}
+
+/// Every right the Bot API knows, denied: what `getMyDefaultAdministratorRights` reports for a bot
+/// that never set any.
+pub fn no_administrator_rights() -> aiogram.types.ChatAdministratorRights {
+    aiogram.types.ChatAdministratorRights {
+        is_anonymous: false, can_manage_chat: false, can_delete_messages: false, can_manage_video_chats: false,
+        can_restrict_members: false, can_promote_members: false, can_change_info: false, can_invite_users: false,
+        can_post_stories: false, can_edit_stories: false, can_delete_stories: false, can_send_welcome_messages: false,
+        can_post_messages: .Some(false), can_edit_messages: .Some(false), can_pin_messages: .Some(false),
+        can_manage_topics: .Some(false), can_manage_direct_messages: .Some(false), can_manage_tags: .Some(false),
+    }
+}
+
+/// The rights of an ordinary administrator: everything a moderator needs, without promoting others
+/// and stories, which an owner grants deliberately.
+///
+/// It is what an administrator declared or promoted without explicit rights gets. Change one with a
+/// struct update: `ChatAdministratorRights { can_delete_messages: false, ..administrator_rights() }`.
+/// The mask isn't scoped to a chat type: that is [[scoped_rights]]' job, when a membership is read.
+pub fn administrator_rights() -> aiogram.types.ChatAdministratorRights {
+    aiogram.types.ChatAdministratorRights {
+        can_manage_chat: true, can_delete_messages: true, can_manage_video_chats: true, can_restrict_members: true,
+        can_change_info: true, can_invite_users: true,
+        can_post_messages: .Some(true), can_edit_messages: .Some(true), can_pin_messages: .Some(true),
+        can_manage_topics: .Some(true), can_manage_direct_messages: .Some(true), can_manage_tags: .Some(true),
+        ..no_administrator_rights()
+    }
+}
+
+/// What a permissions request actually grants, once the Bot API's couplings are applied.
+///
+/// Unless permissions are set independently, `can_send_other_messages` and
+/// `can_add_web_page_previews` bring every kind of message with them, and `can_send_polls` brings
+/// `can_send_messages`. However they are set, `can_react_to_messages` defaults to
+/// `can_send_messages`, and `can_edit_tag` and `can_manage_topics` to `can_pin_messages`.
+pub fn granted_permissions(permissions: aiogram.types.ChatPermissions, use_independent_chat_permissions: bool = false) -> aiogram.types.ChatPermissions {
+    let p = permissions.clone()
+    if !use_independent_chat_permissions {
+        if p.can_send_other_messages == .Some(true) || p.can_add_web_page_previews == .Some(true) {
+            p.can_send_messages = .Some(true)
+            p.can_send_audios = .Some(true)
+            p.can_send_documents = .Some(true)
+            p.can_send_photos = .Some(true)
+            p.can_send_videos = .Some(true)
+            p.can_send_video_notes = .Some(true)
+            p.can_send_voice_notes = .Some(true)
+        }
+        if p.can_send_polls == .Some(true) { p.can_send_messages = .Some(true) }
+    }
+    if p.can_react_to_messages is .None { p.can_react_to_messages = p.can_send_messages }
+    if p.can_edit_tag is .None { p.can_edit_tag = p.can_pin_messages }
+    if p.can_manage_topics is .None { p.can_manage_topics = p.can_pin_messages }
+    move p
+}
+
+/// The permissions a group or supergroup gives its members by default: every one the Bot API knows,
+/// so a declared group restricts nothing it was not told to. Deny one with a struct update:
+/// `ChatPermissions { can_send_polls: .Some(false), ..default_chat_permissions() }`.
+pub fn default_chat_permissions() -> aiogram.types.ChatPermissions {
+    aiogram.types.ChatPermissions {
+        can_send_messages: .Some(true), can_send_audios: .Some(true), can_send_documents: .Some(true),
+        can_send_photos: .Some(true), can_send_videos: .Some(true), can_send_video_notes: .Some(true),
+        can_send_voice_notes: .Some(true), can_send_polls: .Some(true), can_send_other_messages: .Some(true),
+        can_add_web_page_previews: .Some(true), can_react_to_messages: .Some(true), can_edit_tag: .Some(true),
+        can_change_info: .Some(true), can_invite_users: .Some(true), can_pin_messages: .Some(true), can_manage_topics: .Some(true),
+    }
+}

@@ -1,0 +1,222 @@
+namespace aiogram.testing
+
+priv fn message_to(chat_id: i64, text: str) -> aiogram.client.Request {
+    aiogram.client.Request { method: "sendMessage", fields: [("chat_id", std.json.Value.from_i64(chat_id)), ("text", .Str(text.clone()))] }
+}
+priv fn exactly(v: std.json.Value) -> std.json.Value { v.clone() }
+/// The tests of these tests, by name.
+priv fn passes(name: str, call: aiogram.client.Request) -> bool {
+    match name { "is_night" => (call_field(call, "text").as_str() ?? "").contains("night"), _ => false }
+}
+/// What the registry answers: a text result, `!message` for an error, `-` for nothing.
+priv fn answered(mut r: OverrideRegistry, call: aiogram.client.Request) -> str {
+    let .Some(outcome) = r.take(call, { v => exactly(v) }, { name, c => passes(name, c) }) else { return "-" }
+    match (try outcome.apply(call)) {
+        .Ok(value) => value.as_str() ?? std.json.encode(value),
+        .Err(e) => match e { .Api(api) => "!${api.kind.class_name()} ${api.message}", other => "!$other" },
+    }
+}
+
+test "a declared result is answered, for its method only" {
+    let r = OverrideRegistry.new()
+    r.declare(on<aiogram.methods.SendMessage>().returns("canned"))
+    assert answered(mut r, message_to(1, "x")) == "canned" && answered(mut r, message_to(2, "y")) == "canned"
+    assert answered(mut r, aiogram.client.Request { method: "getChat" }) == "-"
+    r.clear()
+    assert answered(mut r, message_to(1, "x")) == "-"
+}
+
+test "errors are built for the call, or given whole" {
+    let r = OverrideRegistry.new()
+    r.declare(on<aiogram.methods.SendMessage>()
+        .raises(.Forbidden, .Some("Forbidden: bot was blocked"), .Some(1))
+        .raises(.BadRequest, .None, .Some(1))
+        .raises(.RetryAfter { retry_after: 5 }, .Some("Too Many Requests"), .Some(1))
+        .raises_error(.Misuse { message: "mine" }, .Some(1)))
+    assert answered(mut r, message_to(7, "x")) == "!TelegramForbiddenError Forbidden: bot was blocked"
+    assert answered(mut r, message_to(7, "x")) == "!TelegramBadRequest Bad Request: test error"
+    assert answered(mut r, message_to(7, "x")) == "!TelegramRetryAfter Flood control exceeded on method 'SendMessage' in chat 7. Retry in 5 seconds.\nOriginal description: Too Many Requests"
+    assert answered(mut r, message_to(7, "x")) == "!mine"
+    assert answered(mut r, message_to(7, "x")) == "-"
+}
+
+test "an error without a message wears the prefix of its kind" {
+    let cases: [(aiogram.ApiErrorKind, str); 9] = [
+        (.BadRequest, "Bad Request: test error"), (.Forbidden, "Forbidden: test error"), (.NotFound, "Not Found: test error"),
+        (.Unauthorized, "Unauthorized: test error"), (.Conflict, "Conflict: test error"), (.EntityTooLarge, "Request Entity Too Large: test error"),
+        (.Server, "Internal Server Error: test error"), (.Restarting, "Internal Server Error: test error"),
+        (.RetryAfter { retry_after: 5 }, "Bad Request: test error"),
+    ]
+    for c in cases { assert default_message(c.0) == c.1 }
+}
+
+test "times are consumed in order" {
+    let r = OverrideRegistry.new()
+    r.declare(on<aiogram.methods.SendMessage>().returns("never", .Some(0)).returns("first", .Some(1)).returns("second", .Some(2)))
+    assert [answered(mut r, message_to(1, "x")) for _ in 0..4] == ["first", "second", "second", "-"]
+    assert r.standing().len() == 0
+}
+
+test "a rule for one chat leaves the others alone and isn't used up by them" {
+    let r = OverrideRegistry.new()
+    r.declare(on<aiogram.methods.SendMessage>().field("chat_id", 1i64)?.raises(.Forbidden, .Some("blocked A"), .Some(1)))
+    r.declare(on<aiogram.methods.SendMessage>().field("chat_id", 2i64)?.raises(.Forbidden, .Some("blocked B")))
+    assert answered(mut r, message_to(3, "x")) == "-"
+    assert answered(mut r, message_to(2, "x")) == "!TelegramForbiddenError blocked B"
+    assert answered(mut r, message_to(1, "x")) == "!TelegramForbiddenError blocked A"
+    assert answered(mut r, message_to(1, "x")) == "-" && answered(mut r, message_to(2, "x")) == "!TelegramForbiddenError blocked B"
+}
+
+test "filters and conditions all have to hold" {
+    let r = OverrideRegistry.new()
+    r.declare(on<aiogram.methods.SendMessage>().field("chat_id", 1i64)?.field("text", "secret")?.returns("caught"))
+    r.declare(on<aiogram.methods.SendMessage>().when("is_night").field("chat_id", 2i64)?.returns("night"))
+    r.declare(on<aiogram.methods.SendMessage>().where_contains("text", "dawn")?.returns("dawn"))
+    r.declare(on<aiogram.methods.SendMessage>().where_one_of("chat_id", [8i64, 9])?.returns("either"))
+    assert answered(mut r, message_to(1, "secret")) == "caught"
+    assert answered(mut r, message_to(3, "secret")) == "-" && answered(mut r, message_to(1, "other")) == "-"
+    assert answered(mut r, message_to(2, "night falls")) == "night" && answered(mut r, message_to(3, "night falls")) == "-"
+    assert answered(mut r, message_to(3, "at dawn")) == "dawn"
+    assert answered(mut r, message_to(9, "x")) == "either"
+}
+
+test "a field that wasn't sent is none" {
+    let r = OverrideRegistry.new()
+    let none: Option<i64> = .None
+    r.declare(on<aiogram.methods.SendMessage>().field("message_thread_id", none)?.returns("general"))
+    assert answered(mut r, message_to(1, "x")) == "general"
+    let threaded = message_to(1, "x")
+    threaded.fields.push(("message_thread_id", std.json.Value.from_i64(5)))
+    assert answered(mut r, threaded) == "-"
+}
+
+test "an answer keeps the matcher it was declared with" {
+    let r = OverrideRegistry.new()
+    r.declare(on<aiogram.methods.SendMessage>().returns("wide", .Some(1)).field("text", "narrow")?.returns("narrow", .Some(1)))
+    assert answered(mut r, message_to(1, "anything")) == "wide"
+    assert answered(mut r, message_to(1, "anything")) == "-" && answered(mut r, message_to(1, "narrow")) == "narrow"
+}
+
+test "rules are tried in the order they were declared" {
+    let r = OverrideRegistry.new()
+    r.declare(on<aiogram.methods.SendMessage>().returns("general"))
+    r.declare(on<aiogram.methods.SendMessage>().field("chat_id", 1i64)?.returns("specific"))
+    assert answered(mut r, message_to(1, "hi")) == "general"
+}
+
+test "a filter on an unknown field is refused with the known ones" {
+    let e = (try on<aiogram.methods.SendMessage>().field("chat_di", 1i64)).err()
+    let text = match e { .Some(x) => x.message.clone(), .None => "" }
+    assert text.starts_with("SendMessage has no field(s) chat_di, so an override filtering on them would silently never match.\n  known fields: allow_paid_broadcast, ")
+    assert text.contains(" chat_id, ")
+}
+
+test "a matcher describes itself" {
+    assert on<aiogram.methods.SendMessage>().matcher().describe() == "SendMessage"
+    let narrowed = on<aiogram.methods.SendMessage>().field("chat_id", 5i64)?.field("text", "it's")?.when("_is_night").matcher()
+    assert narrowed.describe() == "SendMessage(chat_id=5, text=\"it's\", where(_is_night))"
+}
+
+test "cancelling takes back one declaration" {
+    let r = OverrideRegistry.new()
+    let cancelled = r.declare(on<aiogram.methods.SendMessage>().field("chat_id", 1i64)?.raises(.Forbidden))
+    r.declare(on<aiogram.methods.SendMessage>().field("chat_id", 2i64)?.raises(.Forbidden, .Some("kept")))
+    r.cancel(cancelled)
+    r.cancel(cancelled)
+    assert answered(mut r, message_to(1, "x")) == "-" && answered(mut r, message_to(2, "x")) == "!TelegramForbiddenError kept"
+    let spent = r.declare(on<aiogram.methods.SendMessage>().field("chat_id", 3i64)?.returns("once", .Some(1)))
+    assert answered(mut r, message_to(3, "x")) == "once"
+    r.cancel(spent)
+    assert spent.rules.len() == 1 && r.standing().len() == 1
+}
+
+priv fn deliveries_fail(mut r: OverrideRegistry, method: str, field: str, id: i64) -> bool {
+    answered(mut r, aiogram.client.Request { method: method.clone(), fields: [(field.clone(), std.json.Value.from_i64(id))] }) == "!TelegramForbiddenError $BLOCKED_BY_USER"
+}
+
+test "a block stops every delivery and what acts on the chat's messages" {
+    let r = OverrideRegistry.new()
+    let block = r.block_chat(1)
+    for method in ["sendMessage", "sendPhoto", "sendChatAction", "forwardMessage", "copyMessage", "editMessageText", "pinChatMessage", "setMessageReaction", "deleteMessageReaction", "stopPoll"] {
+        assert deliveries_fail(mut r, method, "chat_id", 1) && !deliveries_fail(mut r, method, "chat_id", 2)
+    }
+    // A gift may name its addressee by user, and a reaction's user is a participant, not the addressee.
+    assert deliveries_fail(mut r, "sendGift", "user_id", 1) && !deliveries_fail(mut r, "deleteMessageReaction", "user_id", 1)
+    // A block is about the destination, and deleting isn't delivering.
+    assert !deliveries_fail(mut r, "forwardMessage", "from_chat_id", 1) && !deliveries_fail(mut r, "deleteMessage", "chat_id", 1)
+    assert r.describe_unfired() == ""
+    r.cancel(block)
+    assert r.standing().len() == 0
+    r.block_chat(1, .Some("Forbidden: user is deactivated"))
+    assert answered(mut r, message_to(1, "x")) == "!TelegramForbiddenError Forbidden: user is deactivated"
+}
+
+test "a perturbed block is still the same rejection" {
+    let r = OverrideRegistry.new()
+    r.block_chat(1, .None, true)
+    let call = message_to(1, "x")
+    let outcome = r.take(call, { v => exactly(v) }, { name, c => passes(name, c) })
+    let named = match outcome {
+        .Some(o) => match (try o.apply(call)).err() { .Some(.Api(e)) => !e.message.contains("blocked") && rejections.rejection_of(e) == .Some(rejections.BOT_BLOCKED), _ => false },
+        .None => false,
+    }
+    assert named
+}
+
+test "the blocked methods are derived from the api" {
+    let deliveries = delivery_methods()
+    for name in ["SendMessage", "SendPhoto", "SendChatAction", "CopyMessage", "CopyMessages", "ForwardMessage", "ForwardMessages"] { assert deliveries.contains(name) }
+    assert !deliveries.contains("SendChatJoinRequestWebApp") && !deliveries.contains("EditMessageText")
+    let blocked = blocked_methods()
+    for name in deliveries { assert blocked.contains(name) }
+    for name in BLOCKED_EXTRA_METHODS { assert blocked.contains(name) }
+    assert blocked.len() == deliveries.len() + BLOCKED_EXTRA_METHODS.len() && !blocked.contains("DeleteMessage")
+}
+
+priv fn message_to_name(name: str) -> aiogram.client.Request {
+    aiogram.client.Request { method: "sendMessage", fields: [("chat_id", .Str(name.clone()))] }
+}
+test "a username and an id name the same chat" {
+    let world = World { bot_user: UserState { id: 42, is_bot: true }, users: [UserState { id: 1, username: .Some("alice") }, UserState { id: 2, username: .Some("bob") }] }
+    world.add_chat(ChatState { id: -5, r#type: "supergroup", username: .Some("team") })
+    let r = OverrideRegistry.new()
+    r.declare(on<aiogram.methods.SendMessage>().field("chat_id", 1i64)?.returns("alice"))
+    r.declare(on<aiogram.methods.SendMessage>().field("chat_id", "@team")?.returns("team"))
+    assert r.take(message_to_name("@alice"), { v => world.resolve_addressing(v) }, { name, c => passes(name, c) }) is .Some(_)
+    assert r.take(message_to_name("alice"), { v => world.resolve_addressing(v) }, { name, c => passes(name, c) }) is .Some(_)
+    assert r.take(message_to(-5, "x"), { v => world.resolve_addressing(v) }, { name, c => passes(name, c) }) is .Some(_)
+    assert r.take(message_to_name("@bob"), { v => world.resolve_addressing(v) }, { name, c => passes(name, c) }) is .None
+    assert r.take(message_to_name("@nobody"), { v => world.resolve_addressing(v) }, { name, c => passes(name, c) }) is .None
+    assert r.take(message_to_name("@alice"), { v => exactly(v) }, { name, c => passes(name, c) }) is .None
+}
+
+test "rules that never matched are named" {
+    let r = OverrideRegistry.new()
+    r.declare(on<aiogram.methods.SendMessage>().field("chat_id", 1i64)?.raises())
+    r.declare(on<aiogram.methods.GetChat>().returns("x"))
+    answered(mut r, aiogram.client.Request { method: "getChat" })
+    assert r.describe_unfired() == "1 declared override(s) never matched a call, which is the usual reason a bot behaved as if they were not there:\n  SendMessage(chat_id=1)"
+    answered(mut r, message_to(1, "x"))
+    assert r.describe_unfired() == ""
+    // A cancelled rule is gone, and a rule of your own beside a block still counts.
+    let cancelled = r.declare(on<aiogram.methods.SendMessage>().field("chat_id", 2i64)?.raises())
+    r.cancel(cancelled)
+    r.block_chat(3)
+    assert r.describe_unfired() == ""
+    r.declare(on<aiogram.methods.SendMessage>().field("chat_id", 4i64)?.raises())
+    assert r.unfired() == ["SendMessage(chat_id=4)"]
+}
+
+test "a declared result goes through the production decoder" {
+    let chat = aiogram.types.Chat { id: 5, r#type: "private" }
+    let canned = aiogram.types.Message { message_id: 999, date: BASE_DATE, chat: move chat, text: .Some("canned") }
+    let r = OverrideRegistry.new()
+    r.declare(on<aiogram.methods.SendMessage>().returns(canned))
+    let call = message_to(1, "ignored")
+    let outcome = r.take(call, { v => exactly(v) }, { name, c => passes(name, c) })
+    assert outcome is .Some(_)
+    if outcome is .Some(o) {
+        let value = o.apply(call)?
+        assert aiogram.client.check_response<aiogram.types.Message>(call, result_response(value))? == canned
+    }
+}

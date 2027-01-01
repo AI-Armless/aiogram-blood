@@ -1,0 +1,136 @@
+namespace diff_world
+
+// -- tables
+
+@derive(std.Json)
+pub struct Tables {
+    pub rejections: Vec<(str, str, str, i64)>, pub delivery: Vec<str>, pub blocked: Vec<str>, pub limited: Vec<str>,
+    pub methods: Vec<(str, str)>, pub phrases: Vec<str>, pub constants: Vec<str>, pub defaults: std.json.Value,
+}
+priv fn tables() -> str {
+    let out = Tables {
+        rejections: [], delivery: aiogram.testing.delivery_methods(), blocked: aiogram.testing.blocked_methods(), limited: [m.clone() for m in aiogram.testing.RATE_LIMITED_METHODS],
+        methods: [], phrases: [], constants: [aiogram.testing.BLOCKED_BY_USER, aiogram.testing.rejections.PERTURBED_MARKER, aiogram.testing.rejections.SOURCES_CHECKED, "${aiogram.testing.BASE_DATE.unix}", "${aiogram.testing.GROUP_ANONYMOUS_BOT_ID}", "${aiogram.testing.DEFAULT_TOPIC_ICON_COLOR}"],
+        defaults: object([("ordinary", ok(aiogram.testing.administrator_rights())), ("none", ok(aiogram.testing.no_administrator_rights())), ("permissions", ok(aiogram.testing.default_chat_permissions()))]),
+    }
+    for r in aiogram.testing.rejections.ALL { out.rejections.push((r.name.clone(), r.description.clone(), match r.source { .Some(text) => text.clone(), .None => "" }, r.error_code.to_i64())) }
+    for name in out.limited { out.methods.push((name.clone(), aiogram.testing.class_name(name))) }
+    for code in 100..600u64 { out.phrases.push((aiogram.testing.ApiRejection { description: "x", error_code: code.to_u16() }).prefix()) }
+    std.json.encode(out)
+}
+priv fn object(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys: Vec<str> = [p.0.clone() for p in pairs]
+    let values: Vec<std.json.Value> = [p.1.clone() for p in pairs]
+    .Object { keys: move keys.items, values: move values.items }
+}
+
+// -- reading rejections back
+
+priv fn named(line: Job) -> str {
+    let error = aiogram.ApiError { kind: .BadRequest, method: "sendMessage", message: line.text.clone() }
+    let name = match aiogram.testing.rejections.rejection_of(error) { .Some(r) => r.name.clone(), .None => "" }
+    std.json.encode((name, aiogram.testing.rejections.rejection_fields(error), aiogram.testing.rejections.perturb(line.text)))
+}
+
+// -- floods
+
+@derive(std.Json)
+pub struct FloodJob { pub per_chat: Option<(u64, f64)> = .None, pub per_group: Option<(u64, f64)> = .None, pub steps: Vec<(i64, str, f64, u64)> }
+priv fn limit_of(l: Option<(u64, f64)>) -> Option<aiogram.testing.RateLimit> {
+    match l { .Some((messages, seconds)) => .Some(aiogram.testing.RateLimit { messages, seconds }), .None => .None }
+}
+/// A step with no messages asks, any other counts them.
+priv fn floods(line: Job) -> str {
+    let job = std.json.decode<FloodJob>(line.text) catch { e => return "!job ${e.format_in(line.text)}" }
+    let control = aiogram.testing.FloodControl.new(aiogram.testing.RateLimits { per_chat: limit_of(job.per_chat), per_group: limit_of(job.per_group) })
+    let out: Vec<i64> = []
+    for s in job.steps {
+        if s.3 == 0 { out.push(control.retry_after(s.0, s.1, s.2) ?? 0) } else {
+            control.record(s.0, s.1, s.2, s.3)
+            out.push(match control.sent.get_view(s.0) { .Some(all) => all.len().to_i64(), .None => -1 })
+        }
+    }
+    std.json.encode(out)
+}
+
+// -- overrides
+
+/// One declaration (`on`, `block`), cancellation (`cancel`) or call (`call`).
+@derive(std.Json)
+pub struct RuleOp {
+    pub op: str,
+    pub method: str = "",
+    pub fields: Vec<(str, std.json.Value)> = [],
+    pub contains: Option<(str, str)> = .None,
+    pub one_of: Option<(str, Vec<std.json.Value>)> = .None,
+    pub kind: str = "",
+    pub message: Option<str> = .None,
+    pub value: std.json.Value = .Null,
+    pub times: Option<i64> = .None,
+    pub n: i64 = 0,
+}
+priv fn builder_for(method: str) -> aiogram.testing.OverrideBuilder {
+    match method {
+        "SendPhoto" => aiogram.testing.on<aiogram.methods.SendPhoto>(),
+        "ForwardMessage" => aiogram.testing.on<aiogram.methods.ForwardMessage>(),
+        "SendGift" => aiogram.testing.on<aiogram.methods.SendGift>(),
+        "GetMe" => aiogram.testing.on<aiogram.methods.GetMe>(),
+        _ => aiogram.testing.on<aiogram.methods.SendMessage>(),
+    }
+}
+priv fn error_kind(name: str) -> aiogram.ApiErrorKind {
+    match name {
+        "TelegramForbiddenError" => .Forbidden, "TelegramNotFound" => .NotFound, "TelegramConflictError" => .Conflict, "TelegramUnauthorizedError" => .Unauthorized,
+        "TelegramServerError" => .Server, "RestartingTelegram" => .Restarting, "TelegramEntityTooLarge" => .EntityTooLarge, "TelegramNetworkError" => .Network,
+        "TelegramRetryAfter" => .RetryAfter { retry_after: 7 }, "TelegramMigrateToChat" => .MigrateToChat { migrate_to_chat_id: -100 }, "TelegramAPIError" => .Other, _ => .BadRequest,
+    }
+}
+priv fn rules(line: Job) -> str {
+    let ops = std.json.decode<Vec<RuleOp>>(line.text) catch { e => return "!job ${e.format_in(line.text)}" }
+    let world = aiogram.testing.World {
+        bot_user: aiogram.testing.UserState { id: 42, is_bot: true },
+        users: [aiogram.testing.UserState { id: 1, username: .Some("alice") }, aiogram.testing.UserState { id: 2, username: .Some("bob") }],
+    }
+    let _ = world.add_chat(aiogram.testing.ChatState { id: -5, r#type: "supergroup", username: .Some("team") })
+    let registry = aiogram.testing.OverrideRegistry.new()
+    let handles: Vec<aiogram.testing.OverrideHandle> = []
+    let out: Vec<std.json.Value> = []
+    for op in ops { out.push(rule(mut registry, mut handles, world, op)) }
+    out.push(.Str(registry.describe_unfired()))
+    std.json.encode(out)
+}
+priv fn rule(mut registry: aiogram.testing.OverrideRegistry, mut handles: Vec<aiogram.testing.OverrideHandle>, world: aiogram.testing.World, op: RuleOp) -> std.json.Value {
+    match op.op {
+        "on" => {
+            let made = try {
+                let b = builder_for(op.method)
+                for f in op.fields { b = (move b).field(f.0, f.1)? }
+                if op.contains is .Some((field, text)) { b = (move b).where_contains(field, text)? }
+                if op.one_of is .Some((field, values)) { b = (move b).where_one_of(field, values)? }
+                let shown = b.matcher().describe()
+                b = if op.kind.is_empty() { (move b).returns(op.value, op.times) } else { (move b).raises(error_kind(op.kind), op.message, op.times) }
+                handles.push(registry.declare(move b))
+                move shown
+            } catch { aiogram.testing.DeclarationError { message } => "#$message" }
+            .Str(move made)
+        },
+        "block" => {
+            handles.push(registry.block_chat(op.n, op.message))
+            std.json.Value.from_i64(registry.standing().len().to_i64())
+        },
+        "cancel" => {
+            if op.n.to_u64() < handles.len() { registry.cancel(handles[op.n.to_u64()]) }
+            std.json.Value.from_i64(registry.standing().len().to_i64())
+        },
+        _ => {
+            let call = aiogram.client.Request { method: aiogram.testing.api_name(op.method), fields: op.fields.clone() }
+            match registry.take(call, { v => world.resolve_addressing(v) }, { _, _ => false }) {
+                .Some(outcome) => match (try outcome.apply(call)) {
+                    .Ok(value) => move value,
+                    .Err(e) => .Str(match e { .Api(api) => "!${api.kind.class_name()} ${api.message}", _ => "!other" }),
+                },
+                .None => .Str("-"),
+            }
+        },
+    }
+}

@@ -1,0 +1,86 @@
+/// Telegram's flood limits, modeled per chat when a test asks for them.
+///
+/// Off by default: with them the bot's sends are refused the way Telegram refuses a bot that floods
+/// a chat, with a 429 and a `retry_after` that is the truth about when the next send goes through.
+namespace aiogram.testing
+
+/// The methods a rate limit counts: each call puts a message, an album or a batch into a chat, and
+/// counts as every message it puts there.
+pub const RATE_LIMITED_METHODS: [str; 25] = [
+    "copyMessage", "copyMessages", "forwardMessage", "forwardMessages", "sendAnimation", "sendAudio",
+    "sendChecklist", "sendContact", "sendDice", "sendDocument", "sendGame", "sendInvoice", "sendLivePhoto",
+    "sendLocation", "sendMediaGroup", "sendMessage", "sendPaidMedia", "sendPhoto", "sendPoll", "sendRichMessage",
+    "sendSticker", "sendVenue", "sendVideo", "sendVideoNote", "sendVoice",
+]
+
+/// At most `messages` sends into one chat in any `seconds`.
+@derive(Copy, Eq)
+pub struct RateLimit { pub messages: u64, pub seconds: f64 }
+
+/// How fast the bot may send into one chat.
+///
+/// The defaults are Telegram's guidance in its bot FAQ: about one message per second in a chat, and
+/// at most 20 per minute in a group, shared by all its topics. Every message counts, so an album of
+/// ten is ten. A call is let through while the chat is under a limit, and may take it over; the next
+/// send then waits for the window to clear.
+@derive(Copy, Eq)
+pub struct RateLimits {
+    /// Applies in every chat.
+    pub per_chat: Option<RateLimit> = .Some(RateLimit { messages: 1, seconds: 1.0 }),
+    /// Applies in groups and supergroups as well.
+    pub per_group: Option<RateLimit> = .Some(RateLimit { messages: 20, seconds: 60.0 }),
+}
+
+/// The limits a chat of this type is held to.
+pub fn RateLimits.for_chat(r: RateLimits, chat_type: str) -> Vec<RateLimit> {
+    let out: Vec<RateLimit> = []
+    if r.per_chat is .Some(limit) { out.push(limit) }
+    if chat_type == aiogram.enums.ChatType.GROUP || chat_type == aiogram.enums.ChatType.SUPERGROUP {
+        if r.per_group is .Some(limit) { out.push(limit) }
+    }
+    move out
+}
+
+/// When the bot sent into each chat, and whether it may again.
+///
+/// Times are seconds on any clock that only moves forward; the environment hands them in.
+pub struct FloodControl {
+    pub limits: RateLimits,
+    /// Chat id to the times of its counted messages, the oldest first.
+    pub sent: Map<i64, Vec<f64>> = Map.new(),
+}
+
+pub fn FloodControl.new(limits: RateLimits = RateLimits {}) -> FloodControl { FloodControl { limits } }
+
+/// The whole seconds until a send into the chat is allowed, `.None` when one is allowed now.
+/// Rounded up, so a bot that waits exactly that long gets through.
+pub fn FloodControl.retry_after(c: FloodControl, chat_id: i64, chat_type: str, now: f64) -> Option<i64> {
+    let .Some(stamps) = c.sent.get_view(chat_id) else { return .None }
+    let wait = 0.0
+    for limit in c.limits.for_chat(chat_type) {
+        // Elapsed first: `oldest + seconds - now` can round a full window up past a second.
+        let recent: Vec<f64> = [age(now, stamp) for stamp in stamps if age(now, stamp) < limit.seconds]
+        // No limit of zero messages lets anything through, but there is nothing to wait for either.
+        if limit.messages > 0 && recent.len() >= limit.messages {
+            let left = limit.seconds - recent[recent.len() - limit.messages]
+            if left > wait { wait = left }
+        }
+    }
+    if wait <= 0.0 { return .None }
+    .Some(std.num.max(1, std.f64.ceil(wait).to_i64()))
+}
+
+/// Counts `messages` sent into the chat and forgets the old ones.
+pub fn FloodControl.record(mut c: FloodControl, chat_id: i64, chat_type: str, now: f64, messages: u64 = 1) {
+    let horizon = 0.0
+    for limit in c.limits.for_chat(chat_type) { if limit.seconds > horizon { horizon = limit.seconds } }
+    let kept: Vec<f64> = c.sent.take_or(chat_id, [])
+    for _ in 0..messages { kept.push(now) }
+    let old: u64 = 0
+    while old < kept.len() && age(now, kept[old]) >= horizon { old += 1 }
+    c.sent.insert(chat_id, kept[old..].to_vec())
+}
+
+// Seconds since `stamp`, to the microsecond: the clock is a sum of floats, and noise far below that
+// would otherwise turn into a whole second when it is rounded up.
+priv fn age(now: f64, stamp: f64) -> f64 { std.f64.round_ties_even((now - stamp) * 1_000_000.0) / 1_000_000.0 }

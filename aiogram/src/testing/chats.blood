@@ -1,0 +1,534 @@
+/// One chat of the world: its members, messages, topics and what is pinned.
+///
+/// Things in a chat are found by place: `chat.message_at(id)`, `chat.topic_at(thread)?` and the
+/// others ending in `_at` give an index, and the code reads or changes `chat.messages[i]` and
+/// `chat.topics[i]` in place. Where Python refuses a lookup the same function fails.
+namespace aiogram.testing
+
+pub const DEFAULT_TOPIC_ICON_COLOR: i64 = 0x6FB9F0
+pub const GENERAL_TOPIC_NAME: str = "General"
+/// The thread id the Bot API server gives a forum's General topic.
+pub const GENERAL_FORUM_TOPIC_ID: i64 = 1
+/// How many characters of a message's text a failure message shows before cutting it off.
+pub const MESSAGE_PREVIEW_LIMIT: u64 = 60
+/// The user a supergroup's anonymous administrator posts as.
+pub const GROUP_ANONYMOUS_BOT_ID: i64 = 1087968824
+
+/// A forum topic. Its messages are a view over the chat's single list, see [[MessageView]].
+@derive(std.Json, Eq)
+pub struct TopicState {
+    /// `.None` for the General topic.
+    pub message_thread_id: Option<i64>,
+    pub name: str = GENERAL_TOPIC_NAME,
+    pub icon_color: i64 = DEFAULT_TOPIC_ICON_COLOR,
+    pub icon_custom_emoji_id: Option<str> = .None,
+    pub is_closed: bool = false,
+    pub is_hidden: bool = false,
+    /// Who opened the topic, as TDLib's `is_outgoing` tells the bot's own topics apart. `.None` for
+    /// the General topic and for one declared with no creator, which is no one's.
+    pub creator_id: Option<i64> = .None,
+}
+pub fn TopicState.is_general(t: TopicState) -> bool { t.message_thread_id is .None }
+pub fn TopicState.as_forum_topic(t: TopicState) -> aiogram.types.ForumTopic fails { WorldLookupError } {
+    let .Some(message_thread_id) = t.message_thread_id else {
+        fail WorldLookupError { message: "The General topic is not represented as a ForumTopic by the Bot API" }
+    }
+    aiogram.types.ForumTopic { message_thread_id, name: t.name.clone(), icon_color: t.icon_color, icon_custom_emoji_id: t.icon_custom_emoji_id.clone() }
+}
+/// How a failure message names this topic.
+pub fn TopicState.label(t: TopicState) -> str {
+    match t.message_thread_id { .Some(id) => "topic #$id ${quoted(t.name)}", .None => "the General topic" }
+}
+
+/// Which of a chat's messages are meant.
+@derive(Copy, Eq)
+pub enum MessageView {
+    /// The shared history.
+    Chat,
+    /// One topic's messages, by thread id; `.None` is the General topic.
+    Topic(Option<i64>),
+    /// The bot's ephemeral messages to one user.
+    Ephemeral(i64),
+}
+
+@derive(Eq)
+pub struct ChatState {
+    pub id: i64,
+    /// One of `aiogram.enums.ChatType`.
+    pub r#type: str = aiogram.enums.ChatType.PRIVATE,
+    pub title: Option<str> = .None,
+    pub username: Option<str> = .None,
+    pub first_name: Option<str> = .None,
+    pub last_name: Option<str> = .None,
+    pub members: Vec<MemberState> = [],
+    /// The shared history, in message id order.
+    pub messages: Vec<aiogram.types.Message> = [],
+    pub deleted_message_ids: Set<i64> = Set.new(),
+    /// The ids of the pinned messages, in the order they were pinned.
+    pub pinned_message_ids: Vec<i64> = [],
+    pub join_requests: Set<i64> = Set.new(),
+    /// Message id to user id to that user's current reactions.
+    pub reactions: Map<i64, Map<i64, Vec<aiogram.types.ReactionTypeUnion>>> = Map.new(),
+    /// The number of the chat's newest message. [[ChatState.new]] starts it where Telegram does.
+    pub last_message_id: i64 = 0,
+    /// Ephemeral messages live apart from `messages`: Telegram shows each to one user only. The
+    /// bot's are kept by receiver, in the order they were sent; one counter numbers both kinds.
+    pub sent_ephemeral: Map<i64, Vec<aiogram.types.Message>> = Map.new(),
+    /// Users' ephemeral messages, by sender.
+    pub received_ephemeral: Map<i64, Vec<aiogram.types.Message>> = Map.new(),
+    pub last_ephemeral_message_id: i64 = 0,
+    pub description: Option<str> = .None,
+    pub permissions: Option<aiogram.types.ChatPermissions> = .None,
+    pub photo: Option<aiogram.types.ChatPhoto> = .None,
+    pub sticker_set_name: Option<str> = .None,
+    pub invite_links: Vec<InviteLinkState> = [],
+    pub is_forum: bool = false,
+    /// The topics in the order they were opened, the General topic always first.
+    pub topics: Vec<TopicState> = [TopicState { message_thread_id: .None }],
+    /// Thread ids of the topics `deleteForumTopic` removed, so a later call into one is refused as
+    /// Telegram refuses it.
+    pub deleted_topic_ids: Set<i64> = Set.new(),
+    pub community_id: Option<i64> = .None,
+}
+
+/// A chat as it starts. Message 1 of a supergroup and of a channel is its creation, which nobody
+/// can reply to and which isn't stored, so their own messages are numbered from 2.
+pub fn ChatState.new(move chat: ChatState) -> ChatState {
+    if chat.r#type is "supergroup" | "channel" && chat.last_message_id == 0 { chat.last_message_id = 1 }
+    move chat
+}
+
+/// How a failure message names this chat.
+pub fn ChatState.label(c: ChatState) -> str { "chat ${c.id}" }
+pub fn ChatState.as_chat(c: ChatState) -> aiogram.types.Chat {
+    aiogram.types.Chat {
+        id: c.id, r#type: c.r#type.clone(), title: c.title.clone(), username: c.username.clone(),
+        first_name: c.first_name.clone(), last_name: c.last_name.clone(), is_forum: c.reported_forum(),
+    }
+}
+/// `is_forum` as the Bot API reports it: for a supergroup only. A private chat with topics keeps
+/// them in `is_forum`, but every result leaves it out.
+pub fn ChatState.reported_forum(c: ChatState) -> Option<bool> {
+    if c.is_forum && c.r#type == "supergroup" { .Some(true) } else { .None }
+}
+
+// -- messages
+
+/// The next message id in this chat.
+pub fn ChatState.allocate_message_id(mut c: ChatState) -> i64 {
+    c.last_message_id += 1
+    c.last_message_id
+}
+/// The next message id for a message on behalf of a business account. It is numbered by the
+/// connection too, so two chats of one account never share an id, which `deleteBusinessMessages`
+/// relies on as it names no chat.
+pub fn ChatState.allocate_business_message_id(mut c: ChatState, mut connection: BusinessConnectionState) -> i64 {
+    c.last_message_id = std.num.max(c.last_message_id, connection.last_message_id) + 1
+    connection.last_message_id = c.last_message_id
+    c.last_message_id
+}
+
+/// Stores a message in message id order and returns its place.
+pub fn ChatState.add_message(mut c: ChatState, move message: aiogram.types.Message) -> u64 {
+    // From the end, so the usual append costs one comparison.
+    let i = c.messages.len()
+    while i > 0 && c.messages[i - 1].message_id > message.message_id { i -= 1 }
+    insert_at(mut c.messages, i, move message)
+    i
+}
+priv fn insert_at<T>(mut items: Vec<T>, i: u64, move x: T) {
+    items.push(move x)
+    let at = items.len() - 1
+    while at > i {
+        items.swap(at, at - 1)
+        at -= 1
+    }
+}
+/// The place of a message in `messages`.
+pub fn ChatState.message_at(c: ChatState, message_id: i64) -> Option<u64> {
+    for i in 0..c.messages.len() { if c.messages[i].message_id == message_id { return .Some(i) } }
+    .None
+}
+pub fn ChatState.find_message(c: ChatState, message_id: i64) -> Option<view aiogram.types.Message> {
+    for i in 0..c.messages.len() { if c.messages[i].message_id == message_id { return .Some(c.messages[i]) } }
+    .None
+}
+/// The place of a message that has to be there.
+pub fn ChatState.require_message(c: ChatState, message_id: i64) -> u64 fails { ApiRejection } {
+    match c.message_at(message_id) {
+        .Some(i) => i,
+        .None => fail rejections.MESSAGE_NOT_FOUND.with([("message_id", "$message_id"), ("chat_id", "${c.id}")]),
+    }
+}
+/// Edits a stored message in place and returns where it is:
+/// `chat.update_message(id) { m => m.text = .Some("new") }?`.
+pub fn ChatState.update_message(mut c: ChatState, message_id: i64, change: (mut aiogram.types.Message) -> ()) -> u64 fails { ApiRejection } {
+    let i = c.require_message(message_id)?
+    change(mut c.messages[i])
+    i
+}
+/// Stores `message` in place of the one with its id.
+pub fn ChatState.replace_message(mut c: ChatState, move message: aiogram.types.Message) -> u64 fails { ApiRejection } {
+    let i = c.require_message(message.message_id)?
+    c.messages[i] = move message
+    i
+}
+/// Stores a changed copy of `original`, as a forward and a copy are, and returns its place.
+pub fn ChatState.add_derived(mut c: ChatState, original: aiogram.types.Message, change: (mut aiogram.types.Message) -> ()) -> u64 {
+    let derived = original.clone()
+    change(mut derived)
+    c.add_message(move derived)
+}
+/// Takes a message and its pin away.
+pub fn ChatState.delete_message(mut c: ChatState, message_id: i64) fails { ApiRejection } {
+    let i = c.require_message(message_id)?
+    drop_at(mut c.messages, i)
+    c.deleted_message_ids.insert(message_id)
+    let _ = c.unpin(message_id)
+}
+/// Takes the first pin of a message away, if it is pinned.
+pub fn ChatState.unpin(mut c: ChatState, message_id: i64) -> bool {
+    for i in 0..c.pinned_message_ids.len() {
+        if c.pinned_message_ids[i] == message_id {
+            drop_at(mut c.pinned_message_ids, i)
+            return true
+        }
+    }
+    false
+}
+
+// -- ephemeral messages
+
+pub fn ChatState.allocate_ephemeral_message_id(mut c: ChatState) -> i64 {
+    c.last_ephemeral_message_id += 1
+    c.last_ephemeral_message_id
+}
+/// The bot's ephemeral messages to a user, the oldest first.
+pub fn ChatState.ephemeral_messages(c: ChatState, user_id: i64) -> Vec<aiogram.types.Message> { c.sent_ephemeral.get_cloned(user_id) ?? [] }
+/// The ephemeral messages a user sent here, the oldest first.
+pub fn ChatState.ephemeral_commands(c: ChatState, user_id: i64) -> Vec<aiogram.types.Message> { c.received_ephemeral.get_cloned(user_id) ?? [] }
+/// Every message the chat holds, ephemeral ones included.
+pub fn ChatState.stored_messages(c: ChatState) -> Vec<aiogram.types.Message> {
+    let out = c.messages.clone()
+    for list in c.sent_ephemeral.values_view() { for m in list { out.push(m.clone()) } }
+    for list in c.received_ephemeral.values_view() { for m in list { out.push(m.clone()) } }
+    move out
+}
+/// Stores a bot's ephemeral message under its receiver.
+pub fn ChatState.add_ephemeral_message(mut c: ChatState, move message: aiogram.types.Message) fails { DeclarationError } {
+    let receiver = match aiogram.types.peek(message.receiver_user) {
+        .Some(user) => user.id,
+        .None => fail DeclarationError { message: "An ephemeral message the bot sends names its receiver_user" },
+    }
+    c.sent_ephemeral.push_entry(receiver, move message)
+}
+/// Stores an ephemeral message a user sent, under its sender.
+pub fn ChatState.add_ephemeral_command(mut c: ChatState, move message: aiogram.types.Message) fails { DeclarationError } {
+    let sender: Option<i64> = match aiogram.types.peek(message.from_user) { .Some(user) => .Some(user.id), .None => .None }
+    let nameless = DeclarationError { message: "An incoming ephemeral message names its sender and its id" }
+    let .Some(user_id) = sender else { fail move nameless }
+    let .Some(ephemeral_id) = message.ephemeral_message_id else { fail move nameless }
+    c.received_ephemeral.push_entry(user_id, move message)
+    c.last_ephemeral_message_id = std.num.max(c.last_ephemeral_message_id, ephemeral_id)
+}
+priv fn ephemeral_in(messages: [aiogram.types.Message], ephemeral_id: i64) -> Option<u64> {
+    for i in 0..messages.len() { if messages[i].ephemeral_message_id == .Some(ephemeral_id) { return .Some(i) } }
+    .None
+}
+/// An ephemeral message the bot sent to a user.
+pub fn ChatState.find_ephemeral_message(c: ChatState, receiver_id: i64, ephemeral_id: i64) -> Option<aiogram.types.Message> {
+    let .Some(sent) = c.sent_ephemeral.get_view(receiver_id) else { return .None }
+    match ephemeral_in(sent.view_of(), ephemeral_id) { .Some(i) => .Some(sent[i].clone()), .None => .None }
+}
+/// An ephemeral message a user sent.
+pub fn ChatState.find_ephemeral_command(c: ChatState, ephemeral_id: i64) -> Option<aiogram.types.Message> {
+    for sent in c.received_ephemeral.values_view() { if ephemeral_in(sent.view_of(), ephemeral_id) is .Some(i) { return .Some(sent[i].clone()) } }
+    .None
+}
+/// An ephemeral message by its id, sent by the bot or by a user.
+pub fn ChatState.find_any_ephemeral(c: ChatState, ephemeral_id: i64) -> Option<aiogram.types.Message> {
+    for sent in c.sent_ephemeral.values_view() { if ephemeral_in(sent.view_of(), ephemeral_id) is .Some(i) { return .Some(sent[i].clone()) } }
+    c.find_ephemeral_command(ephemeral_id)
+}
+/// Edits a stored ephemeral message of the bot and returns it as it is now.
+pub fn ChatState.update_ephemeral_message(mut c: ChatState, receiver_id: i64, ephemeral_id: i64, change: (mut aiogram.types.Message) -> ()) -> aiogram.types.Message fails { ApiRejection } {
+    let edited: Option<aiogram.types.Message> = .None
+    c.sent_ephemeral.modify(receiver_id) { sent =>
+        if ephemeral_in(sent.view_of(), ephemeral_id) is .Some(i) {
+            change(mut sent[i])
+            edited = .Some(sent[i].clone())
+        }
+    }
+    match move edited { .Some(m) => move m, .None => fail rejections.MESSAGE_TO_EDIT_NOT_FOUND.reject() }
+}
+pub fn ChatState.delete_ephemeral_message(mut c: ChatState, receiver_id: i64, ephemeral_id: i64) fails { ApiRejection } {
+    let found = false
+    c.sent_ephemeral.modify(receiver_id) { sent =>
+        if ephemeral_in(sent.view_of(), ephemeral_id) is .Some(i) {
+            drop_at(mut sent, i)
+            found = true
+        }
+    }
+    if !found { fail rejections.MESSAGE_TO_DELETE_NOT_FOUND.reject() }
+}
+
+// -- looking at messages
+
+/// Runs `look` on every message of a view, the oldest first.
+pub fn ChatState.each_message(c: ChatState, in_view: MessageView, look: (aiogram.types.Message) -> ()) {
+    match in_view {
+        .Chat => { for m in c.messages { look(m) } },
+        .Topic(thread) => { for m in c.messages { if m.message_thread_id == thread { look(m) } } },
+        .Ephemeral(user_id) => { if c.sent_ephemeral.get_view(user_id) is .Some(sent) { for m in sent { look(m) } } },
+    }
+}
+/// The messages of a view, the oldest first.
+pub fn ChatState.messages_in(c: ChatState, in_view: MessageView) -> Vec<aiogram.types.Message> {
+    let out: Vec<aiogram.types.Message> = []
+    c.each_message(in_view) { m => out.push(m.clone()) }
+    move out
+}
+/// The newest message of a view that `matches` accepts, by id rather than by place: a message
+/// registered from another environment carries the id it was given there.
+pub fn ChatState.newest_match(c: ChatState, in_view: MessageView, matches: (aiogram.types.Message) -> bool) -> Option<aiogram.types.Message> {
+    let newest: Option<aiogram.types.Message> = .None
+    c.each_message(in_view) { m =>
+        if matches(m) {
+            let newer = match newest {
+                .Some(old) => m.message_id > old.message_id || (m.message_id == old.message_id && (m.ephemeral_message_id ?? 0) > (old.ephemeral_message_id ?? 0)),
+                .None => true,
+            }
+            if newer { newest = .Some(m.clone()) }
+        }
+    }
+    move newest
+}
+/// How a failure message names a view: `topic #7 'Support' of chat -100`.
+pub fn ChatState.view_label(c: ChatState, in_view: MessageView) -> str {
+    match in_view {
+        .Chat => c.label(),
+        .Topic(thread) => {
+            for t in c.topics { if t.message_thread_id == thread { return "${t.label()} of ${c.label()}" } }
+            "topic #${thread ?? 0} of ${c.label()}"
+        },
+        .Ephemeral(user_id) => "${c.label()}, as seen by user $user_id",
+    }
+}
+/// One line per message of a view, for failure messages.
+pub fn ChatState.describe_messages(c: ChatState, in_view: MessageView = .Chat) -> str {
+    let noun = match in_view { .Chat => "chat", .Topic(_) => "topic", .Ephemeral(_) => "ephemeral view" }
+    let lines: Vec<str> = []
+    c.each_message(in_view) { m => lines.push("  ${describe_message(m)}") }
+    if lines.is_empty() { return "The $noun holds no messages." }
+    "The $noun holds ${lines.len()} message(s):\n${std.text.join(lines, "\n")}"
+}
+/// What a wait that gave up says: what was wanted, what is there, and where else to look.
+pub fn ChatState.wait_timeout(c: ChatState, in_view: MessageView, wanted: str, timeout: f64) -> WaitTimeoutError {
+    let hint = ""
+    if in_view is .Chat {
+        let receivers: Vec<i64> = []
+        c.sent_ephemeral.for_each { user_id, sent => if sent.len() > 0 { receivers.push(user_id) } }
+        receivers.sort()
+        if receivers.len() > 0 {
+            hint = " The bot also sent ephemeral messages to users ${listed(["$id" for id in receivers])}, which are not in the shared history; wait for one with receiver=<user>."
+        }
+    }
+    WaitTimeoutError { message: "Timed out after ${timeout}s waiting for $wanted in ${c.view_label(in_view)}. ${c.describe_messages(in_view)}$hint" }
+}
+
+/// Identifies one stored message in a failure message: its id, a truncated text or caption, and
+/// whether it carries an inline keyboard.
+pub fn describe_message(m: aiogram.types.Message) -> str {
+    let body: Option<str> = if m.text is .Some(_) { m.text.clone() } else { m.caption.clone() }
+    let preview = match body {
+        .Some(text) => if std.text.char_count(text) > MESSAGE_PREVIEW_LIMIT { "${quoted(first_chars(text, MESSAGE_PREVIEW_LIMIT))}..." } else { quoted(text) },
+        .None => "<no text>",
+    }
+    let keyboard = if m.reply_markup is .Some(_) { " [inline keyboard]" } else { "" }
+    // Every ephemeral message has message id 0; its ephemeral id is what tells it apart.
+    let ident = match m.ephemeral_message_id { .Some(id) => "ephemeral #$id", .None => "#${m.message_id}" }
+    "$ident $preview$keyboard"
+}
+priv fn first_chars(s: str, n: u64) -> str {
+    let out = ""
+    let taken: u64 = 0
+    for c in s.chars() {
+        if taken == n { break }
+        std.text.push_char(mut out, c)
+        taken += 1
+    }
+    move out
+}
+
+// -- invite links
+
+/// The place of an invite link in `invite_links`.
+pub fn ChatState.invite_link_at(c: ChatState, url: str) -> u64 fails { ApiRejection } {
+    for i in 0..c.invite_links.len() { if c.invite_links[i].invite_link == url { return i } }
+    fail rejections.INVITE_LINK_NOT_FOUND.with([("url", url.clone()), ("chat_id", "${c.id}")])
+}
+/// The place of the chat's current primary link, if one was ever exported.
+pub fn ChatState.primary_invite_link_at(c: ChatState) -> Option<u64> {
+    for i in 0..c.invite_links.len() { if c.invite_links[i].is_primary && !c.invite_links[i].is_revoked { return .Some(i) } }
+    .None
+}
+/// Revokes the current primary link and installs a new one, so there is exactly one; returns its place.
+pub fn ChatState.replace_primary_invite_link(mut c: ChatState, url: str, creator_id: i64) -> u64 {
+    if c.primary_invite_link_at() is .Some(i) { c.invite_links[i].is_revoked = true }
+    c.invite_links.push(InviteLinkState { invite_link: url.clone(), creator_id, is_primary: true })
+    c.invite_links.len() - 1
+}
+
+// -- reactions
+
+/// Who reacted to a message, and with what.
+pub fn ChatState.reactions_for(c: ChatState, message_id: i64) -> Map<i64, Vec<aiogram.types.ReactionTypeUnion>> { c.reactions.get_cloned(message_id) ?? Map.new() }
+/// Replaces a user's reactions; an empty list removes them entirely.
+pub fn ChatState.set_reaction(mut c: ChatState, message_id: i64, user_id: i64, reaction: [aiogram.types.ReactionTypeUnion]) {
+    let _ = c.reactions.ensure(message_id, Map.new())
+    let _ = c.reactions.modify(message_id) { by_user =>
+        if reaction.len() > 0 { by_user.insert(user_id, reaction.to_vec()) } else { let _ = by_user.shift_remove(user_id) }
+    }
+}
+/// How many users gave each reaction, in the order the reactions first came.
+pub fn ChatState.reaction_counts(c: ChatState, message_id: i64) -> Vec<aiogram.types.ReactionCount> {
+    let out: Vec<aiogram.types.ReactionCount> = []
+    let .Some(by_user) = c.reactions.get_view(message_id) else { return move out }
+    for given in by_user.values_view() {
+        for reaction in given {
+            let known: Option<u64> = .None
+            for i in 0..out.len() { if out[i].r#type == reaction { known = .Some(i) } }
+            match known {
+                .Some(i) => { out[i].total_count += 1 },
+                .None => out.push(aiogram.types.ReactionCount { r#type: reaction.clone(), total_count: 1 }),
+            }
+        }
+    }
+    move out
+}
+
+// -- topics
+
+/// The place of a topic for a test or an actor. An unknown id is a gap in the test, so it fails
+/// naming the topics there are. A call the bot makes goes through [[ChatState.topic_for_call]].
+pub fn ChatState.topic_at(c: ChatState, message_thread_id: Option<i64>) -> u64 fails { WorldLookupError } {
+    match c.find_topic(message_thread_id) { .Some(i) => i, .None => fail WorldLookupError { message: c.missing_topic(message_thread_id ?? 0) } }
+}
+/// The place of a topic in `topics`, if the chat has it.
+pub fn ChatState.find_topic(c: ChatState, message_thread_id: Option<i64>) -> Option<u64> {
+    for i in 0..c.topics.len() { if c.topics[i].message_thread_id == message_thread_id { return .Some(i) } }
+    .None
+}
+/// The place of the topic a Bot API call names, refused in Telegram's words.
+///
+/// A message `sending` into a thread the chat doesn't have is refused with `message thread not
+/// found`, deleted or not, and so is one into thread 1 of a supergroup, the General topic, which a
+/// send names by passing no thread. A forum method naming a deleted topic answers `TOPIC_DELETED`.
+pub fn ChatState.topic_for_call(c: ChatState, message_thread_id: Option<i64>, sending: bool = false) -> u64 fails { ApiRejection } {
+    let .Some(id) = message_thread_id else { return 0 }
+    let general = c.r#type == "supergroup" && id == GENERAL_FORUM_TOPIC_ID
+    if c.find_topic(message_thread_id) is .Some(i) && !(sending && general) { return i }
+    if c.deleted_topic_ids.contains(id) && !sending { fail rejections.TOPIC_DELETED.reject() }
+    fail rejections.MESSAGE_THREAD_NOT_FOUND.reject()
+}
+/// Says which topics this chat has, and how to add one.
+priv fn ChatState.missing_topic(c: ChatState, message_thread_id: i64) -> str {
+    let why = if c.deleted_topic_ids.contains(message_thread_id) { "was deleted by deleteForumTopic" } else { "does not exist" }
+    let names = ["#${t.message_thread_id ?? 0} ${quoted(t.name)}" for t in c.topics if !t.is_general()]
+    let known = if names.is_empty() { "It has no topics." } else { "Its topics: ${std.text.join(names, ", ")}." }
+    "Topic $message_thread_id $why in chat ${c.id}. $known Declare one with `blueprint.add_topic(chat, name)`, or pass `None` for the General topic."
+}
+/// The `forum_topic_created` message that opened a topic, which Telegram makes the
+/// `reply_to_message` of every message in the topic that replies to nothing else. The General topic
+/// has none.
+pub fn ChatState.root_message(c: ChatState, topic: TopicState) -> Option<view aiogram.types.Message> {
+    let .Some(id) = topic.message_thread_id else { return .None }
+    c.find_message(id)
+}
+/// The `reply_to_message` a message gets in a topic: its root, unless the message already replies
+/// to a message of its chat. Only a supergroup's topic gives one, a private chat's doesn't.
+pub fn ChatState.root_reply(c: ChatState, topic: TopicState, replies: bool) -> Option<aiogram.types.Message> {
+    if replies || c.r#type == "private" { return .None }
+    match c.root_message(topic) { .Some(root) => .Some(root.to_owned()), .None => .None }
+}
+
+// -- members
+
+/// The place of a user's membership; a user the chat doesn't know is added as one who left. Ended
+/// restrictions are settled by the clock's `now`.
+pub fn ChatState.member_at(mut c: ChatState, user_id: i64, now: std.time.Timestamp) -> u64 {
+    let i = match c.find_member(user_id) {
+        .Some(i) => i,
+        .None => {
+            c.members.push(MemberState { user_id, status: aiogram.enums.ChatMemberStatus.LEFT })
+            c.members.len() - 1
+        },
+    }
+    c.members[i].settle(now)
+    i
+}
+/// The place of a user's membership in `members`, if the chat knows the user.
+pub fn ChatState.find_member(c: ChatState, user_id: i64) -> Option<u64> {
+    for i in 0..c.members.len() { if c.members[i].user_id == user_id { return .Some(i) } }
+    .None
+}
+/// The places of the members in the chat now, ended restrictions settled.
+pub fn ChatState.present_members(mut c: ChatState, now: std.time.Timestamp) -> Vec<u64> {
+    for m in mut c.members { m.settle(now) }
+    [i for i in 0..c.members.len() if c.members[i].is_present()]
+}
+
+// -- who a message is from
+
+/// The user an anonymous administrator's messages are from.
+pub fn group_anonymous_bot() -> aiogram.types.User {
+    aiogram.types.User { id: GROUP_ANONYMOUS_BOT_ID, is_bot: true, first_name: "Group", username: .Some("GroupAnonymousBot") }
+}
+/// Puts the sender on a message `sender` posts in `chat`. A channel post is the channel's: it names
+/// the channel as its sender chat and no user. A post from the anonymous administrators' bot is the
+/// group's, which is its sender chat.
+pub fn posted_by(mut message: aiogram.types.Message, chat: ChatState, sender: aiogram.types.User) {
+    let channel = chat.r#type == "channel"
+    message.from_user = if channel { .None } else { .Some(aiogram.types.Ref.new(sender.clone())) }
+    message.sender_chat = if channel || sender.id == GROUP_ANONYMOUS_BOT_ID { .Some(aiogram.types.Ref.new(chat.as_chat())) } else { .None }
+}
+
+/// What a private chat between the bot and `user` looks like, declared or opened on demand.
+pub fn private_chat_shape(user: UserState) -> ChatState {
+    ChatState {
+        id: user.id, r#type: aiogram.enums.ChatType.PRIVATE, username: user.username.clone(),
+        first_name: .Some(user.first_name.clone()), last_name: user.last_name.clone(),
+    }
+}
+
+/// What a new topic is like.
+pub struct NewTopic {
+    pub icon_color: i64 = DEFAULT_TOPIC_ICON_COLOR,
+    pub icon_custom_emoji_id: Option<str> = .None,
+    /// Who the service message is from.
+    pub from_user: Option<aiogram.types.User> = .None,
+    /// Who opened it, which the bot's rights read; see [[TopicState.creator_id]].
+    pub creator_id: Option<i64> = .None,
+}
+/// Opens a forum topic the way Telegram does and returns its place.
+///
+/// A topic is numbered by the message id of the `forum_topic_created` message that opened it, so
+/// declared topics and topics created through the API are the same.
+pub fn ChatState.create_topic(mut c: ChatState, name: str, date: aiogram.types.DateTime, topic: NewTopic = NewTopic {}) -> u64 {
+    let message_thread_id = c.allocate_message_id()
+    c.is_forum = true
+    let message = aiogram.types.Message {
+        message_id: message_thread_id, date, chat: c.as_chat(),
+        message_thread_id: .Some(message_thread_id), is_topic_message: .Some(true),
+        forum_topic_created: .Some(aiogram.types.Ref.new(aiogram.types.ForumTopicCreated {
+            name: name.clone(), icon_color: topic.icon_color, icon_custom_emoji_id: topic.icon_custom_emoji_id.clone(),
+        })),
+    }
+    if topic.from_user is .Some(user) { posted_by(mut message, c, user) }
+    c.add_message(move message)
+    c.topics.push(TopicState {
+        message_thread_id: .Some(message_thread_id), name: name.clone(), icon_color: topic.icon_color,
+        icon_custom_emoji_id: topic.icon_custom_emoji_id.clone(), creator_id: topic.creator_id,
+    })
+    c.topics.len() - 1
+}

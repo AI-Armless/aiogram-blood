@@ -1,0 +1,507 @@
+namespace aiogram.testing
+
+pub const DEFAULT_TOKEN: str = "42:TEST"
+pub const FALLBACK_BOT_ID: i64 = 42
+pub const FIRST_USER_ID: i64 = 1000
+pub const FIRST_GROUP_ID: i64 = -1000
+pub const FIRST_SUPERGROUP_ID: i64 = -1001000000000
+pub const FIRST_COMMUNITY_ID: i64 = 5000
+
+/// The id asked for, or the first free one counting from `first` by `step`.
+///
+/// The one allocation a blueprint and a running environment share, each passing the ids it has
+/// taken. An `explicit` id already taken fails; `kind` names it in the message.
+pub fn free_id(explicit: Option<i64>, first: i64, step: i64, taken: Set<i64>, kind: str) -> i64 fails { DeclarationError } {
+    if explicit is .Some(id) {
+        if taken.contains(id) { fail DeclarationError { message: "$kind $id already exists in this world" } }
+        return id
+    }
+    let candidate = first
+    while taken.contains(candidate) { candidate += step }
+    candidate
+}
+
+/// Declaration of a user's membership in a chat.
+///
+/// `rights` and `permissions` say what the membership allows, which the status alone doesn't.
+/// Declare either through [[Blueprint.set_member]].
+@derive(Eq)
+pub struct MemberSpec {
+    pub user_id: i64,
+    pub status: str = aiogram.enums.ChatMemberStatus.MEMBER,
+    pub custom_title: Option<str> = .None,
+    pub tag: Option<str> = .None,
+    pub rights: Option<aiogram.types.ChatAdministratorRights> = .None,
+    pub permissions: Option<aiogram.types.ChatPermissions> = .None,
+}
+
+/// Declaration of a chat.
+@derive(Eq)
+pub struct ChatSpec {
+    pub id: i64,
+    pub r#type: str = aiogram.enums.ChatType.PRIVATE,
+    pub title: Option<str> = .None,
+    pub username: Option<str> = .None,
+    pub first_name: Option<str> = .None,
+    pub last_name: Option<str> = .None,
+    pub description: Option<str> = .None,
+    /// What members may do. `.None` is every permission in a group or a supergroup, see
+    /// [[default_chat_permissions]], and nothing in a private chat or a channel.
+    pub permissions: Option<aiogram.types.ChatPermissions> = .None,
+    pub photo: Option<aiogram.types.ChatPhoto> = .None,
+    pub sticker_set_name: Option<str> = .None,
+    pub invite_links: Vec<InviteLinkState> = [],
+    pub members: Vec<MemberSpec> = [],
+    /// Whether topics are on. Declaring a topic turns them on too.
+    pub is_forum: bool = false,
+}
+
+/// Declaration of a forum topic.
+@derive(Eq)
+pub struct TopicSpec {
+    pub chat_id: i64,
+    pub name: str,
+    pub icon_color: i64 = DEFAULT_TOPIC_ICON_COLOR,
+    pub icon_custom_emoji_id: Option<str> = .None,
+    /// Filled in by [[Blueprint.build]].
+    pub message_thread_id: Option<i64> = .None,
+    /// Who opened the topic, or `.None` for no one; see [[Blueprint.add_topic]].
+    pub creator_id: Option<i64> = .None,
+}
+
+/// Declaration of a poll the bot already sent.
+pub struct PollSpec {
+    pub chat_id: i64,
+    pub question: str,
+    pub options: Vec<str>,
+    pub settings: PollSettings = PollSettings {},
+    /// Filled in by [[Blueprint.build]], so a test can vote in the poll by its id.
+    pub poll_id: Option<str> = .None,
+    pub message_id: Option<i64> = .None,
+}
+
+/// Declarative description of a test world.
+///
+/// A blueprint holds no runtime state: [[Blueprint.build]] makes a new world of it every time, so
+/// any number of tests can share one. Users and chats are declared and then named by id:
+///
+/// ```blood
+/// let blueprint = Blueprint.new()
+/// let alice = blueprint.add_user("Alice", username: .Some("alice"))?
+/// let team = blueprint.add_supergroup("Team", members: [(alice, "administrator")])?
+/// ```
+pub struct Blueprint {
+    pub token: str,
+    pub default: aiogram.client.DefaultBotProperties,
+    /// The bot under test; `blueprint.bot.id` is its id.
+    pub bot: UserState,
+    pub bot_group_privacy: bool = true,
+    pub users: Vec<UserState> = [],
+    pub chats: Vec<ChatSpec> = [],
+    /// Ids a running environment has taken already, so a blueprint it declares with allocates
+    /// around them.
+    pub taken_user_ids: Set<i64> = Set.new(),
+    pub taken_chat_ids: Set<i64> = Set.new(),
+    pub topics: Vec<TopicSpec> = [],
+    pub polls: Vec<PollSpec> = [],
+    pub business_connections: Vec<BusinessConnectionState> = [],
+    pub communities: Vec<CommunityState> = [],
+    pub profile: BotProfileState = BotProfileState {},
+    pub files: Map<str, Vec<u8>> = Map.new(),
+    pub star_balance: i64 = 0,
+    pub owned_gifts: Vec<OwnedGiftState> = [],
+    pub sticker_sets: Vec<StickerSetState> = [],
+}
+
+/// What is known about the bot under test.
+///
+/// `bot_to_bot_mode` and `bot_group_privacy` are what it set in @BotFather: Bot-to-Bot
+/// Communication Mode and Group Privacy. They decide which messages of other bots reach it, and
+/// `getMe` reports privacy off as `can_read_all_group_messages`.
+pub struct BlueprintOptions {
+    pub token: str = DEFAULT_TOKEN,
+    pub default: aiogram.client.DefaultBotProperties = aiogram.client.DefaultBotProperties {},
+    pub bot_first_name: str = "Bot",
+    pub bot_username: str = "test_bot",
+    pub bot_to_bot_mode: bool = false,
+    pub bot_group_privacy: bool = true,
+}
+
+pub fn Blueprint.new(move options: BlueprintOptions = BlueprintOptions {}) -> Blueprint {
+    let bot = UserState {
+        id: token_bot_id(options.token), is_bot: true, first_name: options.bot_first_name.clone(),
+        username: .Some(options.bot_username.clone()), bot_to_bot_mode: options.bot_to_bot_mode,
+    }
+    Blueprint { token: options.token.clone(), default: options.default.clone(), bot: move bot, bot_group_privacy: options.bot_group_privacy }
+}
+priv fn token_bot_id(token: str) -> i64 {
+    let head = before(token, ":")
+    if is_ascii_digits(head) { std.num.parse_i64(head) ?? FALLBACK_BOT_ID } else { FALLBACK_BOT_ID }
+}
+
+/// The zero-configuration world: one user in a private chat with the bot.
+pub fn default_blueprint() -> Blueprint fails { DeclarationError } {
+    let blueprint = Blueprint.new()
+    let user = blueprint.add_user("Test", username: .Some("test_user"), language_code: .Some("en"))?
+    blueprint.add_private_chat(user)?
+    move blueprint
+}
+
+// -- declaration
+
+pub struct UserOptions {
+    pub last_name: Option<str> = .None,
+    pub username: Option<str> = .None,
+    pub language_code: Option<str> = .None,
+    /// An id of your own; by default ids count up from [[FIRST_USER_ID]].
+    pub id: Option<i64> = .None,
+    pub is_bot: bool = false,
+    pub bot_to_bot_mode: bool = false,
+}
+/// Declares a user, or with `is_bot` another bot, and returns the id.
+///
+/// `bot_to_bot_mode` is another bot's Bot-to-Bot Communication Mode: a message it posts in a group
+/// reaches the bot under test only when Telegram would deliver it.
+pub fn Blueprint.add_user(mut b: Blueprint, first_name: str = "User", options: UserOptions = UserOptions {}) -> i64 fails { DeclarationError } {
+    if options.bot_to_bot_mode && !options.is_bot {
+        fail DeclarationError { message: "Only a bot has Bot-to-Bot Communication Mode; pass `is_bot=True`" }
+    }
+    let taken = b.taken_user_ids.clone()
+    let taken_outside = taken.len()
+    for u in b.users { taken.insert(u.id) }
+    taken.insert(b.bot.id)
+    let id = free_id(options.id, FIRST_USER_ID + (b.users.len() + taken_outside).to_i64(), 1, taken, "User")?
+    b.users.push(UserState {
+        id, first_name: first_name.clone(), last_name: options.last_name.clone(), username: options.username.clone(),
+        language_code: options.language_code.clone(), is_bot: options.is_bot, bot_to_bot_mode: options.bot_to_bot_mode,
+    })
+    id
+}
+
+priv fn Blueprint.user_named(b: Blueprint, user_id: i64) -> UserState fails { DeclarationError } {
+    if b.bot.id == user_id { return b.bot.clone() }
+    for u in b.users { if u.id == user_id { return u.clone() } }
+    fail DeclarationError { message: "User $user_id is not declared in the blueprint" }
+}
+/// The place of a declared chat in `chats`.
+pub fn Blueprint.chat_at(b: Blueprint, chat_id: i64) -> u64 fails { DeclarationError } {
+    for i in 0..b.chats.len() { if b.chats[i].id == chat_id { return i } }
+    fail DeclarationError { message: "Chat $chat_id is not declared in the blueprint" }
+}
+
+/// A private chat between the bot and a declared user; its id is the user's id.
+pub fn Blueprint.add_private_chat(mut b: Blueprint, user_id: i64) -> i64 fails { DeclarationError } {
+    let shape = private_chat_shape(b.user_named(user_id)?)
+    b.chats.push(ChatSpec {
+        id: shape.id, r#type: shape.r#type.clone(), username: shape.username.clone(), first_name: shape.first_name.clone(),
+        last_name: shape.last_name.clone(), members: [MemberSpec { user_id }],
+    })
+    user_id
+}
+
+pub struct GroupOptions {
+    /// Who is in it and as what: `[(alice, "administrator")]`, one of `aiogram.enums.ChatMemberStatus`.
+    /// The bot is always a member, by itself as `bot_status` or named here.
+    pub members: Vec<(i64, str)> = [],
+    pub id: Option<i64> = .None,
+    pub bot_status: Option<str> = .None,
+    /// What its members may do; without them the group grants every permission.
+    pub permissions: Option<aiogram.types.ChatPermissions> = .None,
+}
+pub struct SupergroupOptions {
+    /// See [[GroupOptions.members]].
+    pub members: Vec<(i64, str)> = [],
+    pub id: Option<i64> = .None,
+    pub bot_status: Option<str> = .None,
+    /// Turns topics on before any is declared, as for a forum whose topics the bot creates itself.
+    pub is_forum: bool = false,
+    pub permissions: Option<aiogram.types.ChatPermissions> = .None,
+}
+pub struct ChannelOptions {
+    /// See [[GroupOptions.members]].
+    pub members: Vec<(i64, str)> = [],
+    pub id: Option<i64> = .None,
+    pub bot_status: Option<str> = .None,
+}
+/// Declares a basic group and returns its id.
+pub fn Blueprint.add_group(mut b: Blueprint, title: str = "Group", options: GroupOptions = GroupOptions {}) -> i64 fails { DeclarationError } {
+    let id = b.new_chat_id(options.id, FIRST_GROUP_ID)?
+    b.add_group_like(id, aiogram.enums.ChatType.GROUP, title, options.members, options.bot_status, options.permissions, false)?
+}
+/// Declares a supergroup and returns its id.
+pub fn Blueprint.add_supergroup(mut b: Blueprint, title: str = "Supergroup", options: SupergroupOptions = SupergroupOptions {}) -> i64 fails { DeclarationError } {
+    let id = b.new_chat_id(options.id, FIRST_SUPERGROUP_ID)?
+    b.add_group_like(id, aiogram.enums.ChatType.SUPERGROUP, title, options.members, options.bot_status, options.permissions, options.is_forum)?
+}
+/// Declares a channel and returns its id.
+pub fn Blueprint.add_channel(mut b: Blueprint, title: str = "Channel", options: ChannelOptions = ChannelOptions {}) -> i64 fails { DeclarationError } {
+    let id = b.new_chat_id(options.id, FIRST_SUPERGROUP_ID)?
+    b.add_group_like(id, aiogram.enums.ChatType.CHANNEL, title, options.members, options.bot_status, .None, false)?
+}
+/// A new chat's id, counting down from `first`.
+priv fn Blueprint.new_chat_id(b: Blueprint, explicit: Option<i64>, first: i64) -> i64 fails { DeclarationError } {
+    let taken = b.taken_chat_ids.clone()
+    for c in b.chats { taken.insert(c.id) }
+    free_id(explicit, first - taken.len().to_i64(), -1, taken, "Chat")?
+}
+priv fn Blueprint.add_group_like(
+    mut b: Blueprint, id: i64, chat_type: str, title: str, statuses: [(i64, str)], bot_status: Option<str>,
+    permissions: Option<aiogram.types.ChatPermissions>, is_forum: bool,
+) -> i64 fails { DeclarationError } {
+    let members: Vec<MemberSpec> = []
+    for s in statuses {
+        let known = member_spec_at(members, s.0)
+        if known is .Some(i) { members[i].status = s.1.clone() } else { members.push(MemberSpec { user_id: s.0, status: s.1.clone() }) }
+    }
+    if member_spec_at(members, b.bot.id) is .Some(_) {
+        // Two ways of saying the same thing: one would silently shadow the other.
+        if bot_status is .Some(_) { fail DeclarationError { message: "The bot's status was given both via `members` and via `bot_status`; pass only one of them." } }
+    } else {
+        let status = match bot_status { .Some(s) if s.len() > 0 => s.clone(), _ => aiogram.enums.ChatMemberStatus.MEMBER }
+        members.push(MemberSpec { user_id: b.bot.id, status: move status })
+    }
+    b.chats.push(ChatSpec { id, r#type: chat_type.clone(), title: .Some(title.clone()), permissions: permissions.clone(), members: move members, is_forum })
+    id
+}
+priv fn member_spec_at(members: [MemberSpec], user_id: i64) -> Option<u64> {
+    for i in 0..members.len() { if members[i].user_id == user_id { return .Some(i) } }
+    .None
+}
+
+/// What a membership is and allows; what is left out stays as it was.
+pub struct MemberOptions {
+    pub status: Option<str> = .None,
+    pub rights: Option<aiogram.types.ChatAdministratorRights> = .None,
+    pub permissions: Option<aiogram.types.ChatPermissions> = .None,
+    pub custom_title: Option<str> = .None,
+    pub tag: Option<str> = .None,
+}
+/// Declares, or amends, one member of a declared chat: what they may do, which is what a bot gating
+/// itself on a right reads. The bot is a member like any other.
+///
+/// Passing `rights` or `permissions` implies the status that carries it; an explicit `status` wins.
+/// The two belong to different statuses, so declaring both is refused.
+///
+/// ```blood
+/// let rights = ChatAdministratorRights { can_delete_messages: false, ..administrator_rights() }
+/// blueprint.set_member(team, blueprint.bot.id, rights: .Some(rights))?
+/// ```
+pub fn Blueprint.set_member(mut b: Blueprint, chat_id: i64, user_id: i64, options: MemberOptions = MemberOptions {}) fails { DeclarationError } {
+    if options.rights is .Some(_) && options.permissions is .Some(_) {
+        fail DeclarationError { message: "A member is either an administrator with `rights` or a restricted member with `permissions`; pass only one of them." }
+    }
+    let c = b.chat_at(chat_id)?
+    let m = member_spec_at(b.chats[c].members, user_id) ?? b.chats[c].members.len()
+    if m == b.chats[c].members.len() { b.chats[c].members.push(MemberSpec { user_id }) }
+    if options.status is .Some(status) { b.chats[c].members[m].status = status.clone() }
+    else if options.rights is .Some(_) { b.chats[c].members[m].status = aiogram.enums.ChatMemberStatus.ADMINISTRATOR }
+    else if options.permissions is .Some(_) { b.chats[c].members[m].status = aiogram.enums.ChatMemberStatus.RESTRICTED }
+    if options.rights is .Some(_) { b.chats[c].members[m].rights = options.rights.clone() }
+    if options.permissions is .Some(_) { b.chats[c].members[m].permissions = options.permissions.clone() }
+    if options.custom_title is .Some(_) { b.chats[c].members[m].custom_title = options.custom_title.clone() }
+    if options.tag is .Some(_) { b.chats[c].members[m].tag = options.tag.clone() }
+}
+
+pub struct TopicOptions {
+    pub icon_color: i64 = DEFAULT_TOPIC_ICON_COLOR,
+    pub icon_custom_emoji_id: Option<str> = .None,
+    /// Who opened it: the id of a declared user or of the bot.
+    pub creator: Option<i64> = .None,
+}
+/// Declares a forum topic and returns its place in `topics`; the chat becomes a forum.
+///
+/// The thread id is known once a world is built: `blueprint.topics[topic].message_thread_id`.
+/// The `forum_topic_created` message is from the `creator`, who gets a creator's exemptions: the
+/// bot posts into its own closed topic and edits, closes, reopens and deletes it without
+/// `can_manage_topics`. Without one the topic is no one's, though its message is from the bot.
+pub fn Blueprint.add_topic(mut b: Blueprint, chat_id: i64, name: str = "Topic", options: TopicOptions = TopicOptions {}) -> u64 {
+    b.topics.push(TopicSpec {
+        chat_id, name: name.clone(), icon_color: options.icon_color, icon_custom_emoji_id: options.icon_custom_emoji_id.clone(), creator_id: options.creator,
+    })
+    b.topics.len() - 1
+}
+
+/// Declares a poll the bot already sent into a chat and returns its place in `polls`.
+///
+/// It is stored as `sendPoll` stores one, on a message from the bot, with the same defaults. Its
+/// ids are known once a world is built: `blueprint.polls[poll].poll_id`.
+pub fn Blueprint.add_poll(mut b: Blueprint, chat_id: i64, question: str, options: [str], settings: PollSettings = PollSettings {}) -> u64 fails { DeclarationError } {
+    if quiz_problem(settings.poll_type, options, settings.correct_option_ids) is .Some(problem) { fail DeclarationError { message: problem.description.clone() } }
+    b.polls.push(PollSpec { chat_id, question: question.clone(), options: options.to_vec(), settings: settings.clone() })
+    b.polls.len() - 1
+}
+
+pub struct BusinessConnectionOptions {
+    /// `bc-1`, `bc-2` and so on by default.
+    pub id: Option<str> = .None,
+    pub is_enabled: bool = true,
+    pub can_reply: bool = true,
+    pub rights: Option<aiogram.types.BusinessBotRights> = .None,
+}
+/// Declares a business connection the bot acts on behalf of and returns its id.
+pub fn Blueprint.add_business_connection(mut b: Blueprint, owner: i64, options: BusinessConnectionOptions = BusinessConnectionOptions {}) -> str {
+    let id = match options.id { .Some(given) => given.clone(), .None => "bc-${b.business_connections.len() + 1}" }
+    b.business_connections.push(BusinessConnectionState {
+        id: id.clone(), user_id: owner, user_chat_id: owner, is_enabled: options.is_enabled, can_reply: options.can_reply, rights: options.rights.clone(),
+    })
+    move id
+}
+
+/// Declares a community with the chats attached to it and returns its id.
+pub fn Blueprint.add_community(mut b: Blueprint, name: str = "Community", chats: [i64] = [], id: Option<i64> = .None) -> i64 {
+    let community_id = id ?? (FIRST_COMMUNITY_ID + b.communities.len().to_i64())
+    b.communities.push(CommunityState { id: community_id, name: name.clone(), chat_ids: chats.to_vec() })
+    community_id
+}
+
+pub struct InviteLinkOptions {
+    /// `https://t.me/+declared-1` and so on by default.
+    pub url: Option<str> = .None,
+    pub name: Option<str> = .None,
+    pub member_limit: Option<i64> = .None,
+    pub creates_join_request: bool = false,
+    pub is_primary: bool = false,
+}
+/// Declares an invite link a chat already has and returns its URL.
+pub fn Blueprint.add_invite_link(mut b: Blueprint, chat_id: i64, options: InviteLinkOptions = InviteLinkOptions {}) -> str fails { DeclarationError } {
+    let c = b.chat_at(chat_id)?
+    let url = match options.url { .Some(given) if given.len() > 0 => given.clone(), _ => "https://t.me/+declared-${b.chats[c].invite_links.len() + 1}" }
+    b.chats[c].invite_links.push(InviteLinkState {
+        invite_link: url.clone(), creator_id: b.bot.id, name: options.name.clone(), member_limit: options.member_limit,
+        creates_join_request: options.creates_join_request, is_primary: options.is_primary,
+    })
+    move url
+}
+
+/// Declares a sticker set the bot already owns, with `stickers` stickers named `name-1` and so on.
+pub fn Blueprint.add_sticker_set(mut b: Blueprint, name: str, title: str = "Pack", sticker_type: str = "regular", stickers: u64 = 1) {
+    let all: Vec<aiogram.types.Sticker> = []
+    for i in 1..=stickers {
+        all.push(aiogram.types.Sticker {
+            file_id: "$name-$i", file_unique_id: unique_file_id("$name-$i"), r#type: sticker_type.clone(),
+            width: 512, height: 512, is_animated: false, is_video: false,
+        })
+    }
+    b.sticker_sets.push(StickerSetState { name: name.clone(), title: title.clone(), sticker_type: sticker_type.clone(), stickers: move all })
+}
+
+/// Declares the stars the bot starts with, so a test need not earn them first.
+pub fn Blueprint.set_star_balance(mut b: Blueprint, amount: i64) { b.star_balance = amount }
+
+/// Declares a gift a user or a chat already owns and returns its id, `owned-1` and so on.
+pub fn Blueprint.add_owned_gift(mut b: Blueprint, owner: i64, gift_id: str = "gift-star", star_count: i64 = 15, is_unique: bool = false) -> str {
+    let id = "owned-${b.owned_gifts.len() + 1}"
+    b.owned_gifts.push(OwnedGiftState { owned_gift_id: id.clone(), gift_id: gift_id.clone(), owner_id: owner, star_count, is_unique })
+    move id
+}
+
+/// Declares downloadable content for a file id.
+pub fn Blueprint.add_file(mut b: Blueprint, file_id: str, content: [u8]) { b.files.insert(file_id.clone(), content.to_vec()) }
+
+/// Declares commands the bot has already registered, for one scope and language.
+pub fn Blueprint.set_bot_commands(mut b: Blueprint, commands: [aiogram.types.BotCommand], scope: Option<aiogram.types.BotCommandScopeUnion> = .None, language_code: Option<str> = .None) {
+    b.profile.commands.insert(scope_key(scope, language_code), commands.to_vec())
+}
+
+pub struct ProfileOptions {
+    pub name: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub short_description: Option<str> = .None,
+    /// The language the three texts are in; `.None` is for everyone without a text of their own.
+    pub language_code: Option<str> = .None,
+    pub menu_button: Option<aiogram.types.MenuButtonUnion> = .None,
+    /// The private chat `menu_button` is for; `.None` is every other chat.
+    pub menu_button_chat: Option<i64> = .None,
+    pub default_admin_rights: Option<aiogram.types.ChatAdministratorRights> = .None,
+    /// Whether `default_admin_rights` are for channels.
+    pub for_channels: bool = false,
+}
+/// Declares the bot's own profile as if it had already been configured.
+pub fn Blueprint.set_bot_profile(mut b: Blueprint, options: ProfileOptions) {
+    if options.name is .Some(_) { set_localized(mut b.profile.name, options.language_code, options.name) }
+    if options.description is .Some(_) { set_localized(mut b.profile.description, options.language_code, options.description) }
+    if options.short_description is .Some(_) { set_localized(mut b.profile.short_description, options.language_code, options.short_description) }
+    if options.menu_button is .Some(button) { b.profile.menu_buttons.insert(options.menu_button_chat, button.clone()) }
+    if options.default_admin_rights is .Some(rights) { b.profile.default_admin_rights.insert(options.for_channels, rights.clone()) }
+}
+
+// -- materialization
+
+/// Makes an independent world whose clock starts at the real time, to the second.
+pub fn Blueprint.build(mut b: Blueprint) -> World needs { std.sys.Clock } fails { WorldLookupError, ApiRejection } { b.build_at(wall_clock())? }
+
+/// Makes an independent world whose clock starts at `start`.
+///
+/// The blueprint stays as it is, but for the ids of its topics and polls, which a world gives them.
+pub fn Blueprint.build_at(mut b: Blueprint, start: std.time.Timestamp) -> World fails { WorldLookupError, ApiRejection } {
+    let world = World {
+        now: start, bot_user: b.bot.clone(), profile: b.profile.clone(), files: FileStore { contents: b.files.clone() },
+        stars: StarLedger { opening_balance: b.star_balance }, bot_group_privacy: b.bot_group_privacy,
+    }
+    for gift in b.owned_gifts {
+        match (try world.owned_gift_at(gift.owned_gift_id)).ok() { .Some(i) => { world.owned_gifts[i] = gift.clone() }, .None => world.owned_gifts.push(gift.clone()) }
+    }
+    for item in b.sticker_sets {
+        match (try world.sticker_set_at(item.name)).ok() { .Some(i) => { world.sticker_sets[i] = item.clone() }, .None => world.sticker_sets.push(item.clone()) }
+    }
+    for user in b.users { world.add_user(user.clone()) }
+    for chat in b.chats { let _ = world.add_chat(chat_state(chat)) }
+    for community in b.communities {
+        match (try world.community_at(community.id)).ok() { .Some(i) => { world.communities[i] = community.clone() }, .None => world.communities.push(community.clone()) }
+        for chat_id in community.chat_ids {
+            let c = world.chat_at(chat_id)?
+            world.chats[c].community_id = .Some(community.id)
+        }
+    }
+    for connection in b.business_connections {
+        // Dated by the clock, as declared topics and polls are.
+        let state = BusinessConnectionState { date: world.next_date(), last_message_id: 0, ..connection.clone() }
+        match (try world.business_connection_at(connection.id)).ok() { .Some(i) => { world.business_connections[i] = move state }, .None => world.business_connections.push(move state) }
+    }
+    for topic in mut b.topics {
+        // Declared topics go through the same path as `createForumTopic`, so a declared world is
+        // the same as one built by API calls.
+        let opener = world.user(topic.creator_id ?? world.bot_user.id)?.as_user()
+        let c = world.chat_at(topic.chat_id)?
+        let date = world.next_date()
+        let t = world.chats[c].create_topic(topic.name, date, icon_color: topic.icon_color, icon_custom_emoji_id: topic.icon_custom_emoji_id.clone(), from_user: .Some(move opener), creator_id: topic.creator_id)
+        topic.message_thread_id = world.chats[c].topics[t].message_thread_id
+    }
+    for declared in mut b.polls {
+        // Stored as `sendPoll` stores one, for the same reason.
+        let c = world.chat_at(declared.chat_id)?
+        let settings = PollSettings { chat_id: .Some(declared.chat_id), ..declared.settings.clone() }
+        let poll = new_poll(world.next_query_id(), declared.question, declared.options, settings)?
+        let message = aiogram.types.Message {
+            message_id: world.chats[c].allocate_message_id(), date: world.next_date(), chat: world.chats[c].as_chat(),
+            poll: .Some(aiogram.types.Ref.new(poll.as_poll())),
+        }
+        posted_by(mut message, world.chats[c], world.bot_user.as_user())
+        declared.poll_id = .Some(poll.id.clone())
+        declared.message_id = .Some(message.message_id)
+        world.polls.push(move poll)
+        let _ = world.chats[c].add_message(move message)
+    }
+    move world
+}
+
+/// Declared permissions as the API would store the same request.
+priv fn granted(permissions: Option<aiogram.types.ChatPermissions>) -> Option<aiogram.types.ChatPermissions> {
+    match permissions { .Some(p) => .Some(granted_permissions(p)), .None => .None }
+}
+
+/// The state a declared chat starts as, for [[Blueprint.build_at]] and for the chats a running
+/// environment adds.
+pub fn chat_state(spec: ChatSpec) -> ChatState {
+    let everything = spec.permissions is .None && spec.r#type is "group" | "supergroup"
+    ChatState.new(ChatState {
+        id: spec.id, r#type: spec.r#type.clone(), title: spec.title.clone(), username: spec.username.clone(),
+        first_name: spec.first_name.clone(), last_name: spec.last_name.clone(), description: spec.description.clone(),
+        permissions: if everything { .Some(default_chat_permissions()) } else { granted(spec.permissions) },
+        photo: spec.photo.clone(), sticker_set_name: spec.sticker_set_name.clone(), invite_links: spec.invite_links.clone(), is_forum: spec.is_forum,
+        members: [MemberState {
+            user_id: m.user_id, status: m.status.clone(), custom_title: m.custom_title.clone(), tag: m.tag.clone(),
+            rights: m.rights.clone(), permissions: granted(m.permissions),
+        } for m in spec.members],
+    })
+}

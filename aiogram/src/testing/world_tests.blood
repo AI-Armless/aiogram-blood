@@ -1,0 +1,351 @@
+namespace aiogram.testing
+
+priv fn a_world() -> World { World { bot_user: UserState { id: 42, is_bot: true } } }
+priv fn some_user() -> aiogram.types.User { UserState { id: 7 }.as_user() }
+priv fn text_message(mut chat: ChatState, text: str) -> aiogram.types.Message {
+    aiogram.types.Message { message_id: chat.allocate_message_id(), date: BASE_DATE, chat: chat.as_chat(), text: .Some(text.clone()) }
+}
+priv fn lookup(r: Result<u64, WorldLookupError>) -> str { match r { .Ok(i) => "$i", .Err(e) => e.message.clone() } }
+
+test "a user as the bot api shows one" {
+    let user = UserState { id: 1, first_name: "Alice", last_name: .Some("A"), username: .Some("alice") }.as_user()
+    assert user.id == 1 && user.first_name == "Alice" && user.last_name == .Some("A") && user.username == .Some("alice") && !user.is_bot
+}
+
+test "a status decides the chat member variant" {
+    for status in ["creator", "administrator", "member", "restricted", "left", "kicked"] {
+        let member = MemberState { user_id: 7, status: status.clone() }.as_chat_member(some_user(), "supergroup")
+        assert match member {
+            .Owner(m) => status == "creator" && m.user.id == 7,
+            .Administrator(m) => status == "administrator" && m.user.id == 7,
+            .Member(m) => status == "member" && m.user.id == 7,
+            .Restricted(m) => status == "restricted" && m.user.id == 7 && m.until_date == UNTIL_FOREVER,
+            .Left(m) => status == "left" && m.user.id == 7,
+            .Banned(m) => status == "kicked" && m.user.id == 7 && m.until_date == UNTIL_FOREVER,
+        }
+        assert MemberState { user_id: 1, status: status.clone() }.is_present() == !(status is "left" | "kicked")
+    }
+}
+
+priv fn shown(m: MemberState, chat_type: str) -> aiogram.types.ChatMemberUnion { m.as_chat_member(some_user(), chat_type) }
+priv fn as_admin(chat_type: str, rights: Option<aiogram.types.ChatAdministratorRights>) -> aiogram.types.ChatMemberAdministrator {
+    match shown(MemberState { user_id: 7, status: "administrator", rights: rights.clone(), custom_title: .Some("Boss") }, chat_type) {
+        .Administrator(m) => m.clone(),
+        _ => from_value(.Null) ?? as_admin(chat_type, rights),
+    }
+}
+
+test "declared rights are reported as they are" {
+    let few = aiogram.types.ChatAdministratorRights { can_delete_messages: false, can_restrict_members: false, ..administrator_rights() }
+    let member = as_admin("supergroup", .Some(few))
+    assert !member.can_delete_messages && !member.can_restrict_members && member.can_manage_chat && member.custom_title == .Some("Boss")
+    let ordinary = as_admin("supergroup", .None)
+    assert ordinary.can_delete_messages && !ordinary.can_promote_members
+}
+
+test "the chat type decides which rights exist at all" {
+    let cases: [(str, str); 4] = [
+        ("supergroup", "can_pin_messages can_manage_tags can_manage_topics"), ("group", "can_pin_messages can_manage_tags"),
+        ("channel", "can_post_messages can_edit_messages can_manage_direct_messages"), ("private", ""),
+    ]
+    for c in cases {
+        let member = as_admin(c.0, .None)
+        let names = [s.0.clone() for s in CHAT_TYPE_SCOPED_RIGHTS if flag(member, s.0) is .Some(_)]
+        assert std.text.join(names, " ") == c.1
+    }
+    let odd = aiogram.types.ChatAdministratorRights { can_post_messages: .Some(true), can_manage_topics: .Some(false), ..administrator_rights() }
+    assert as_admin("supergroup", .Some(odd.clone())).can_post_messages is .None
+    assert as_admin("channel", .Some(odd.clone())).can_post_messages == .Some(true)
+    assert as_admin("supergroup", .Some(odd)).can_manage_topics == .Some(false)
+}
+
+test "an owner is anonymous only when declared so" {
+    let secret = MemberState { user_id: 7, status: "creator", rights: .Some(aiogram.types.ChatAdministratorRights { is_anonymous: true, ..administrator_rights() }) }
+    assert match secret.as_chat_member(some_user(), "supergroup") { .Owner(m) => m.is_anonymous, _ => false }
+    assert match shown(MemberState { user_id: 7, status: "creator" }, "supergroup") { .Owner(m) => !m.is_anonymous, _ => false }
+}
+
+test "a restriction denies what it doesn't grant" {
+    let some = MemberState { user_id: 7, status: "restricted", permissions: .Some(aiogram.types.ChatPermissions { can_send_messages: .Some(true), can_send_polls: .Some(true) }) }
+    assert match some.as_chat_member(some_user(), "supergroup") { .Restricted(m) => m.can_send_messages && m.can_send_polls && !m.can_send_photos, _ => false }
+    assert match shown(MemberState { user_id: 7, status: "restricted" }, "supergroup") { .Restricted(m) => !m.can_send_messages && !m.can_manage_topics, _ => false }
+}
+
+test "only the bot that promoted an administrator may edit it" {
+    let m = MemberState { user_id: 7, status: "administrator", promoted_by: .Some(42) }
+    assert match m.as_chat_member(some_user(), "group", .Some(42)) { .Administrator(a) => a.can_be_edited, _ => false }
+    assert match m.as_chat_member(some_user(), "group", .Some(43)) { .Administrator(a) => !a.can_be_edited, _ => false }
+    assert match m.as_chat_member(some_user(), "group") { .Administrator(a) => !a.can_be_edited, _ => false }
+}
+
+test "a restriction ends with the clock" {
+    let world = a_world()
+    let until = aiogram.types.DateTime { unix: BASE_DATE.unix + 60 }
+    let c = world.add_chat(ChatState { id: -1, r#type: "group", members: [
+        MemberState { user_id: 1, status: "restricted", until_date: .Some(until) },
+        MemberState { user_id: 2, status: "restricted", until_date: .Some(until), is_member: false },
+        MemberState { user_id: 3, status: "kicked", until_date: .Some(until) },
+        MemberState { user_id: 4, status: "member", until_date: .Some(until) },
+    ] })
+    world.move_clock(std.time.Timestamp { ns: moment(until).ns - 1 })
+    assert [m.status.clone() for m in world.chats[c].members] == ["restricted", "restricted", "kicked", "member"]
+    world.move_clock(moment(until))
+    assert [m.status.clone() for m in world.chats[c].members] == ["member", "left", "left", "member"]
+    // A member's date is a subscription's.
+    assert world.chats[c].members[0].until_date is .None && world.chats[c].members[3].until_date == .Some(until)
+    assert world.chats[c].present_members(world.now) == [0, 3]
+}
+
+test "message ids count up, past the creation in a supergroup" {
+    let first = ChatState { id: 1 }
+    assert first.allocate_message_id() == 1 && first.allocate_message_id() == 2
+    let world = a_world()
+    let c = world.add_chat(ChatState { id: -1, r#type: "supergroup" })
+    assert world.chats[c].allocate_message_id() == 2
+    let connection = BusinessConnectionState { id: "bc", user_id: 1, user_chat_id: 1, last_message_id: 9 }
+    assert world.chats[c].allocate_business_message_id(mut connection) == 10 && connection.last_message_id == 10
+    assert world.chats[c].allocate_message_id() == 11
+}
+
+test "messages are stored in id order and found" {
+    let chat = ChatState { id: 1 }
+    let m = text_message(mut chat, "hi")
+    chat.add_message(m.clone())
+    for id in [9i64, 4, 7] { chat.add_message(aiogram.types.Message { message_id: id, ..m.clone() }) }
+    assert [x.message_id for x in chat.messages] == [1, 4, 7, 9]
+    assert match chat.find_message(7) { .Some(x) => x.message_id == 7, .None => false } && chat.find_message(404) is .None
+    assert chat.message_at(9) == .Some(3)
+    let refused = (try chat.require_message(404)).err()
+    assert match refused { .Some(e) => e.error_code == 400 && rejections.origin(e) == .Some(rejections.MESSAGE_NOT_FOUND) && e.description == "Message 404 does not exist in chat 1", .None => false }
+}
+
+test "a message is edited, replaced, copied and deleted" {
+    let chat = ChatState { id: 1 }
+    let original = text_message(mut chat, "before")
+    chat.add_message(original.clone())
+    let at = chat.update_message(1) { m => m.text = .Some("after") }?
+    assert chat.messages.len() == 1 && chat.messages[at].text == .Some("after") && original.text == .Some("before")
+    chat.replace_message(original.clone())?
+    assert chat.messages[0].text == .Some("before")
+    let other = ChatState { id: 2 }
+    let copied = other.add_derived(original, { m => m.message_id = 99 })
+    assert other.messages[copied].message_id == 99 && original.message_id == 1
+    chat.pinned_message_ids.push(1)
+    chat.delete_message(1)?
+    assert chat.messages.is_empty() && chat.pinned_message_ids.is_empty() && chat.deleted_message_ids.contains(1)
+}
+
+test "a user the chat doesn't know has left" {
+    let chat = ChatState { id: 1 }
+    let m = chat.member_at(42, BASE_TIME)
+    assert chat.members[m].status == "left" && chat.member_at(42, BASE_TIME) == m && chat.members.len() == 1
+}
+
+test "ephemeral messages live apart" {
+    let chat = ChatState { id: 1, r#type: "group" }
+    let receiver: Option<aiogram.types.Ref<aiogram.types.User>> = .Some(aiogram.types.Ref.new(some_user()))
+    let sent = aiogram.types.Message { message_id: 0, date: BASE_DATE, chat: chat.as_chat(), receiver_user: receiver.clone(), ephemeral_message_id: .Some(chat.allocate_ephemeral_message_id()), text: .Some("psst") }
+    chat.add_ephemeral_message(sent.clone())?
+    assert (try chat.add_ephemeral_message(text_message(mut chat, "x"))) is .Err(_)
+    let command = aiogram.types.Message { message_id: 0, date: BASE_DATE, chat: chat.as_chat(), from_user: receiver.clone(), ephemeral_message_id: .Some(5) }
+    chat.add_ephemeral_command(move command)?
+    assert chat.messages.is_empty() && chat.stored_messages().len() == 2 && chat.last_ephemeral_message_id == 5
+    assert chat.find_ephemeral_message(7, 1) is .Some(_) && chat.find_ephemeral_message(8, 1) is .None && chat.find_any_ephemeral(5) is .Some(_)
+    assert chat.find_ephemeral_command(1) is .None
+    assert chat.update_ephemeral_message(7, 1) { m => m.text = .Some("new") }?.text == .Some("new")
+    assert chat.ephemeral_messages(7)[0].text == .Some("new")
+    chat.delete_ephemeral_message(7, 1)?
+    assert chat.ephemeral_messages(7).is_empty() && chat.ephemeral_commands(7).len() == 1
+    let gone = (try chat.delete_ephemeral_message(7, 1)).err()
+    assert match gone { .Some(e) => rejections.origin(e) == .Some(rejections.MESSAGE_TO_DELETE_NOT_FOUND), .None => false }
+}
+
+test "the newest match wins by id" {
+    let chat = ChatState { id: 1 }
+    for id in [3i64, 8, 5] { chat.add_message(aiogram.types.Message { message_id: id, date: BASE_DATE, chat: chat.as_chat(), text: .Some("m$id"), message_thread_id: if id == 5 { .Some(2) } else { .None } }) }
+    assert match chat.newest_match(.Chat, { _ => true }) { .Some(m) => m.message_id == 8, .None => false }
+    assert match chat.newest_match(.Topic(.Some(2)), { _ => true }) { .Some(m) => m.message_id == 5, .None => false }
+    assert chat.newest_match(.Chat, { m => m.text == .Some("nope") }) is .None
+    assert chat.messages_in(.Topic(.None)).len() == 2
+}
+
+test "a wait that gave up says what is there" {
+    let chat = ChatState { id: 1 }
+    assert chat.describe_messages() == "The chat holds no messages."
+    chat.add_message(text_message(mut chat, "it's"))
+    let long = ""
+    for _ in 0..61 { long.push("я") }
+    chat.add_message(aiogram.types.Message { reply_markup: .Some(aiogram.types.Ref.new(aiogram.types.InlineKeyboardMarkup { inline_keyboard: [] })), ..text_message(mut chat, long) })
+    chat.add_message(aiogram.types.Message { text: .None, ..text_message(mut chat, "") })
+    let shown = ""
+    for _ in 0..60 { shown.push("я") }
+    assert chat.describe_messages() == "The chat holds 3 message(s):\n  #1 \"it's\"\n  #2 '$shown'... [inline keyboard]\n  #3 <no text>"
+    chat.sent_ephemeral.insert(9, [aiogram.types.Message { message_id: 0, ephemeral_message_id: .Some(4), ..chat.messages[0].clone() }])
+    let timeout = chat.wait_timeout(.Chat, "any message", 5.0).message
+    assert timeout.starts_with("Timed out after 5.0s waiting for any message in chat 1. The chat holds 3 message(s):")
+    assert timeout.ends_with(" The bot also sent ephemeral messages to users [9], which are not in the shared history; wait for one with receiver=<user>.")
+    assert chat.wait_timeout(.Ephemeral(9), "x", 0.5).message == "Timed out after 0.5s waiting for x in chat 1, as seen by user 9. The ephemeral view holds 1 message(s):\n  ephemeral #4 \"it's\""
+}
+
+test "one primary invite link at a time" {
+    let chat = ChatState { id: -1, r#type: "group" }
+    assert chat.primary_invite_link_at() is .None
+    chat.replace_primary_invite_link("a", 42)
+    assert chat.replace_primary_invite_link("b", 42) == 1 && chat.primary_invite_link_at() == .Some(1)
+    assert chat.invite_links[0].is_revoked && chat.invite_link_at("a")? == 0
+    let missing = (try chat.invite_link_at("c")).err()
+    assert match missing { .Some(e) => e.description == "Invite link c does not exist in chat -1", .None => false }
+}
+
+test "reactions are replaced and counted" {
+    let chat = ChatState { id: 1 }
+    let thumbs: aiogram.types.ReactionTypeUnion = .Emoji(aiogram.types.ReactionTypeEmoji { emoji: "👍" })
+    let fire: aiogram.types.ReactionTypeUnion = .Emoji(aiogram.types.ReactionTypeEmoji { emoji: "🔥" })
+    chat.set_reaction(5, 1, [thumbs.clone()])
+    chat.set_reaction(5, 2, [fire.clone(), thumbs.clone()])
+    let counts = chat.reaction_counts(5)
+    assert counts.len() == 2 && counts[0].r#type == thumbs && counts[0].total_count == 2 && counts[1].total_count == 1
+    chat.set_reaction(5, 1, [])
+    assert chat.reactions_for(5).len() == 1 && chat.reactions_for(6).len() == 0
+}
+
+test "lookups lend what they find and say what is missing" {
+    let world = a_world()
+    world.add_user(UserState { id: 1 })
+    world.add_chat(ChatState { id: 1 })
+    assert world.user(1)?.id == 1 && world.user(42)?.is_bot && world.chat(1)?.id == 1
+    let nobody = try { world.user(2)?.first_name.clone() } catch { WorldLookupError { message } => message }
+    assert nobody == "User 2 is not declared in the blueprint"
+    assert lookup(try world.chat_at(3)) == "Chat 3 is not declared in the blueprint"
+    assert lookup(try world.poll_at("9")) == "Poll 9 is not known to this environment"
+    assert lookup(try world.sticker_set_at("s")) == "Sticker set 's' does not exist in this environment"
+    assert lookup(try world.sticker_set_containing("f")) == "Sticker 'f' is not in any sticker set in this environment"
+    assert lookup(try world.owned_gift_at("g")) == "Gift 'g' is not owned by anybody in this environment"
+    assert lookup(try world.business_connection_at("b")) == "Business connection 'b' is not declared in the blueprint"
+    assert lookup(try world.community_at(5)) == "Community 5 is not declared in the blueprint"
+    assert lookup(try world.stars.charge_at("c")) == "No star payment with charge id 'c' was recorded"
+}
+
+test "counters" {
+    let world = a_world()
+    assert world.next_update_id() == 1 && world.next_update_id() == 2
+    assert world.next_query_id() == "1" && world.next_query_id() == "2"
+    assert world.next_date() == BASE_DATE
+}
+
+test "a query is answered once and in time" {
+    let world = a_world()
+    let click = world.next_query_id(.Some(.Callback))
+    let pay = world.next_query_id(.Some(.PreCheckout))
+    let late = world.next_query_id(.Some(.PreCheckout))
+    assert (try world.answer_query(.Inline, click)) is .Err(_) && (try world.answer_query(.Callback, click)) is .Err(_)
+    world.now = std.time.Timestamp { ns: world.now.ns + 10_000_000_000 }
+    world.answer_query(.PreCheckout, pay)?
+    world.now = std.time.Timestamp { ns: world.now.ns + 1 }
+    let refused = (try world.answer_query(.PreCheckout, late)).err()
+    assert match refused { .Some(e) => rejections.origin(e) == .Some(rejections.QUERY_TOO_OLD), .None => false }
+    assert world.pending_queries.is_empty() && world.query_issued.is_empty()
+}
+
+test "a private chat is opened like a declared one" {
+    let blueprint = Blueprint.new()
+    let declared = blueprint.add_user("Alice", username: .Some("alice"), last_name: .Some("A"))?
+    blueprint.add_private_chat(declared)?
+    let opened = blueprint.add_user("Alice", username: .Some("alice"), last_name: .Some("A"))?
+    let world = blueprint.build_at(BASE_TIME)?
+    let o = world.ensure_private_chat(opened)?
+    let d = world.chat_at(declared)?
+    assert world.ensure_private_chat(declared)? == d && world.chats.len() == 2
+    let same = ChatState { id: declared, members: [MemberState { user_id: declared }], ..world.chats[o].clone() }
+    assert same == world.chats[d]
+    assert lookup(try world.ensure_private_chat(999)) == "User 999 is not declared in the blueprint"
+}
+
+test "topics are found by thread" {
+    let blueprint = Blueprint.new()
+    let forum = blueprint.add_supergroup("Forum")?
+    let spec = blueprint.add_topic(forum, "Support")
+    let world = blueprint.build_at(BASE_TIME)?
+    let c = world.chat_at(forum)?
+    let thread = blueprint.topics[spec].message_thread_id
+    assert thread == .Some(2) && world.chats[c].topic_at(thread)? == 1 && world.chats[c].topic_at(.None)? == 0
+    assert world.chats[c].topics[1].name == "Support" && world.chats[c].is_forum
+    assert lookup(try world.chats[c].topic_at(.Some(999))) == "Topic 999 does not exist in chat $forum. Its topics: #2 'Support'. Declare one with `blueprint.add_topic(chat, name)`, or pass `None` for the General topic."
+    assert world.chats[c].view_label(.Topic(thread)) == "topic #2 'Support' of chat $forum" && world.chats[c].view_label(.Topic(.None)) == "the General topic of chat $forum"
+    assert match world.chats[c].root_reply(world.chats[c].topics[1], false) { .Some(m) => m.message_id == 2, .None => false }
+    assert world.chats[c].root_reply(world.chats[c].topics[1], true) is .None && world.chats[c].root_reply(world.chats[c].topics[0], false) is .None
+    assert (try world.chats[c].topics[0].as_forum_topic()) is .Err(_) && world.chats[c].topics[1].as_forum_topic()?.name == "Support"
+}
+
+priv fn why(r: Result<u64, ApiRejection>) -> str { match r { .Ok(i) => "$i", .Err(e) => e.description.clone() } }
+test "a call into a topic is refused in telegram's words" {
+    let world = a_world()
+    let c = world.add_chat(ChatState { id: -1, r#type: "supergroup" })
+    world.chats[c].create_topic("A", BASE_DATE)
+    world.chats[c].topics.push(TopicState { message_thread_id: .Some(1) })
+    world.chats[c].deleted_topic_ids.insert(9)
+    assert why(try world.chats[c].topic_for_call(.Some(2), true)) == "1" && why(try world.chats[c].topic_for_call(.None, true)) == "0"
+    assert why(try world.chats[c].topic_for_call(.Some(1), true)) == "message thread not found" && why(try world.chats[c].topic_for_call(.Some(1))) == "2"
+    assert why(try world.chats[c].topic_for_call(.Some(9), true)) == "message thread not found" && why(try world.chats[c].topic_for_call(.Some(9))) == "TOPIC_DELETED"
+    assert why(try world.chats[c].topic_for_call(.Some(8))) == "message thread not found"
+}
+
+test "the bot as getMe reports it" {
+    let world = a_world()
+    assert !world.bot_me().can_read_all_group_messages
+    world.bot_group_privacy = false
+    assert world.bot_me().can_read_all_group_messages && world.bot_me().id == 42
+}
+
+test "stars add up" {
+    let ledger = StarLedger { opening_balance: 10 }
+    ledger.record("1", 50, BASE_DATE, .Some("ch"), .Some(7))
+    ledger.record("2", -20, BASE_DATE)
+    assert ledger.balance() == 40
+    let paid = ledger.transactions[0].as_star_transaction(.Some(some_user()))
+    assert paid.id == "ch" && paid.amount == 50 && paid.source is .Some(_) && paid.receiver is .None
+    let spent = ledger.transactions[1].as_star_transaction(.Some(some_user()))
+    assert spent.id == "2" && spent.amount == 20 && spent.source is .None && spent.receiver is .Some(_)
+}
+
+priv fn wrong(r: Result<PollState, ApiRejection>) -> str { match r { .Ok(_) => "", .Err(e) => e.description.clone() } }
+test "polls count their votes" {
+    let poll = new_poll("1", "Q?", ["a", "b"])?
+    assert poll.is_anonymous && poll.allows_revoting && poll.r#type == "regular"
+    poll.votes.insert(1, [0, 1])
+    poll.votes.insert(2, [1])
+    let shown = poll.as_poll()
+    assert shown.total_voter_count == 2 && shown.options[0].voter_count == 1 && shown.options[1].voter_count == 2 && shown.options[1].persistent_id == "1"
+    let quiz = new_poll("2", "Q?", ["a", "b"], poll_type: .Some("quiz"), correct_option_ids: .Some([1]))?
+    assert !quiz.allows_revoting && quiz.as_poll().correct_option_id == .Some(1)
+    assert wrong(try new_poll("3", "Q?", ["a"], poll_type: .Some("quiz"))) == "a quiz poll must have correct_option_ids"
+    assert wrong(try new_poll("3", "Q?", ["a"], correct_option_ids: .Some([0, 1, -1]))) == "correct_option_ids [1, -1] are not options of a 1-option poll"
+}
+
+test "the profile falls back to the text for everyone" {
+    let profile = BotProfileState {}
+    set_localized(mut profile.name, .None, .Some("Bot"))
+    set_localized(mut profile.name, .Some("ru"), .Some("Бот"))
+    assert localized(profile.name, .Some("ru")) == .Some("Бот") && localized(profile.name, .Some("de")) == .Some("Bot") && localized(profile.name) == .Some("Bot")
+    set_localized(mut profile.name, .Some("ru"), .Some(""))
+    assert localized(profile.name, .Some("ru")) == .Some("Bot") && localized(profile.description) is .None
+    assert scope_key(.None) == scope_key(.Some(.Default(aiogram.types.BotCommandScopeDefault {})))
+    assert scope_key(.None, .Some("ru")) != scope_key(.None)
+    assert scope_key(.Some(.Chat(aiogram.types.BotCommandScopeChat { chat_id: .Id(5) }))) == "{\"chat_id\":5,\"type\":\"chat\"}"
+}
+
+test "synthesis inside a world numbers its files" {
+    let w = a_world()
+    let first = w.synthesize_with({ ctx => try synthesize("File", mut ctx) })?
+    let second = w.synthesize_with({ ctx => try synthesize("File", mut ctx) })?
+    assert match first.get_view("file_id") { .Some(v) => v.as_str() == .Some("file-1"), .None => false }
+    assert match second.get_view("file_id") { .Some(v) => v.as_str() == .Some("file-2"), .None => false }
+    let failed = (try w.synthesize_with({ ctx => try synthesize("Nope", mut ctx) })) is .Err(_)
+    assert failed && w.files.last_number == 2
+}
+
+test "dates are rounded as aiogram writes them" {
+    for c in [(1_500_000_000i64, 2i64), (2_500_000_000, 2), (2_500_000_001, 3), (1_499_999_999, 1), (-500_000_000, 0), (-1_500_000_000, -2)] {
+        assert date_of(std.time.Timestamp { ns: c.0 }).unix == c.1
+    }
+}

@@ -1,0 +1,84 @@
+/// Text the way Python sees it, for the parts of the toolkit that depend on it.
+namespace aiogram.testing
+
+priv fn in_ranges(table: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = table.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < table[2 * mid] { hi = mid } else if c > table[2 * mid + 1] { lo = mid + 1 } else { return true }
+    }
+    false
+}
+
+/// `str.lower()`.
+priv fn lower(s: str) -> str {
+    let chars: Vec<u32> = []
+    for c in s.chars() {
+        let u: u32 = c
+        chars.push(u)
+    }
+    let out = ""
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if c == 0x130 {
+            out.push("i\u{307}")
+        } else if c == 0x3a3 {
+            out.push(if final_sigma(chars, i) { "ς" } else { "σ" })
+        } else if c < 128 {
+            std.text.push_scalar(mut out, if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        } else if aiogram.utils.pyrepr.is_printable(c) {
+            std.text.push_scalar(mut out, std.text.lower_char(std.text.Char(c)))
+        } else {
+            // Blood's tables are newer than Python's: what Python doesn't know stays as it is.
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    move out
+}
+priv fn final_sigma(chars: [u32], at: u64) -> bool {
+    let i = at
+    while i > 0 && in_ranges(CASE_IGNORABLE, chars[i - 1]) { i -= 1 }
+    if i == 0 || !in_ranges(CASED, chars[i - 1]) { return false }
+    let j = at + 1
+    while j < chars.len() && in_ranges(CASE_IGNORABLE, chars[j]) { j += 1 }
+    j == chars.len() || !in_ranges(CASED, chars[j])
+}
+
+/// `str.isdigit()`; an empty text has no digits.
+priv fn is_digits(s: str) -> bool {
+    for c in s.chars() { if !in_ranges(DIGITS, c) { return false } }
+    s.len() > 0
+}
+priv fn is_ascii_digits(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    s.len() > 0
+}
+
+/// `repr()` of a text: what Python's messages quote ids and names with.
+priv fn quoted(s: str) -> str { aiogram.utils.pyrepr.text(s) }
+/// `repr()` of `list[str]` or `list[int]`-like items that are already spelled.
+priv fn listed(items: [str]) -> str { "[${std.text.join(items.to_vec(), ", ")}]" }
+
+/// `text[:-len(suffix)]` and friends for views.
+priv fn strip_prefix(s: str, prefix: str) -> str {
+    let from: u64 = if s.starts_with(prefix) { prefix.len() } else { 0 }
+    s[from..].clone()
+}
+
+/// Takes out an element that is there and keeps the order of the others.
+priv fn drop_at<T>(mut items: Vec<T>, i: u64) {
+    for at in i..items.len() - 1 { items.swap(at, at + 1) }
+    items.truncate(items.len() - 1)
+}
+
+/// The class a method's request has in Python: `SendMessage` for `sendMessage`.
+pub fn class_name(api_method: str) -> str {
+    if api_method.is_empty() { return "" }
+    "${std.text.ascii_upper_str(api_method[0..1].clone())}${api_method[1..].clone()}"
+}
+/// The Bot API name of a method's class: `sendMessage` for `SendMessage`.
+pub fn api_name(class: str) -> str {
+    if class.is_empty() { return "" }
+    "${std.text.ascii_lower_str(class[0..1].clone())}${class[1..].clone()}"
+}

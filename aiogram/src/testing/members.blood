@@ -1,0 +1,144 @@
+namespace aiogram.testing
+
+/// How the Bot API reports a restriction or ban with no end: Unix 0.
+pub const UNTIL_FOREVER: aiogram.types.DateTime = aiogram.types.DateTime { unix: 0 }
+
+/// A user known to the environment.
+@derive(std.Json, Eq)
+pub struct UserState {
+    pub id: i64,
+    pub is_bot: bool = false,
+    pub first_name: str = "User",
+    pub last_name: Option<str> = .None,
+    pub username: Option<str> = .None,
+    pub language_code: Option<str> = .None,
+    /// Whether a bot turned on Bot-to-Bot Communication Mode in @BotFather. Only a bot has it, and
+    /// no update reports it.
+    pub bot_to_bot_mode: bool = false,
+}
+
+pub fn UserState.as_user(u: UserState) -> aiogram.types.User {
+    aiogram.types.User {
+        id: u.id, is_bot: u.is_bot, first_name: u.first_name.clone(), last_name: u.last_name.clone(),
+        username: u.username.clone(), language_code: u.language_code.clone(),
+    }
+}
+
+/// Membership of a user in a chat, including what that membership lets them do.
+///
+/// The rights are stored rather than invented on conversion, so `getChatMember` reports exactly
+/// what was granted.
+@derive(std.Json, Eq)
+pub struct MemberState {
+    pub user_id: i64,
+    /// One of `aiogram.enums.ChatMemberStatus`.
+    pub status: str = aiogram.enums.ChatMemberStatus.MEMBER,
+    /// Administrators carry a custom title; regular members carry a tag.
+    pub custom_title: Option<str> = .None,
+    pub tag: Option<str> = .None,
+    pub until_date: Option<aiogram.types.DateTime> = .None,
+    /// What an administrator (or an anonymous owner) may do. `.None` is "not stated", which reads
+    /// back as the ordinary administrator rights of the chat's type.
+    pub rights: Option<aiogram.types.ChatAdministratorRights> = .None,
+    /// What a restricted member may do. `.None` denies everything.
+    pub permissions: Option<aiogram.types.ChatPermissions> = .None,
+    /// Whether a restricted user is in the chat: a restriction outlives leaving, and can be set on
+    /// someone who never joined. It is only read while restricted.
+    pub is_member: bool = true,
+    /// Who promoted an administrator, when the world knows: the bot may edit the rights of the
+    /// administrators it promoted.
+    pub promoted_by: Option<i64> = .None,
+}
+
+pub fn MemberState.is_present(m: MemberState) -> bool {
+    match m.status { "restricted" => m.is_member, "left" | "kicked" => false, _ => true }
+}
+
+/// Ends a restriction or ban whose end date the clock has reached.
+///
+/// A present restricted user becomes a member; an absent one, or a banned user, has left. No update
+/// is sent: the Bot API documents none for a restriction running out.
+pub fn MemberState.settle(mut m: MemberState, now: std.time.Timestamp) {
+    let .Some(until) = m.until_date else { return }
+    if now < moment(until) { return }
+    if m.status == "restricted" { m.lift_restriction() } else if m.status == "kicked" { m.set_status("left") }
+}
+
+/// Ends a restriction: present users stay, absent ones left.
+pub fn MemberState.lift_restriction(mut m: MemberState) {
+    m.set_status(if m.is_member { "member" } else { "left" })
+    m.permissions = .None
+}
+
+/// Moves to `status`, keeping what belongs to the membership.
+///
+/// A restriction keeps the user's presence. An end date belongs to a restriction or a ban only, so
+/// it is cleared on a move into another status; staying in one keeps it, as a subscription's expiry.
+/// A custom title ends with the status of an administrator or owner.
+pub fn MemberState.set_status(mut m: MemberState, status: str) {
+    let was_present = m.is_present()
+    let moved = status != m.status
+    m.status = status.clone()
+    m.is_member = if status == "restricted" { was_present } else { true }
+    if status != "administrator" { m.promoted_by = .None }
+    if !(status is "administrator" | "creator") { m.custom_title = .None }
+    if moved && !(status is "restricted" | "kicked") { m.until_date = .None }
+}
+
+/// Joins (`member`) or leaves (`left`), or moves to `status`.
+///
+/// A restriction outlives leaving and rejoining, so for a restricted user only presence moves.
+/// Joining doesn't demote an administrator or the owner already in the chat.
+pub fn MemberState.join_or_leave(mut m: MemberState, status: str) {
+    if status == "member" && m.status is "administrator" | "creator" { return }
+    if m.status == "restricted" && status is "member" | "left" {
+        m.is_member = status == "member"
+        return
+    }
+    m.set_status(status)
+}
+
+/// The Bot API's view of this membership in a chat of `chat_type`, which decides the rights it
+/// reports.
+///
+/// `viewer_id` is the bot asking: an administrator it promoted reports `can_be_edited`.
+pub fn MemberState.as_chat_member(m: MemberState, user: aiogram.types.User, chat_type: str, viewer_id: Option<i64> = .None) -> aiogram.types.ChatMemberUnion {
+    match m.status {
+        "creator" => .Owner(aiogram.types.ChatMemberOwner {
+            user: user.clone(), custom_title: m.custom_title.clone(),
+            is_anonymous: match m.rights { .Some(r) => r.is_anonymous, .None => false },
+        }),
+        "administrator" => {
+            let r = scoped_rights(match m.rights { .Some(r) => r.clone(), .None => administrator_rights() }, chat_type)
+            .Administrator(aiogram.types.ChatMemberAdministrator {
+                user: user.clone(), custom_title: m.custom_title.clone(),
+                can_be_edited: m.promoted_by is .Some(_) && m.promoted_by == viewer_id,
+                is_anonymous: r.is_anonymous, can_manage_chat: r.can_manage_chat, can_delete_messages: r.can_delete_messages,
+                can_manage_video_chats: r.can_manage_video_chats, can_restrict_members: r.can_restrict_members,
+                can_promote_members: r.can_promote_members, can_change_info: r.can_change_info, can_invite_users: r.can_invite_users,
+                can_post_stories: r.can_post_stories, can_edit_stories: r.can_edit_stories, can_delete_stories: r.can_delete_stories,
+                can_send_welcome_messages: r.can_send_welcome_messages,
+                can_post_messages: r.can_post_messages, can_edit_messages: r.can_edit_messages, can_pin_messages: r.can_pin_messages,
+                can_manage_topics: r.can_manage_topics, can_manage_direct_messages: r.can_manage_direct_messages, can_manage_tags: r.can_manage_tags,
+            })
+        },
+        "restricted" => {
+            // An unset permission is a denied one: a restricted member carries plain booleans.
+            let p = match m.permissions { .Some(p) => p.clone(), .None => aiogram.types.ChatPermissions {} }
+            .Restricted(aiogram.types.ChatMemberRestricted {
+                user: user.clone(), is_member: m.is_member, tag: m.tag.clone(), until_date: m.until_date ?? UNTIL_FOREVER,
+                can_send_messages: p.can_send_messages ?? false, can_send_audios: p.can_send_audios ?? false,
+                can_send_documents: p.can_send_documents ?? false, can_send_photos: p.can_send_photos ?? false,
+                can_send_videos: p.can_send_videos ?? false, can_send_video_notes: p.can_send_video_notes ?? false,
+                can_send_voice_notes: p.can_send_voice_notes ?? false, can_send_polls: p.can_send_polls ?? false,
+                can_send_other_messages: p.can_send_other_messages ?? false, can_add_web_page_previews: p.can_add_web_page_previews ?? false,
+                can_react_to_messages: p.can_react_to_messages ?? false, can_edit_tag: p.can_edit_tag ?? false,
+                can_change_info: p.can_change_info ?? false, can_invite_users: p.can_invite_users ?? false,
+                can_pin_messages: p.can_pin_messages ?? false, can_manage_topics: p.can_manage_topics ?? false,
+            })
+        },
+        "kicked" => .Banned(aiogram.types.ChatMemberBanned { user: user.clone(), until_date: m.until_date ?? UNTIL_FOREVER }),
+        "left" => .Left(aiogram.types.ChatMemberLeft { user: user.clone() }),
+        _ => .Member(aiogram.types.ChatMemberMember { user: user.clone(), tag: m.tag.clone(), until_date: m.until_date }),
+    }
+}

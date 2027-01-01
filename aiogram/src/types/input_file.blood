@@ -86,8 +86,9 @@ impl std.Json for InputFile {
         }
     }
     fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(_bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } {
-        fail std.json.Bad { at, field: .None, expected: "a file (files can't be read from JSON)", found: .Str }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        // The `attach://` reference `attach` left: a recorded request reads back as its method.
+        .Buffered(BufferedInputFile { data: [], filename: std.Json.from_json_at(bytes, mut at, depth)?, chunk_size: 0 })
     }
     fn absent() -> Self fails { std.json.Bad } { fail json_missing("InputFile") }
 }

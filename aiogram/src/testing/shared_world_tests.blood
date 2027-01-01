@@ -1,0 +1,116 @@
+/// The world behind a lock, answering a real `Bot`: what the fake session will do with it.
+namespace aiogram.testing.shared_world_tests
+
+struct Fake {
+    world: aiogram.testing.World,
+    calls: aiogram.testing.CallLog = aiogram.testing.CallLog.new(),
+    overrides: aiogram.testing.OverrideRegistry = aiogram.testing.OverrideRegistry.new(),
+}
+shareable service Env {
+    fn with(f: (mut Fake) -> ())
+}
+layer Env.Of(move fake: Fake): Env {
+    let state: std.sync.Mutex<Fake> = std.sync.Mutex.new(move fake)
+    fn with(f: (mut Fake) -> ()) { state.with { mut s => f(mut s) } }
+}
+/// Models `sendMessage` only; every other method is synthesized.
+layer Session.Fake: aiogram.client.Session needs { Env } {
+    fn send(_bot: aiogram.Bot, request: aiogram.client.Request, _timeout: std.time.Duration) -> aiogram.client.RawResponse fails { aiogram.Error } {
+        let answer: Option<Result<std.json.Value, aiogram.Error>> = .None
+        Env.with { env => answer = .Some(try handle_call(mut env, request)) }
+        match move answer {
+            .Some(.Ok(value)) => aiogram.testing.result_response(value),
+            .Some(.Err(e)) => fail e.clone(),
+            .None => fail .Misuse { message: "no answer" },
+        }
+    }
+    fn stream(_url: str, _headers: [(str, str)], _timeout: std.time.Duration, _chunk_size: u64, _on_chunk: ([u8]) -> bool) {}
+}
+fn handle_call(mut env: Fake, request: aiogram.client.Request) -> std.json.Value fails { aiogram.Error } {
+    env.calls.record(request.clone())
+    let found = env.overrides.find(request, { v => env.world.resolve_addressing(v) }, { _, _ => false })
+    if env.overrides.answer(found) is .Some(outcome) { return outcome.apply(request)? }
+    try {
+        if request.method != "sendMessage" {
+            return env.world.synthesize_with({ ctx => try aiogram.testing.synthesize_result(aiogram.testing.class_name(request.method), mut ctx) })?
+        }
+        aiogram.testing.refuse_empty_text(request)?
+        let call = aiogram.testing.apply_parse_modes(request, { id => env.world.find_user(id) })?
+        let sent = aiogram.testing.decode_call<aiogram.methods.SendMessage>(call)?
+        let chat_id = match sent.chat_id { .Some(.Id(id)) => id, _ => 0 }
+        let c = env.world.chat_at(chat_id)?
+        let topic = env.world.chats[c].topic_for_call(sent.message_thread_id, true)?
+        aiogram.testing.refuse_blank_text(call)?
+        let message = aiogram.types.Message {
+            message_id: env.world.chats[c].allocate_message_id(), date: env.world.next_date(), chat: env.world.chats[c].as_chat(),
+            text: .Some(sent.text.clone()), entities: sent.entities.clone(), message_thread_id: sent.message_thread_id,
+        }
+        aiogram.testing.posted_by(mut message, env.world.chats[c], env.world.bot_user.as_user())
+        if env.world.chats[c].root_reply(env.world.chats[c].topics[topic], false) is .Some(root) { message.reply_to_message = .Some(aiogram.types.Ref.new(root.clone())) }
+        let at = env.world.chats[c].add_message(move message)
+        aiogram.testing.to_value(env.world.chats[c].messages[at])
+    } catch {
+        aiogram.testing.ApiRejection { description, error_code, retry_after, rejection, fields } => {
+            let r = aiogram.testing.ApiRejection { description, error_code, retry_after, rejection, fields }
+            fail aiogram.testing.api_error(request, r.prefixed(), r.error_code, r.retry_after) catch { aiogram.testing.DeclarationError { message } => .Misuse { message } }
+        },
+        aiogram.testing.WorldLookupError { message } => fail .Misuse { message },
+        aiogram.testing.SynthesisError { message } => fail .Misuse { message },
+        e => fail e,
+    }
+}
+
+test "a bot talks to a shared world" {
+    let blueprint = aiogram.testing.Blueprint.new(default: aiogram.client.DefaultBotProperties { parse_mode: .Some("HTML") })
+    let alice = blueprint.add_user("Alice", username: .Some("alice"))?
+    blueprint.add_private_chat(alice)?
+    let forum = blueprint.add_supergroup("Forum")?
+    blueprint.add_topic(forum, "Support")
+    let world = blueprint.build_at(aiogram.testing.BASE_TIME)?
+    let thread = blueprint.topics[0].message_thread_id
+    let bot = aiogram.Bot.new(blueprint.token, aiogram.BotOptions { default: blueprint.default.clone() })?
+    provide { std.sys.Clock.Fixed, Env.Of(Fake { world: move world }), Session.Fake } {
+        let sent = bot.send_message(chat_id: .Some(.Id(alice)), text: "<b>Night</b> falls, <a href=\"tg://user?id=$alice\">you</a>")?
+        assert sent.text == .Some("Night falls, you") && sent.message_id == 1 && sent.date == aiogram.testing.BASE_DATE
+        let entities = sent.entities ?? []
+        assert entities.len() == 2 && entities[0].r#type == "bold" && match aiogram.types.peek(entities[1].user) { .Some(u) => u.id == alice, .None => false }
+
+        let replied = bot.send_message(chat_id: .Some(.Id(forum)), text: "hi", message_thread_id: thread)?
+        assert match aiogram.types.peek(replied.reply_to_message) { .Some(root) => root.forum_topic_created is .Some(_), .None => false }
+
+        let broken = (try bot.send_message(chat_id: .Some(.Id(alice)), text: "3 < 5")).err()
+        assert match broken { .Some(.Api(e)) => e.kind is .BadRequest && e.message == "Bad Request: can't parse entities: Unsupported start tag \"\" at byte offset 2", _ => false }
+        assert match (try bot.send_message(chat_id: .Some(.Id(alice)), text: "<b> </b>")).err() { .Some(.Api(e)) => aiogram.testing.rejections.rejection_of(e) == .Some(aiogram.testing.rejections.TEXT_MUST_BE_NON_EMPTY), _ => false }
+        assert match (try bot.send_message(chat_id: .Some(.Id(5)), text: "x")).err() { .Some(.Misuse { message }) => message == "Chat 5 is not declared in the blueprint", _ => false }
+
+        // Anything else is synthesized, and decodes as what the method returns.
+        assert bot.get_chat_member_count(chat_id: .Id(forum))? > 0 && bot.get_me(aiogram.methods.GetMe {})?.id > 0
+
+        Env.with { env => { let _ = env.overrides.block_chat(alice) } }
+        assert match (try bot.send_photo(chat_id: .Some(.Id(alice)), photo: aiogram.types.InputFileUnion.Str("f"))).err() { .Some(.Api(e)) => e.kind is .Forbidden && e.message == aiogram.testing.BLOCKED_BY_USER, _ => false }
+        assert match (try bot.send_message(chat_id: .Some(.Username("@alice")), text: "x")).err() { .Some(.Api(e)) => e.kind is .Forbidden, _ => false }
+        Env.with { env =>
+            assert env.world.chats[0].messages.len() == 1 && env.calls.count<aiogram.methods.SendMessage>() == 6
+            assert env.calls.summary() == "SendMessage, SendMessage, SendMessage, SendMessage, SendMessage, GetChatMemberCount, GetMe, SendPhoto, SendMessage"
+        }
+    }
+}
+
+test "the call the world sees has the bot's defaults" {
+    provide { std.sys.Clock.Fixed } {
+        let defaults = aiogram.client.DefaultBotProperties { parse_mode: .Some("HTML"), protect_content: .Some(true), link_preview_is_disabled: .Some(true), show_caption_above_media: .Some(true) }
+        let bot = aiogram.Bot.new("42:TEST", aiogram.BotOptions { default: move defaults })?
+        let message = aiogram.testing.decode_call<aiogram.methods.SendMessage>(bot.build_request(aiogram.methods.SendMessage { chat_id: .Some(.Id(1)), text: "x" })?)?
+        assert message.parse_mode == .Value("HTML") && message.protect_content == .Value(true)
+        let explicit = aiogram.testing.decode_call<aiogram.methods.SendMessage>(bot.build_request(aiogram.methods.SendMessage { chat_id: .Some(.Id(1)), text: "x", parse_mode: .Value("MarkdownV2"), protect_content: .None })?)?
+        // `.None` isn't sent, so it reads back as `.Default`: the request doesn't say which it was.
+        assert explicit.parse_mode == .Value("MarkdownV2") && explicit.protect_content == .Default
+        let media = aiogram.types.InputMediaPhoto { media: .Str("file-id") }
+        let rules = aiogram.testing.OverrideRegistry.new()
+        rules.declare(aiogram.testing.on<aiogram.methods.SendMessage>().field("parse_mode", "HTML")?.returns("caught"))
+        let inherited = bot.build_request(aiogram.methods.SendMessage { chat_id: .Some(.Id(1)), text: "x" })?
+        assert rules.take(inherited, { v => v.clone() }, { _, _ => false }) is .Some(_)
+        let album = aiogram.testing.decode_call<aiogram.methods.SendMediaGroup>(bot.build_request(aiogram.methods.SendMediaGroup { chat_id: .Id(1), media: [.Photo(move media)] })?)?
+        assert match album.media[0] { .Photo(p) => p.parse_mode == .Value("HTML") && p.show_caption_above_media == .Value(true), _ => false }
+    }
+}
