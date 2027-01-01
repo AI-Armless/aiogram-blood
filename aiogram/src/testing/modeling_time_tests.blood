@@ -43,6 +43,8 @@ test "a text is stored parsed" {
     }
     let dated: aiogram.types.Message = ask(mut s.e, html_to(s.alice, "<tg-time unix=\"1767225600\">then</tg-time>"))?
     assert (dated.entities ?? [])[0].unix_time == .Some(1767225600)
+    // Only a user's command is marked as one.
+    assert refusal(mut s.e, text_to(s.team))? == "" && say(mut s.e, s.team, "/start")? > 0 && newest(s.e, s.team)?.entities is .None
 }
 
 test "a text that says nothing" {

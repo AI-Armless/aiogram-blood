@@ -299,3 +299,27 @@ test "everything else is not a command" {
     ] { assert spans(text) == "" }
     assert spans("/start@${repeated("b", 33)}") == "" && spans("/${repeated("a", 65)}") == ""
 }
+
+/// Whether what aiogram renders from the entities parses back into them.
+priv fn survives(text: str, entities: [aiogram.types.MessageEntity], mode: str) -> bool fails { aiogram.Error, ApiRejection } {
+    let markup = if mode == "HTML" { aiogram.utils.text_decorations.unparse(aiogram.utils.text_decorations.HTML, text, entities)? } else { aiogram.utils.text_decorations.unparse(aiogram.utils.text_decorations.MARKDOWN, text, entities)? }
+    let back = parse_entities(markup, mode, { user => if user == 1 { .Some(aiogram.types.User { id: 1, is_bot: false, first_name: "Alice" }) } else { .None } })?
+    back.0 == text && back.1 == entities.to_vec()
+}
+
+priv fn marked(kind: str, offset: i64, length: i64) -> aiogram.types.MessageEntity { aiogram.types.MessageEntity { r#type: kind.clone(), offset, length } }
+
+test "what aiogram renders parses back" {
+    let cases: Vec<(str, Vec<aiogram.types.MessageEntity>)> = [
+        ("plain text with <&>", []), ("bold", [bold(0, 4)]), ("a b c", [bold(0, 5), marked("italic", 2, 1)]),
+        ("😀 ё x", [marked("underline", 0, 2), marked("strikethrough", 3, 1), marked("spoiler", 5, 1)]),
+        ("x = 1", [marked("code", 0, 5)]), ("a.b", [marked("pre", 0, 3)]), ("quote", [marked("blockquote", 0, 5)]), ("more", [marked("expandable_blockquote", 0, 4)]),
+        ("go there", [aiogram.types.MessageEntity { url: .Some("https://t.me/x"), ..marked("text_link", 3, 5) }]),
+        ("at noon", [aiogram.types.MessageEntity { unix_time: .Some(1647531900), date_time_format: .Some("t"), ..marked("date_time", 3, 4) }]),
+        ("Alice", [aiogram.types.MessageEntity { user: .Some(aiogram.types.Ref.new(aiogram.types.User { id: 1, is_bot: false, first_name: "Alice" })), ..marked("text_mention", 0, 5) }]),
+    ]
+    for case in cases { for mode in ["HTML", "MarkdownV2"] { assert survives(case.0, case.1, mode)? } }
+    // aiogram writes these two in a way Telegram reads in one of the modes only.
+    assert survives("👍", [aiogram.types.MessageEntity { custom_emoji_id: .Some("5368324170671202286"), ..marked("custom_emoji", 0, 2) }], "HTML")?
+    assert survives("x = 1", [aiogram.types.MessageEntity { language: .Some("py"), ..marked("pre", 0, 5) }], "MarkdownV2")?
+}

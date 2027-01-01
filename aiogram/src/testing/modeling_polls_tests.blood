@@ -73,6 +73,23 @@ test "a copied poll is a poll of its own" {
     assert stopped.id != "users" && stopped.total_voter_count == 0
 }
 
+test "a quiz is copied only with its answer" {
+    let s = stage()?
+    let options = [aiogram.types.PollOption { persistent_id: "0", text: "4", voter_count: 0 }, aiogram.types.PollOption { persistent_id: "1", text: "5", voter_count: 0 }]
+    let quiz = aiogram.types.Poll { id: "users-quiz", question: "2 + 2?", options: options.to_vec(), total_voter_count: 0, is_closed: false, is_anonymous: true, r#type: "quiz", allows_multiple_answers: false, allows_revoting: false, members_only: true }
+    let unknown = posts(mut s.e, s.team, s.alice) { m => m.poll = .Some(aiogram.types.Ref.new(quiz.clone())) }?
+    assert refusal(mut s.e, copying(s.team, s.bob, unknown))? == "MESSAGE_CANT_BE_COPIED"
+    let none: Vec<aiogram.types.MessageId> = ask(mut s.e, aiogram.methods.CopyMessages { chat_id: .Id(s.bob), from_chat_id: .Id(s.team), message_ids: [unknown] })?
+    assert none.is_empty() && count(s.e, s.bob)? == 0 && refusal(mut s.e, forwarding(s.team, s.bob, unknown))? == ""
+    let known = posts(mut s.e, s.team, s.alice) { m => m.poll = .Some(aiogram.types.Ref.new(aiogram.types.Poll { correct_option_id: .Some(0), ..quiz.clone() })) }?
+    let copy: aiogram.types.MessageId = ask(mut s.e, copying(s.team, s.bob, known))?
+    let copied_quiz = poll_on(s.e, s.bob, copy.message_id)?
+    assert copied_quiz.correct_option_ids == .Some([0]) && copied_quiz.members_only && copied_quiz.r#type == "quiz"
+    let own = send_poll(mut s.e, aiogram.methods.SendPoll { r#type: .Some("quiz"), correct_option_id: .Some(1), ..poll_to(s.team) })?
+    let again: aiogram.types.MessageId = ask(mut s.e, copying(s.team, s.bob, own.0))?
+    assert poll_on(s.e, s.bob, again.message_id)?.correct_option_ids == .Some([1])
+}
+
 test "a poll closes when its time comes" {
     let s = stage()?
     let p = send_poll(mut s.e, aiogram.methods.SendPoll { open_period: .Some(60), ..poll_to(s.team) })?
