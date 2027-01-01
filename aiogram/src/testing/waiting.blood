@@ -50,7 +50,7 @@ pub fn poll_until<T>(timeout: f64, interval: f64, find: () -> Option<T> fails E)
     }
 }
 
-priv fn BotTestEnvironment.timeout_of(_env: BotTestEnvironment, options: WaitOptions) -> f64 needs { Env } {
+priv fn seconds_of(options: WaitOptions) -> f64 needs { Env } {
     let seconds = options.timeout ?? 0.0
     if options.timeout is .None { Env.with { e => seconds = e.world.default_wait_timeout } }
     seconds
@@ -70,7 +70,7 @@ pub fn BotTestEnvironment.wait_for(env: BotTestEnvironment, description: str, op
 pub fn BotTestEnvironment.wait_for_value<T>(env: BotTestEnvironment, description: str, options: WaitOptions = WaitOptions {}, find: () -> Option<T> fails E) -> T
     needs { Env, std.sys.Clock } fails { aiogram.Error, E }
 {
-    let timeout = env.timeout_of(options)
+    let timeout = seconds_of(options)
     let watched = env.viewed(options.watch)?
     if poll_until(timeout, options.interval, find)? is .Some(x) { return x }
     let lines: Vec<str> = ["Timed out after ${timeout}s waiting for $description."]
@@ -106,7 +106,7 @@ priv fn timed_out(message: str) -> aiogram.Error needs { Env } { explained(raise
 pub fn BotTestEnvironment.wait_for_message(
     env: BotTestEnvironment, in_chat: Watch, description: str = "any message", options: WaitOptions = WaitOptions {}, matches: (aiogram.types.Message) -> bool,
 ) -> aiogram.types.Message needs { Env, std.sys.Clock } fails { aiogram.Error } {
-    let timeout = env.timeout_of(options)
+    let timeout = seconds_of(options)
     let _ = env.viewed([in_chat])?
     let found = poll_until(timeout, options.interval) { => newest_in(in_chat, matches) }
     if move found is .Some(m) { return m }
@@ -128,7 +128,7 @@ priv fn newest_in(w: Watch, matches: (aiogram.types.Message) -> bool) -> Option<
 pub fn BotTestEnvironment.wait_for_message_in(
     env: BotTestEnvironment, chats: [Watch], description: str = "any message", options: WaitOptions = WaitOptions {}, matches: (aiogram.types.Message) -> bool,
 ) -> Map<i64, aiogram.types.Message> needs { Env, std.sys.Clock } fails { aiogram.Error } {
-    let timeout = env.timeout_of(options)
+    let timeout = seconds_of(options)
     let views = env.viewed(chats)?
     for i in 0..views.len() {
         for j in 0..i {
