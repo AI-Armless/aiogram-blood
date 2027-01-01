@@ -1,0 +1,140 @@
+namespace aiogram.testing
+
+/// The modeled world refuses a call the way the Bot API would refuse it.
+///
+/// The counterpart of [[WorldLookupError]]: a rejection is something Telegram itself would answer,
+/// and it reaches the bot as an `aiogram.Error.Api` it may catch. Most are declared in
+/// `aiogram.testing.rejections`; `description` has no `Bad Request:` in front, see
+/// [[ApiRejection.prefixed]]. The error code and the kind of error it becomes are the contract,
+/// the text is best effort.
+@derive(Eq)
+pub struct ApiRejection {
+    pub description: str,
+    /// The HTTP status: 400 by default, 403 for a bot that isn't in the chat, 429 for a flood.
+    pub error_code: u16 = 400,
+    /// Whole seconds to wait; a 429 has them and nothing else does.
+    pub retry_after: Option<i64> = .None,
+    /// Name of the declaration the text came from, if it has one.
+    pub rejection: Option<str> = .None,
+    /// What the declaration's description was filled in with.
+    pub fields: Vec<(str, str)> = [],
+}
+
+/// Fails when `retry_after` and a 429 don't come together.
+pub fn ApiRejection.new(description: str, error_code: u16 = 400, retry_after: Option<i64> = .None) -> ApiRejection fails { DeclarationError } {
+    check_retry_after(error_code, retry_after)?
+    ApiRejection { description: description.clone(), error_code, retry_after }
+}
+
+priv fn check_retry_after(error_code: u16, retry_after: Option<i64>) fails { DeclarationError } {
+    if (retry_after is .None) == (error_code == 429) {
+        fail DeclarationError { message: "a 429 carries retry_after, and nothing else does" }
+    }
+}
+
+/// What the Bot API server puts before the description.
+pub fn ApiRejection.prefix(r: ApiRejection) -> str { status_prefix(r.error_code) }
+/// The description as the Bot API server sends it.
+pub fn ApiRejection.prefixed(r: ApiRejection) -> str { "${r.prefix()}: ${r.description}" }
+
+/// The prefixes the Bot API server puts before a refusal's text.
+pub const ERROR_PREFIXES: [(u16, str); 8] = [
+    (400, "Bad Request"), (401, "Unauthorized"), (403, "Forbidden"), (404, "Not Found"), (409, "Conflict"),
+    (413, "Request Entity Too Large"), (429, "Too Many Requests"), (500, "Internal Server Error"),
+]
+
+priv fn status_prefix(code: u16) -> str {
+    for p in ERROR_PREFIXES { if p.0 == code { return p.1.clone() } }
+    // The rest of Python's `http.HTTPStatus`.
+    match code {
+        100 => "Continue", 101 => "Switching Protocols", 102 => "Processing", 103 => "Early Hints",
+        200 => "OK", 201 => "Created", 202 => "Accepted", 203 => "Non-Authoritative Information", 204 => "No Content",
+        205 => "Reset Content", 206 => "Partial Content", 207 => "Multi-Status", 208 => "Already Reported", 226 => "IM Used",
+        300 => "Multiple Choices", 301 => "Moved Permanently", 302 => "Found", 303 => "See Other", 304 => "Not Modified",
+        305 => "Use Proxy", 307 => "Temporary Redirect", 308 => "Permanent Redirect",
+        402 => "Payment Required", 405 => "Method Not Allowed", 406 => "Not Acceptable", 407 => "Proxy Authentication Required",
+        408 => "Request Timeout", 410 => "Gone", 411 => "Length Required", 412 => "Precondition Failed", 414 => "Request-URI Too Long",
+        415 => "Unsupported Media Type", 416 => "Requested Range Not Satisfiable", 417 => "Expectation Failed", 418 => "I'm a Teapot",
+        421 => "Misdirected Request", 422 => "Unprocessable Entity", 423 => "Locked", 424 => "Failed Dependency", 425 => "Too Early",
+        426 => "Upgrade Required", 428 => "Precondition Required", 431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons", 501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable",
+        504 => "Gateway Timeout", 505 => "HTTP Version Not Supported", 506 => "Variant Also Negotiates", 507 => "Insufficient Storage",
+        508 => "Loop Detected", 510 => "Not Extended", 511 => "Network Authentication Required",
+        _ => "Error",
+    }
+}
+
+/// A test asked the world for something its blueprint never declared.
+///
+/// A gap in the setup, not a Bot API rejection: it must fail the test instead of arriving as an
+/// error the bot might catch.
+@derive(Eq)
+pub struct WorldLookupError { pub message: str }
+
+/// A declaration that can't be: a taken id, a quiz without its answers, an override on a field the
+/// method doesn't have (Python's `ValueError` and `TypeError`).
+@derive(Eq)
+pub struct DeclarationError { pub message: str }
+
+/// The call log was asked for a call that was never made.
+@derive(Eq)
+pub struct NoSuchCallError { pub message: str }
+
+/// A download asked for content the environment doesn't hold.
+///
+/// The fake never reads the disk or the network, so content comes from a declaration or from an
+/// upload that carried its own bytes.
+@derive(Eq)
+pub struct NoFileContentError { pub file_id: str }
+pub fn NoFileContentError.message(e: NoFileContentError) -> str {
+    "No content is registered for file_id=${quoted(e.file_id)}. Declare it with `blueprint.add_file(${quoted(e.file_id)}, b\"...\")`, send it as a `BufferedInputFile` so the upload registers its bytes, or override the call with `env.on<GetFile>().returns(...)`. Note that `FSInputFile` and `URLInputFile` are never read: a test environment does not touch the disk or the network."
+}
+
+/// A waiting helper gave up before its condition became true.
+@derive(Eq)
+pub struct WaitTimeoutError { pub message: str }
+
+/// One of the bot's own background tasks failed.
+@derive(Eq)
+pub enum BackgroundTaskError {
+    /// Found while waiting for the tasks.
+    Failed { message: str },
+    /// Found by `drain()`: a task it cancelled had already failed of its own accord (`DrainedTaskError`).
+    Drained { message: str },
+}
+
+impl std.Show for ApiRejection { fn show(x: Self, mut s: str) { s.push(x.description) } }
+impl std.Show for WorldLookupError { fn show(x: Self, mut s: str) { s.push(x.message) } }
+impl std.Show for DeclarationError { fn show(x: Self, mut s: str) { s.push(x.message) } }
+impl std.Show for NoSuchCallError { fn show(x: Self, mut s: str) { s.push(x.message) } }
+impl std.Show for NoFileContentError { fn show(x: Self, mut s: str) { s.push(x.message()) } }
+impl std.Show for WaitTimeoutError { fn show(x: Self, mut s: str) { s.push(x.message) } }
+impl std.Show for BackgroundTaskError {
+    fn show(x: Self, mut s: str) { match x { .Failed { message } | .Drained { message } => s.push(message) } }
+}
+
+/// The answer the Bot API gives to a call it refuses.
+///
+/// A session returns it, so the error, its message and its kind are made by the production
+/// `aiogram.client.check_response` rather than by a lookalike. `retry_after` goes into the
+/// response's `parameters`, as a flood refusal carries it.
+pub fn api_error_response(description: str, error_code: u16 = 400, retry_after: Option<i64> = .None) -> aiogram.client.RawResponse fails { DeclarationError } {
+    check_retry_after(error_code, retry_after)?
+    let response = aiogram.client.Response<bool> {
+        ok: false, error_code: .Some(error_code.to_i64()), description: .Some(description.clone()),
+        parameters: match retry_after {
+            .Some(n) => .Some(aiogram.types.Ref.new(aiogram.types.ResponseParameters { retry_after: .Some(n) })),
+            .None => .None,
+        },
+    }
+    aiogram.client.RawResponse { status: error_code, body: std.json.encode(response) }
+}
+/// Python's `env.fail`: the error `request` fails with when Telegram refuses it like this.
+pub fn api_error(request: aiogram.client.Request, description: str, error_code: u16 = 400, retry_after: Option<i64> = .None) -> aiogram.Error fails { DeclarationError } {
+    let raw = api_error_response(description, error_code, retry_after)?
+    match (try aiogram.client.check_response<bool>(request, raw)) {
+        .Err(e) => e.clone(),
+        // `ok: false` never decodes into a result.
+        .Ok(_) => .Misuse { message: "check_response did not raise for a failed response" },
+    }
+}

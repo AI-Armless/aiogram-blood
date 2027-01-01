@@ -1,0 +1,63 @@
+/// What the toolkit knows about the shape of Bot API objects at run time.
+///
+/// Python reflects over the pydantic models; here [[type_named]] reads a generated table
+/// (`schema_data.blood`, written by `tools/gen_testing.py`).
+namespace aiogram.testing
+
+@derive(Copy, Eq)
+pub enum TypeKind { Object, Method, Union }
+
+/// One type, method or union. Its fields are `SCHEMA_FIELDS[first..first + count]`.
+pub struct TypeEntry {
+    pub name: str,
+    pub kind: TypeKind,
+    pub first: u64,
+    pub count: u64,
+    /// Base classes among the Bot API types, nearest first, separated by spaces.
+    pub bases: str,
+    /// What a method returns, as a type spelling.
+    pub returns: str,
+}
+
+/// One field, or one member of a union.
+pub struct FieldEntry {
+    /// The Python name, such as `from_user`.
+    pub name: str,
+    /// The JSON name, such as `from`.
+    pub wire: str,
+    /// The type spelling: `?` optional, `!` with a bot-wide default, `[` list, `@` union, then a
+    /// type name or one of `b i f s d t F` (bool, integer, float, text, date, duration, file).
+    pub ty: str,
+    pub required: bool,
+    /// JSON of the text a required field is filled with, or of a default other than `None`.
+    pub value: str,
+}
+
+/// The entry of a Bot API type, method or union by its Python class name.
+pub fn type_named(name: str) -> Option<TypeEntry> {
+    let lo: u64 = 0
+    let hi: u64 = SCHEMA_TYPES.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.Ord.cmp(SCHEMA_TYPES[mid].name, name) {
+            .Equal => return .Some(SCHEMA_TYPES[mid].clone()),
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+        }
+    }
+    .None
+}
+/// The names of a type's or method's fields, or of a union's members, in declaration order.
+pub fn TypeEntry.names(t: TypeEntry) -> Vec<str> {
+    [SCHEMA_FIELDS[i].name.clone() for i in t.first..t.first + t.count]
+}
+pub fn TypeEntry.field(t: TypeEntry, name: str) -> Option<FieldEntry> {
+    for i in t.first..t.first + t.count { if SCHEMA_FIELDS[i].name == name { return .Some(SCHEMA_FIELDS[i].clone()) } }
+    .None
+}
+/// Whether `t` is `name` or a subclass of it.
+pub fn TypeEntry.is_a(t: TypeEntry, name: str) -> bool {
+    if t.name == name { return true }
+    for base in t.bases.split(" ") { if base == name { return true } }
+    false
+}

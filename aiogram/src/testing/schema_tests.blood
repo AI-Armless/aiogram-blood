@@ -1,0 +1,12 @@
+namespace aiogram.testing
+
+test "types, methods and unions are found by name" {
+    let .Some(chat) = type_named("Chat") else { assert false; return }
+    assert chat.kind == .Object && chat.names()[0] == "id"
+    let .Some(full) = type_named("ChatFullInfo") else { assert false; return }
+    assert full.is_a("Chat") && !chat.is_a("ChatFullInfo")
+    assert (full.field("type") ?? FieldEntry { name: "", wire: "", ty: "", required: false, value: "" }).value == "\"private\""
+    assert (type_named("SendMessage") ?? chat.clone()).returns == "Message"
+    assert type_named("Nope") is .None
+    for i in 1..SCHEMA_TYPES.len() { assert std.Ord.cmp(SCHEMA_TYPES[i - 1].name, SCHEMA_TYPES[i].name) is .Less }
+}

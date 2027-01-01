@@ -1,0 +1,88 @@
+namespace aiogram.testing
+
+/// Ordered log of every Bot API call made inside an environment.
+///
+/// An entry is the [[aiogram.client.Request]] as it was sent: defaults are resolved, and a field
+/// that wasn't sent is absent. The typed readers turn it back into its method, see [[decode_call]].
+pub struct CallLog { priv calls: Vec<aiogram.client.Request> = [] }
+
+pub fn CallLog.new() -> CallLog { CallLog {} }
+pub fn CallLog.record(mut log: CallLog, move call: aiogram.client.Request) { log.calls.push(move call) }
+/// Every call, the oldest first.
+pub fn CallLog.entries(log: CallLog) -> [aiogram.client.Request] { log.calls.view_of() }
+
+/// Every call of one method: `log.all<aiogram.methods.SendMessage>()?`.
+pub fn CallLog.all<M: MethodType + std.Json>(log: CallLog) -> Vec<M> fails { aiogram.Error } {
+    let out: Vec<M> = []
+    for call in log.calls { if is_call_of<M>(call) { out.push(decode_call<M>(call)?) } }
+    move out
+}
+pub fn CallLog.last<M: MethodType + std.Json>(log: CallLog) -> M fails { NoSuchCallError, aiogram.Error } {
+    let i = log.calls.len()
+    while i > 0 {
+        i -= 1
+        if is_call_of<M>(log.calls[i]) { return decode_call<M>(log.calls[i])? }
+    }
+    fail log.no_such_call(MethodType.class_name<M>())
+}
+pub fn CallLog.first<M: MethodType + std.Json>(log: CallLog) -> M fails { NoSuchCallError, aiogram.Error } {
+    for call in log.calls { if is_call_of<M>(call) { return decode_call<M>(call)? } }
+    fail log.no_such_call(MethodType.class_name<M>())
+}
+priv fn CallLog.no_such_call(log: CallLog, class: str) -> NoSuchCallError {
+    let made = log.summary()
+    NoSuchCallError { message: "No $class call was made. Recorded calls: ${if made.is_empty() { "none" } else { made }}" }
+}
+
+pub fn CallLog.len(log: CallLog) -> u64 { log.calls.len() }
+pub fn CallLog.is_empty(log: CallLog) -> bool { log.calls.is_empty() }
+/// How many calls of one method there were.
+pub fn CallLog.count<M: MethodType>(log: CallLog) -> u64 {
+    let n: u64 = 0
+    for call in log.calls { if is_call_of<M>(call) { n += 1 } }
+    n
+}
+/// The calls `keep` accepts: `log.filter { call => call_field(call, "chat_id") == .Int(1) }`.
+pub fn CallLog.filter(log: CallLog, keep: (aiogram.client.Request) -> bool) -> Vec<aiogram.client.Request> {
+    let out: Vec<aiogram.client.Request> = []
+    for call in log.calls { if keep(call) { out.push(call.clone()) } }
+    move out
+}
+/// The names of the calls, such as `SendMessage, DeleteMessage`.
+pub fn CallLog.summary(log: CallLog) -> str {
+    std.text.join([class_name(call.method) for call in log.calls], ", ")
+}
+pub fn CallLog.clear(mut log: CallLog) { log.calls.clear() }
+
+impl std.Show for CallLog {
+    fn show(x: Self, mut s: str) { s.push("<CallLog ${x.len()} calls: ${x.summary()}>") }
+}
+
+priv fn is_call_of<M: MethodType>(call: aiogram.client.Request) -> bool { class_name(call.method) == MethodType.class_name<M>() }
+
+/// A recorded request as its method.
+///
+/// A parameter that wasn't sent comes back as `.None`, or as `.Default` where the bot has a default
+/// for it; the default itself was resolved before the request was made. A file to upload comes back
+/// as its `attach://` reference, which [[uploaded_file]] finds.
+pub fn decode_call<M: std.Json>(call: aiogram.client.Request) -> M fails { aiogram.Error } {
+    let text = std.json.encode(call_object(call))
+    std.json.decode<M>(text) catch {
+        e => fail .Decode { message: "Failed to read ${call.method} back", original: e.format_in(text), data: text.clone() }
+    }
+}
+/// The fields of a request as one JSON object.
+pub fn call_object(call: aiogram.client.Request) -> std.json.Value {
+    let keys: Vec<str> = [f.0.clone() for f in call.fields]
+    let values: Vec<std.json.Value> = [f.1.clone() for f in call.fields]
+    .Object { keys: move keys.items, values: move values.items }
+}
+/// A field of a request; `.Null` when it wasn't sent.
+pub fn call_field(call: aiogram.client.Request, name: str) -> std.json.Value {
+    match call.field(name) { .Some(v) => v.to_owned(), .None => .Null }
+}
+/// The file an `attach://` reference of a request stands for.
+pub fn uploaded_file(call: aiogram.client.Request, reference: str) -> Option<view aiogram.types.InputFile> {
+    for i in 0..call.files.len() { if "attach://${call.files[i].name}" == reference { return .Some(call.files[i].file) } }
+    .None
+}

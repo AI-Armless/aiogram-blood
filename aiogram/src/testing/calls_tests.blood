@@ -1,0 +1,73 @@
+namespace aiogram.testing
+
+priv fn sent(chat_id: i64, text: str) -> aiogram.client.Request {
+    aiogram.client.Request { method: "sendMessage", fields: [("chat_id", std.json.Value.from_i64(chat_id)), ("text", .Str(text.clone()))] }
+}
+priv fn deleted(chat_id: i64, message_id: i64) -> aiogram.client.Request {
+    aiogram.client.Request { method: "deleteMessage", fields: [("chat_id", std.json.Value.from_i64(chat_id)), ("message_id", std.json.Value.from_i64(message_id))] }
+}
+
+test "calls are recorded in order" {
+    let log = CallLog.new()
+    log.record(sent(1, "a"))
+    log.record(sent(1, "b"))
+    let all = log.all<aiogram.methods.SendMessage>()?
+    assert all.len() == 2 && all[0].text == "a" && all[1].text == "b"
+    assert call_field(log.entries()[0], "text").as_str() == .Some("a")
+    assert log.first<aiogram.methods.SendMessage>()?.text == "a"
+    assert log.last<aiogram.methods.SendMessage>()?.text == "b"
+    assert all[0].chat_id == .Some(.Id(1))
+}
+
+test "calls are counted by method" {
+    let log = CallLog.new()
+    log.record(sent(1, "a"))
+    log.record(deleted(1, 1))
+    assert log.len() == 2
+    assert log.count<aiogram.methods.SendMessage>() == 1
+    assert log.count<aiogram.methods.EditMessageText>() == 0
+}
+
+test "calls are filtered by a predicate" {
+    let log = CallLog.new()
+    log.record(sent(1, "keep"))
+    log.record(sent(2, "drop"))
+    let found = log.filter { call => call_field(call, "chat_id").as_i64() == .Some(1) }
+    assert found.len() == 1 && call_field(found[0], "text").as_str() == .Some("keep")
+}
+
+test "a call that was never made is named with those that were" {
+    let log = CallLog.new()
+    let none = try { log.first<aiogram.methods.SendMessage>()?.text } catch { NoSuchCallError { message } => message, _ => "other" }
+    assert none == "No SendMessage call was made. Recorded calls: none"
+    log.record(sent(1, "a"))
+    log.record(deleted(1, 1))
+    let other = try { log.last<aiogram.methods.EditMessageCaption>()?.chat_id is .Some(_); "" } catch { NoSuchCallError { message } => message, _ => "other" }
+    assert other == "No EditMessageCaption call was made. Recorded calls: SendMessage, DeleteMessage"
+}
+
+test "the log shows itself and can be cleared" {
+    let log = CallLog.new()
+    assert log.is_empty() && log.len() == 0 && "$log" == "<CallLog 0 calls: >"
+    log.record(sent(1, "a"))
+    assert !log.is_empty() && log.len() == 1 && "$log" == "<CallLog 1 calls: SendMessage>"
+    log.clear()
+    assert log.len() == 0
+}
+
+test "a recorded request reads back as the method the bot made" {
+    provide { std.sys.Clock.Fixed } {
+        let bot = aiogram.Bot.new("42:TEST")?
+        let file = aiogram.types.InputFile.Buffered(aiogram.types.BufferedInputFile { data: b"png", filename: "a.png" })
+        let call = bot.build_request(aiogram.methods.SetChatPhoto { chat_id: .Id(5), photo: move file })?
+        let read = decode_call<aiogram.methods.SetChatPhoto>(call)?
+        assert read.chat_id == .Id(5)
+        let reference = read.photo.filename() ?? ""
+        assert reference == "attach://file0"
+        let stored = uploaded_file(call, reference)
+        assert stored is .Some(_)
+        if stored is .Some(f) { assert f.filename() == .Some("a.png") }
+        assert uploaded_file(call, "attach://file1") is .None
+        assert class_name("setChatPhoto") == "SetChatPhoto" && api_name("SetChatPhoto") == "setChatPhoto"
+    }
+}

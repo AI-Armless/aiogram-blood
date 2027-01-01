@@ -1,0 +1,123 @@
+namespace aiogram.testing.rejections
+
+priv fn fields_of(r: Rejection) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in parts_of(r.description) { if part is .Field(name) { out.push((name.clone(), "x")) } }
+    move out
+}
+priv fn call() -> aiogram.client.Request {
+    aiogram.client.Request { method: "sendMessage", fields: [("chat_id", std.json.Value.from_i64(1)), ("text", .Str("hi"))] }
+}
+/// What a call fails with when the world refuses it like this.
+priv fn raised(r: aiogram.testing.ApiRejection) -> aiogram.ApiError fails { aiogram.testing.DeclarationError } {
+    match aiogram.testing.api_error(call(), r.prefixed(), r.error_code, r.retry_after)? {
+        .Api(e) => e.clone(),
+        other => aiogram.ApiError { kind: .Other, method: "", message: "not an API error: $other" },
+    }
+}
+
+test "every rejection becomes the error of its code and can be named" {
+    for r in ALL {
+        let fields = fields_of(r)
+        let api = reject_after(r, fields, if r.error_code == 429 { .Some(7) } else { .None })
+        let error = raised(api)?
+        match r.error_code {
+            400 => { assert error.kind is .BadRequest },
+            403 => { assert error.kind is .Forbidden },
+            429 => { assert error.kind == .RetryAfter { retry_after: 7 } },
+            _ => { assert false },
+        }
+        if r.error_code != 429 { assert error.message == api.prefixed() }
+        assert rejection_of(error) == .Some(r.clone())
+        assert rejection_fields(error) == fields
+        assert origin(api) == .Some(r.clone()) && api.fields == fields
+        assert named(r.name) == .Some(r.clone())
+    }
+}
+
+test "no two descriptions read alike" {
+    for r in ALL {
+        let text = r.format(fields_of(r))
+        let found: Vec<str> = []
+        for other in ALL { if read_fields(other.description, text) is .Some(_) { found.push(other.name.clone()) } }
+        assert found == [r.name.clone()]
+    }
+}
+
+test "the prefix names the code" {
+    let cases: [(u16, str); 10] = [
+        (400, "Bad Request"), (401, "Unauthorized"), (403, "Forbidden"), (404, "Not Found"), (409, "Conflict"),
+        (413, "Request Entity Too Large"), (429, "Too Many Requests"), (500, "Internal Server Error"),
+        (418, "I'm a Teapot"), (599, "Error"),
+    ]
+    for c in cases {
+        let api = aiogram.testing.ApiRejection.new("nope", c.0, if c.0 == 429 { .Some(3) } else { .None })?
+        assert api.prefixed() == "${c.1}: nope"
+    }
+}
+
+test "only a flood carries how long to wait" {
+    let wrong: [(u16, Option<i64>); 5] = [(429, .None), (400, .Some(3)), (403, .Some(3)), (404, .Some(3)), (500, .Some(3))]
+    for w in wrong {
+        let built = (try aiogram.testing.ApiRejection.new("nope", w.0, w.1)) is .Ok(_)
+        let answered = (try aiogram.testing.api_error_response("nope", w.0, w.1)) is .Ok(_)
+        assert !built && !answered
+    }
+    let e = try { aiogram.testing.ApiRejection.new("nope", 429)?.description } catch { aiogram.testing.DeclarationError { message } => message }
+    assert e == "a 429 carries retry_after, and nothing else does"
+}
+
+test "other statuses stay available to the session" {
+    let cases: [(u16, aiogram.ApiErrorKind); 6] = [
+        (400, .BadRequest), (401, .Unauthorized), (403, .Forbidden), (404, .NotFound), (409, .Conflict), (500, .Server),
+    ]
+    for c in cases {
+        let error = raised(aiogram.testing.ApiRejection { description: "nope", error_code: c.0 })?
+        assert error.kind == c.1 && error.message.contains("nope") && error.method == "sendMessage"
+    }
+}
+
+test "a flood is named through aiogram's rewording" {
+    let error = raised(reject_after(FLOOD, [("seconds", "x")], .Some(7)))?
+    assert error.message.contains("Original description")
+    assert rejection_of(error) == .Some(FLOOD)
+    assert rejection_fields(error) == [("seconds", "x")]
+    assert flood(5).prefixed() == "Too Many Requests: retry after 5" && flood(5).retry_after == .Some(5)
+}
+
+test "a migration is named through its rewording" {
+    let error = aiogram.ApiError {
+        kind: .MigrateToChat { migrate_to_chat_id: -100 }, method: "sendMessage",
+        message: "The group has been migrated to a supergroup with id -100 from 1\nOriginal description: Bad Request: bot was kicked from the group chat",
+    }
+    assert rejection_of(error) == .Some(BOT_KICKED)
+    assert rejection_fields(error) == [("noun", "group")]
+}
+
+test "an error that fits no declaration names none" {
+    let error = aiogram.ApiError { kind: .BadRequest, method: "sendMessage", message: "Bad Request: made up" }
+    assert rejection_of(error) is .None && rejection_fields(error).is_empty()
+    assert origin(aiogram.testing.ApiRejection { description: "made up" }) is .None
+}
+
+test "the registry says what is sourced" {
+    let sourced: u64 = 0
+    for r in ALL { if r.sourced() { sourced += 1 } }
+    assert sourced == 44 && ALL.len() == 83
+    assert (TOPIC_CLOSED.source ?? "").contains("messages.sendMessage") && (TOPIC_DELETED.source ?? "").contains("messages.sendMessage")
+    assert !SUPERGROUP_OR_CHANNEL_ONLY.sourced()
+    assert SOURCES_CHECKED == "2026-10-17"
+}
+
+test "a description without fields is not formatted" {
+    assert (Rejection { description: "it's {braced}" }).reject().description == "it's {braced}"
+}
+
+test "a perturbed description is marked, stable and still named" {
+    let text = perturb("bot was blocked by the user")
+    assert text.starts_with(PERTURBED_MARKER) && !text.contains("blocked")
+    assert text == perturb("bot was blocked by the user")
+    let error = aiogram.ApiError { kind: .Forbidden, method: "sendMessage", message: "Forbidden: ${perturb("bot was kicked from the supergroup chat")}" }
+    assert !error.message.contains("kicked")
+    assert rejection_of(error) == .Some(BOT_KICKED) && rejection_fields(error) == [("noun", "supergroup")]
+}

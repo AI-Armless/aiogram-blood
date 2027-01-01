@@ -1,0 +1,60 @@
+namespace aiogram.testing
+
+test "a record of many is many stamps" {
+    let control = FloodControl.new()
+    control.record(1, "private", 3.0, 4)
+    assert (control.sent.get_cloned(1) ?? []) == [3.0, 3.0, 3.0, 3.0]
+}
+
+test "no limit forgets everything" {
+    let control = FloodControl.new(RateLimits { per_chat: .None, per_group: .None })
+    control.record(1, "private", 0.0)
+    assert control.retry_after(1, "private", 0.0) is .None
+    assert (control.sent.get_cloned(1) ?? [1.0]).is_empty()
+}
+
+test "old sends are forgotten" {
+    let control = FloodControl.new()
+    control.record(1, "private", 0.0)
+    control.record(1, "private", 5.0)
+    assert (control.sent.get_cloned(1) ?? []) == [5.0]
+}
+
+test "a clock that did not move waits the whole window" {
+    let now = 254.83787681536361
+    let control = FloodControl.new(RateLimits { per_chat: .None })
+    control.record(1, "supergroup", now, 20)
+    assert control.retry_after(1, "supergroup", now) == .Some(60)
+}
+
+test "float noise in the age does not add a second" {
+    let start = 126.13670881738115
+    let control = FloodControl.new(RateLimits { per_chat: .None, per_group: .Some(RateLimit { messages: 1, seconds: 10.0 }) })
+    control.record(1, "supergroup", start)
+    assert control.retry_after(1, "supergroup", start + 9.0) == .Some(1)
+}
+
+test "float noise in the age does not keep a forgotten send" {
+    let start = 233.593
+    let control = FloodControl.new(RateLimits { per_chat: .None })
+    control.record(1, "supergroup", start, 5)
+    control.record(1, "supergroup", start + 60.0, 5)
+    let kept = control.sent.get_cloned(1) ?? []
+    assert kept.len() == 5 && kept[0] == start + 60.0
+}
+
+test "groups have a limit of their own, a private chat doesn't" {
+    let control = FloodControl.new(RateLimits { per_chat: .None })
+    control.record(1, "private", 0.0, 25)
+    control.record(-1, "group", 0.0, 20)
+    assert control.retry_after(1, "private", 0.0) is .None
+    assert control.retry_after(-1, "group", 0.5) == .Some(60)
+    assert control.retry_after(-1, "group", 59.5) == .Some(1)
+    assert control.retry_after(-1, "group", 60.0) is .None
+    assert control.retry_after(-2, "group", 0.0) is .None
+}
+
+test "every limited method is a method that puts messages into a chat" {
+    for name in RATE_LIMITED_METHODS { assert type_named(class_name(name)) is .Some(_) }
+    for name in RATE_LIMITED_METHODS { assert name != "setChatTitle" }
+}
