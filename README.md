@@ -88,8 +88,8 @@ Package {
 ```sh
 blood check && blood test aiogram
 python -m venv venv && venv/bin/pip install "aiogram[redis,mongo,i18n,proxy]==3.34.0" pyyaml
-git clone --depth 1 --branch v3.34.0 https://github.com/aiogram/aiogram
-PYTHON=venv/bin/python EXAMPLES=aiogram/examples tools/verify.sh
+git clone --depth 1 --branch v3.34.0 https://github.com/aiogram/aiogram ../aiogram-python
+PYTHON=venv/bin/python EXAMPLES=../aiogram-python/examples tools/verify.sh
 ```
 
 `tools/verify.sh` собирает программы сверки, прогоняет одни и те же случайные данные через настоящий Python aiogram и через порт
