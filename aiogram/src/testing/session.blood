@@ -2,11 +2,13 @@
 ///
 /// ```blood
 /// let environment = Environment.new(blueprint.build()?)
-/// provide { Env.Of(move environment), Conditions.None, Session.Fake, Clock.OfWorld } {
+/// provide { std.sys.Clock.Test, Env.Of(move environment), Conditions.None, Session.Fake, Clock.OfWorld } {
 ///     bot.send_message(chat_id: .Some(.Id(alice)), text: "hi")?
 ///     Env.with { e => assert e.world.chats[0].messages.len() == 1 }
 /// }
 /// ```
+///
+/// Write the layers in this order: each uses the ones before it.
 ///
 /// Every call of a [[aiogram.Bot]] goes through `aiogram.client.Session`, so replacing that one
 /// service leaves shortcuts, request middlewares and error handling as they are in production.
@@ -35,6 +37,25 @@ pub layer Conditions.None: Conditions {
     fn passes(_name: str, _call: aiogram.client.Request) -> bool { false }
 }
 
+/// The bytes declared or uploaded for a file.
+priv fn content_of(file_id: str) -> Vec<u8> needs { Env } fails { aiogram.Error } {
+    let found: Option<Vec<u8>> = .None
+    Env.with { e => found = e.world.files.contents.get_cloned(file_id) }
+    match move found {
+        .Some(content) => content,
+        .None => fail raised("NoFileContentError", NoFileContentError.message(NoFileContentError { file_id: file_id.clone() }), ["LookupError", "Exception"]),
+    }
+}
+/// Gives `content` in chunks of at most `chunk_size` until `on_chunk` has had enough.
+priv fn feed(content: [u8], chunk_size: u64, on_chunk: ([u8]) -> bool) {
+    let at: u64 = 0
+    while at < content.len() {
+        let end = std.num.min(at + std.num.max(chunk_size, 1), content.len())
+        if !on_chunk(content[at..end]) { return }
+        at = end
+    }
+}
+
 /// Answers every request from the shared [[Environment]] and serves downloads from its files.
 pub layer Session.Fake: aiogram.client.Session needs { Env, Conditions, std.sys.Clock } {
     fn send(_bot: aiogram.Bot, request: aiogram.client.Request, _timeout: std.time.Duration) -> aiogram.client.RawResponse fails { aiogram.Error } {
@@ -53,17 +74,8 @@ pub layer Session.Fake: aiogram.client.Session needs { Env, Conditions, std.sys.
         // The URL ends with the path, and `getFile` gives the file id as the path.
         let parts = url.split("/")
         let file_id = parts[parts.len() - 1].clone()
-        let found: Option<Vec<u8>> = .None
-        Env.with { e => found = e.world.files.contents.get_cloned(file_id) }
-        let .Some(content) = found else {
-            fail raised("NoFileContentError", NoFileContentError.message(NoFileContentError { file_id }), ["LookupError", "Exception"])
-        }
-        let at: u64 = 0
-        while at < content.len() {
-            let end = std.num.min(at + std.num.max(chunk_size, 1), content.len())
-            if !on_chunk(content[at..end]) { return }
-            at = end
-        }
+        let content = content_of(file_id)?
+        feed(content, chunk_size, on_chunk)
     }
 }
 

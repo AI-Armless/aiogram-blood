@@ -1,0 +1,144 @@
+/// The way of a call through the environment: overrides, flood control, and how a refusal is told.
+namespace aiogram.testing
+
+/// What [[floods]] found: `"1"` for a wait of a second, a refusal's name, or `""`.
+priv fn flood_of(refused: str) -> str { if refused.starts_with("FLOOD(") { refused[6..refused.len() - 1].clone() } else { refused.clone() } }
+priv fn limited(limits: RateLimits = RateLimits {}) -> Option<RateLimits> { .Some(limits) }
+priv fn pair() -> Vec<aiogram.types.MediaUnion> { [.Photo(photo_media("a")), .Photo(photo_media("b"))] }
+
+test "sends into one chat are a second apart" {
+    let s = stage(EnvironmentOptions { rate_limits: limited() })?
+    say(mut s.e, s.alice, "one")?
+    // Every call that puts a message there counts, whatever it sends.
+    let refusals = [
+        refusal(mut s.e, text_to(s.alice))?, refusal(mut s.e, aiogram.methods.SendPhoto { chat_id: id(s.alice), photo: .Str("f") })?, refusal(mut s.e, poll_to(s.alice))?,
+        refusal(mut s.e, album(s.alice, pair()))?, refusal(mut s.e, copying(s.alice, s.alice, 1))?, refusal(mut s.e, forwarding(s.alice, s.alice, 1))?,
+    ]
+    for r in refusals { assert flood_of(r) == "1" }
+    assert count(s.e, s.alice)? == 1 && s.e.world.polls.is_empty() && s.e.calls.count<aiogram.methods.SendMessage>() == 2
+    // Chats are limited apart, and a second later the next goes through.
+    say(mut s.e, s.bob, "hi")?
+    pass(mut s.e, 1)?
+    say(mut s.e, s.alice, "two")?
+    assert count(s.e, s.alice)? == 2
+}
+
+test "the program's own clock moves the window too" {
+    let s = stage(EnvironmentOptions { rate_limits: limited() })?
+    let call = request_of(s.e, text_to(s.alice))?
+    let _ = s.e.handle_call(call, 100.0, { _, _ => false })?
+    assert (try s.e.handle_call(call, 100.5, { _, _ => false })) is .Err(.Api(_))
+    let _ = s.e.handle_call(call, 101.0, { _, _ => false })?
+    assert count(s.e, s.alice)? == 2
+}
+
+test "a group has twenty messages a minute, and an album is all its messages" {
+    let s = stage(EnvironmentOptions { rate_limits: limited(RateLimits { per_chat: .None }) })?
+    let ten: Vec<aiogram.types.MediaUnion> = [.Photo(photo_media("a")) for _ in 0..10]
+    run(mut s.e, album(s.forum, ten.clone()))?
+    // One that goes over is let through while there is room for any.
+    for i in 0..9 { run(mut s.e, aiogram.methods.SendMessage { message_thread_id: if i % 2 == 0 { .Some(s.thread) } else { .None }, ..text_to(s.forum) })? }
+    run(mut s.e, album(s.forum, ten.clone()))?
+    assert flood_of(refusal(mut s.e, text_to(s.forum))?) == "60" && flood_of(refusal(mut s.e, album(s.forum, move ten))?) == "60"
+    // A private chat has no such limit.
+    for _ in 0..25 { say(mut s.e, s.alice, "x")? }
+    pass(mut s.e, 59)?
+    assert flood_of(refusal(mut s.e, text_to(s.forum))?) == "1"
+    pass(mut s.e, 1)?
+    say(mut s.e, s.forum, "x")?
+    // A batch counts as all it moves.
+    let moved: Vec<i64> = [i.to_i64() + 3 for i in 0u64..10]
+    let batch = aiogram.methods.CopyMessages { chat_id: .Id(s.forum), from_chat_id: .Id(s.forum), message_ids: move moved }
+    run(mut s.e, batch.clone())?
+    run(mut s.e, batch.clone())?
+    assert flood_of(refusal(mut s.e, move batch)?) == "60"
+}
+
+test "what Telegram refuses by itself is refused so when flooded" {
+    let s = stage(EnvironmentOptions { rate_limits: limited() })?
+    // A refused send isn't counted.
+    let lost = aiogram.methods.SendMessage { message_thread_id: .Some(999), ..text_to(s.forum) }
+    assert refusal(mut s.e, lost.clone())? == "MESSAGE_THREAD_NOT_FOUND"
+    say(mut s.e, s.forum, "one")?
+    assert flood_of(refusal(mut s.e, text_to(s.forum))?) == "1" && refusal(mut s.e, move lost)? == "MESSAGE_THREAD_NOT_FOUND"
+    assert refusal(mut s.e, aiogram.methods.SendMessage { reply_parameters: replying(999), ..text_to(s.forum) })? == "MESSAGE_TO_BE_REPLIED_NOT_FOUND" && refusal(mut s.e, aiogram.methods.SendMediaGroup { reply_parameters: replying(999), ..album(s.forum, pair()) })? == "MESSAGE_TO_BE_REPLIED_NOT_FOUND"
+    let c = s.e.world.chat_at(s.forum)?
+    let m = s.e.world.member_at(c, s.e.world.bot_user.id)
+    s.e.world.chats[c].members[m].set_status("member")
+    s.e.world.chats[c].permissions = no_text()
+    assert refusal(mut s.e, text_to(s.forum))? == "NO_RIGHTS_TO_SEND(text messages)"
+}
+
+test "a flooded send uses nothing up" {
+    let s = stage(EnvironmentOptions { rate_limits: limited() })?
+    run(mut s.e, album(s.alice, pair()))?
+    pass(mut s.e, 60)?
+    let p = send_poll(mut s.e, poll_to(s.alice))?
+    let before = (s.e.world.last_query_id, s.e.world.polls.len(), s.e.world.chat(s.alice)?.last_message_id, s.e.world.files.last_number)
+    let refusals = [
+        refusal(mut s.e, poll_to(s.alice))?, refusal(mut s.e, album(s.alice, pair()))?, refusal(mut s.e, copying(s.alice, s.alice, p.0))?,
+        refusal(mut s.e, aiogram.methods.ForwardMessages { chat_id: .Id(s.alice), from_chat_id: .Id(s.alice), message_ids: [1, 2] })?, refusal(mut s.e, aiogram.methods.CopyMessages { chat_id: .Id(s.alice), from_chat_id: .Id(s.alice), message_ids: [1, 2] })?,
+    ]
+    for r in refusals { assert flood_of(r) == "1" }
+    assert (s.e.world.last_query_id, s.e.world.polls.len(), s.e.world.chat(s.alice)?.last_message_id, s.e.world.files.last_number) == before
+}
+
+test "without limits a burst goes through" {
+    let s = stage()?
+    for _ in 0..30 { say(mut s.e, s.forum, "x")? }
+    assert count(s.e, s.forum)? == 31
+}
+
+test "an override answers before the world and its limits" {
+    let s = stage(EnvironmentOptions { rate_limits: limited() })?
+    say(mut s.e, s.alice, "one")?
+    s.e.overrides.declare(on<aiogram.methods.SendMessage>().raises(.BadRequest, .Some("Bad Request: declared"), .Some(1)))
+    assert refusal(mut s.e, text_to(s.alice))? == "undeclared: Bad Request: declared" && flood_of(refusal(mut s.e, text_to(s.alice))?) == "1"
+    // A declared flood for one chat, once.
+    s.e.overrides.declare(on<aiogram.methods.SendMessage>().field("chat_id", s.bob)?.raises(.RetryAfter { retry_after: 5 }, .Some("Too Many Requests: retry after 5"), .Some(1)))
+    assert refusal(mut s.e, text_to(s.bob))? == "FLOOD(5)" && refusal(mut s.e, text_to(s.bob))? == ""
+    // It answers modeled methods, recorded ones and undeclared chats alike, and the log has it.
+    s.e.overrides.declare(on<aiogram.methods.GetChat>().raises(.NotFound, .Some("Not Found: nobody")))
+    s.e.overrides.declare(on<aiogram.methods.SetPassportDataErrors>().returns(false))
+    assert refusal(mut s.e, aiogram.methods.GetChat { chat_id: .Id(-5) })? == "undeclared: Not Found: nobody"
+    let told: bool = ask(mut s.e, aiogram.methods.SetPassportDataErrors { user_id: s.alice, errors: [] })?
+    assert !told && s.e.calls.count<aiogram.methods.GetChat>() == 1 && s.e.calls.count<aiogram.methods.SetPassportDataErrors>() == 1
+}
+
+test "a block stops what the world would have done" {
+    let s = stage()?
+    let sent = say(mut s.e, s.alice, "x")?
+    let handle = s.e.overrides.block_chat(s.alice)
+    let refusals = [refusal(mut s.e, text_to(s.alice))?, refusal(mut s.e, edit_text(s.alice, sent, "y"))?, refusal(mut s.e, pin(s.alice, sent))?, refusal(mut s.e, aiogram.methods.SendChatAction { chat_id: .Id(s.alice), action: "typing" })?]
+    for r in refusals { assert r == "BOT_BLOCKED" }
+    assert count(s.e, s.alice)? == 1 && refusal(mut s.e, text_to(s.bob))? == "" && refusal(mut s.e, aiogram.methods.DeleteMessage { chat_id: .Id(s.alice), message_id: sent })? == ""
+    s.e.overrides.cancel(handle)
+    assert refusal(mut s.e, text_to(s.alice))? == ""
+}
+
+/// The message a refused call fails with.
+priv fn told(mut e: Environment, chat: i64, message: i64) -> str fails { std.json.Bad } {
+    match (try e.handle_call(request_of(e, aiogram.methods.DeleteMessage { chat_id: .Id(chat), message_id: message })?, 0.0, { _, _ => false })) { .Err(error) => error.to_text(), .Ok(_) => "" }
+}
+
+test "descriptions can be garbled, so code can't lean on them" {
+    let plain = stage()?
+    assert told(mut plain.e, plain.alice, 999)?.contains("Bad Request: message to delete not found")
+    let s = stage(EnvironmentOptions { perturb_rejection_descriptions: true, rate_limits: limited() })?
+    let garbled = told(mut s.e, s.alice, 999)?
+    assert garbled.contains("Bad Request: ${rejections.PERTURBED_MARKER}") && !garbled.contains("not found") && refusal(mut s.e, aiogram.methods.DeleteMessage { chat_id: .Id(s.alice), message_id: 999 })? == "MESSAGE_TO_DELETE_NOT_FOUND"
+    // The fields and the wait stay readable.
+    say(mut s.e, s.alice, "one")?
+    assert flood_of(refusal(mut s.e, text_to(s.alice))?) == "1"
+    let kicked = place(status: .Some("kicked"))?
+    kicked.e.perturb_rejection_descriptions = true
+    assert refusal(mut kicked.e, text_to(kicked.chat))? == "BOT_KICKED(supergroup)"
+}
+
+test "a declared chat hint for a user with no private chat" {
+    let b = Blueprint.new()
+    let alice = b.add_user("Alice")?
+    let e = environment(mut b)?
+    // `env.user(alice)` would open it; the bot can't.
+    assert refusal(mut e, text_to(alice))?.contains("add_private_chat") && e.world.chats.is_empty()
+}
