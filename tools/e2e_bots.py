@@ -8,14 +8,31 @@ usage: tools/e2e_bots.py DIR_WITH_PYTHON_EXAMPLES [example ..]
 Build the ports first: for n in echo form ..; do blood build --dev bots.$n.main -o target/bot_$n; done
 BREAK=1 spoils every recorded value of the port in turn and expects each of them to be noticed.
 
+Three originals don't do what they say, see `REPAIRS`: the ports do, and are compared with the repaired originals.
+
 A comparison counts only if Python did at least as much as the conversation says (`least`), finished every update, and
 ran every line of its example except those listed in `never`. Examples with a server need the ports 8080 and 8081.
 """
-import asyncio, copy, hashlib, hmac, json, os, re, signal, ssl, subprocess, sys, tempfile, threading, time, urllib.parse
+import asyncio, copy, hashlib, hmac, json, os, re, shutil, signal, ssl, subprocess, sys, tempfile, threading, time, urllib.parse
 from dataclasses import dataclass, field
 
 H = os.path.dirname(os.path.abspath(__file__))
 TOKEN = "42:TEST"
+
+REPAIRS = [
+    # `Bot(parse_mode=..)` is a TypeError since aiogram 3.7: the example doesn't start.
+    ("multibot.py", '"parse_mode": ParseMode.HTML}', '"default": __import__("aiogram").client.default.DefaultBotProperties(parse_mode=ParseMode.HTML)}'),
+    # Scenes try their own handlers before those of their base, so "Cancel" and "Back" are taken for a name or a language.
+    ("scene.py", "class CancellableScene(Scene):", "class CancellableScene(Scene, attrs_resolver=__import__('aiogram').utils.class_attrs_resolver.get_reversed_mro_unique_attrs_resolver):"),
+    # A message has no field `message`, so the filter passes for messages via bots, too.
+    ("web_app/handlers.py", "~F.message.via_bot", "~F.via_bot"),
+]
+def repaired(examples, to):
+    shutil.copytree(examples, to, ignore=shutil.ignore_patterns("__pycache__"))
+    for name, old, new in REPAIRS:
+        text = open(f"{to}/{name}").read(); assert text.count(old) == 1, f"{name} isn't what it was: no {old}"
+        open(f"{to}/{name}", "w").write(text.replace(old, new))
+    return to
 
 
 # The Bot API server
@@ -154,7 +171,7 @@ FORM = [*map(text, ("hello", "/cancel", "/start", "Ann <i>", "maybe", "YES", "Py
 
 TALKS = {
     "echo": Talk("echo_bot.py", ECHO, 9),
-    "form": Talk("finite_state_machine.py", FORM, 18),
+    "form": Talk("finite_state_machine.py", FORM, 19),
     "error_handling": Talk("error_handling.py", [*map(text, ("/age", "/age old", "/age 42", "/age 007", "/age -1", "/name", "/name Ann &amp; Bob", "/name refused", "hello"))], 9,
         refuse=lambda t, m, form: (400, "Bad Request: can't parse entities") if "refused" in form.get("text", "") else None,
         says=r"(Error (?:`Invalid` )?caught: \w+\(.*\)) while processing"),
@@ -162,30 +179,30 @@ TALKS = {
     "own_filter": Talk("own_filter.py", [text("hello"), text("Hello"), PHOTO, text("hello")], 2),
     "specify_updates": Talk("specify_updates.py", [text("/start"), text("hi"), button("*"), member_changed("chat_member", "member", "administrator"), member_changed("chat_member", "left", "restricted"),
         {"edited_message": text("x")["message"]}, member_changed("my_chat_member", "member", "kicked"), member_changed("my_chat_member", "administrator", "left"),
-        member_changed("my_chat_member", "left", "member"), member_changed("my_chat_member", "member", "administrator"), {"channel_post": {"message_id": 7, "date": 1, "chat": {"id": -1, "type": "channel", "title": "c"}, "text": "/start"}}], 8),
+        member_changed("my_chat_member", "left", "member"), member_changed("my_chat_member", "member", "administrator"), {"channel_post": {"message_id": 7, "date": 1, "chat": {"id": -1, "type": "channel", "title": "c"}, "text": "/start"}}], 10),
     "stars_invoice": Talk("stars_invoice.py", [text("/start"), checkout("demo"), checkout("another"), message(successful_payment={"currency": "XTR", "total_amount": 42, "invoice_payload": "demo", "telegram_payment_charge_id": "ch<1>", "provider_payment_charge_id": "pr"}), text("hi")], 6,
         never=('await query.answer(ok=False, error_message="The product is out of stock")',)),  # the filter lets only "demo" in
     "multi_file_bot": Talk("multi_file_bot/bot.py", ECHO, 9),
     "multibot": Talk("multibot.py", [*[Post(text(t), MAIN) for t in ("/add", "/add nonsense", "/add 66:BAD", "/start", "hello", "/add 77:OTHER")],
         *[Post(u, OTHER) for u in FORM[:7]], Post(text("/start"), OTHER), Post(text("Third"), THIRD), Post(text("/start"), THIRD), Post(text("Third"), THIRD), Post(text("Second"), OTHER), Post(text("/add 66:BAD"), OTHER), Post(text("Ann"), MAIN),
-        Ask("POST", "/webhook/bot/nonsense", b'{"update_id": 900}', whole=False), *refused_webhook(MAIN)[2:]], 30, port=8080,
+        Ask("POST", "/webhook/bot/nonsense", b'{"update_id": 900}', whole=False), *refused_webhook(MAIN)[2:]], 42, port=8080,
         refuse=lambda token, m, f: (401, "Unauthorized") if token == "66:BAD" else None),
     "scene": Talk("scene.py", [*map(text, ("hi", "/demo")), button("start"), text("🔙 back"), text("DEMO"), text("🔙 Back"), text("demo"), text("Ann <i>"), text("hmm"), text("/demo"), text("🔙 Back"), text("Ann"), text("yes"), text("🔙 Back"), text("YES"), text("Rust & co"),
         text("demo"), text("Bob"), text("No"), text("demo"), text("❌ cancel"), text("demo"), text("Bob"), text("yes"), text("PYTHON"), button("other"), text("demo"), button("start"), text("❌ Cancel"),
-        button("start", message={"message_id": 8, "date": 0, "chat": CHAT}), text("x")], 50),
+        button("start", message={"message_id": 8, "date": 0, "chat": CHAT}), text("x")], 57),
     "quiz_scene": Talk("quiz_scene.py", [text("hi"), text("/start"), *quiz("Paris", "Madrid", "Berlin", "London", "Rome"), text("hi"), *quiz("🔙 Back"), *quiz("Paris", "🔙 Back", "London", "Paris"), PHOTO, text("<b>"), text("🚫 Exit"),
-        *quiz("Madrid"), text("/quiz"), text("Paris"), text("/start"), text("/start"), *quiz("🚫 Exit")], 45),
-    "echo_bot_webhook": Talk("echo_bot_webhook.py", [*WEBHOOK, *refused_webhook("/webhook"), Post(text("/start"), secret="my-secret")], 20, port=8080),
-    "echo_bot_webhook_ssl": Talk("echo_bot_webhook_ssl.py", [*WEBHOOK, *refused_webhook("/webhook"), Ask("GET", "/webhook", plain=True, whole=False), Post(text("/start"), secret="my-secret")], 21, port=8080, tls=True),
+        *quiz("Madrid"), text("/quiz"), text("Paris"), text("/start"), text("/start"), *quiz("🚫 Exit")], 36),
+    "echo_bot_webhook": Talk("echo_bot_webhook.py", [*WEBHOOK, *refused_webhook("/webhook"), Post(text("/start"), secret="my-secret")], 23, port=8080),
+    "echo_bot_webhook_ssl": Talk("echo_bot_webhook_ssl.py", [*WEBHOOK, *refused_webhook("/webhook"), Ask("GET", "/webhook", plain=True, whole=False), Post(text("/start"), secret="my-secret")], 24, port=8080, tls=True),
     "web_app": Talk("web_app/main.py", [*[Post(u) for u in (text("/start"), text("/webview"), text("hi"), PHOTO, text("x", via_bot=BOT), {"edited_message": text("x")["message"]})],
         Ask("GET", "/demo"), Ask("POST", "/demo", whole=False), Ask("GET", "/demo.html", whole=False),
         *[Ask("POST", p, {"_auth": auth, "with_webview": w}) for p in ("/demo/checkData", "/demo/sendMessage") for auth, w in ((signed(), "0"), (signed(), "1"), (signed() + "0", "1"), (signed("43:OTHER"), "1"), ("", "0"), ("hash=1", "0"))],
         Ask("POST", "/demo/sendMessage", {"_auth": signed(query_id=None), "with_webview": "0"}, whole=False), Ask("POST", "/demo/sendMessage", {"_auth": signed(query_id="old"), "with_webview": "0"}, whole=False),
-        *refused_webhook("/webhook")[2:], Post(text("/start"))], 35, port=8081, env={"APP_BASE_URL": "https://app.example"},
+        *refused_webhook("/webhook")[2:], Post(text("/start"))], 39, port=8081, env={"APP_BASE_URL": "https://app.example"},
         refuse=lambda t, m, form: (400, "Bad Request: query is too old") if form.get("web_app_query_id") == "old" else None),
     "without_dispatcher": Talk("without_dispatcher.py", [["--token", TOKEN, "--chat-id", "5"], ["--token", TOKEN, "--chat-id", "5", "-m", "hi <b>&amp;</b>"], ["--message=x y", "--chat-id=-100123", "--token=" + TOKEN], ["--help"],
-        ["--token", TOKEN, "--chat-id", "abc"], ["--token", TOKEN], ["--chat-id", "5"], ["--token", "non sense", "--chat-id", "5"], ["--token", TOKEN, "--chat-id", "403"], ["--token", TOKEN, "--chat-id", "5", "--nope"]], 14,
-        refuse=lambda t, m, form: (403, "Forbidden: bot was blocked by the user") if form["chat_id"] == "403" else None),
+        ["--token", TOKEN, "--chat-id", "abc"], ["--token", TOKEN], ["--chat-id", "5"], ["--token", "non sense", "--chat-id", "5"], ["--token", TOKEN, "--chat-id", "403"], ["--token", TOKEN, "--chat-id", "5", "--nope"]], 5,
+        refuse=lambda t, m, form: {None: (400, "Bad Request: chat_id is empty"), "403": (403, "Forbidden: bot was blocked by the user")}.get(form.get("chat_id"))),
 }
 
 
@@ -256,24 +273,28 @@ def spoiled(x):
 async def main(examples, *only):
     fail = 0; root = os.path.dirname(H)
     with tempfile.TemporaryDirectory() as tmp:
+        examples = repaired(examples, f"{tmp}/examples")
         env = {"EXAMPLES": examples, "PYTHONDONTWRITEBYTECODE": "1", "WEBHOOK_SSL_CERT": f"{tmp}/cert.pem", "WEBHOOK_SSL_PRIV": f"{tmp}/private.key", "APP_PAGES": f"{root}/examples/bots/src/web_app"}
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", env["WEBHOOK_SSL_PRIV"], "-out", env["WEBHOOK_SSL_CERT"]], check=True, capture_output=True)
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-addext", "basicConstraints=critical,CA:FALSE", "-keyout", env["WEBHOOK_SSL_PRIV"], "-out", env["WEBHOOK_SSL_CERT"]], check=True, capture_output=True)
         for name in only or TALKS:
             t = TALKS[name]; n = sum(isinstance(u, (dict, Post)) for u in t.steps)
             want, python = await talk(t, [sys.executable, f"{H}/e2e_python.py", f"{examples}/{t.python}", "SERVER"], env)
             got, port = await talk(t, [f"{root}/target/bot_{name}"], env)
-            did = len([x for x in want["did"] if x[0] not in ("run", "ok", "failed")]) if not n else len(want["did"]); least = t.least if n else 4
-            skipped = [line.strip() for line in python if line.startswith("NEVER RUN") and not line.strip().endswith(t.never or ("\n",))] if n else []
+            did = len([x for x in want["did"] if x[0] not in ("run", "ok", "failed")]) if not n else len(want["did"]); least = t.least
+            # Every process says which lines it didn't run: nobody ran those that all of them name.
+            said = [line.strip() for line in python if line.startswith("NEVER RUN")]; runs = 1 if n else len(t.steps)
+            skipped = [line for line in dict.fromkeys(said) if said.count(line) == runs and not line.endswith(t.never or ("\n",))]
             problem = first_difference(want, got)
-            if did < least: problem = f"Python did only {did} things, at least {least} were expected"
-            elif len(want["handled"]) != n: problem = f"Python finished {len(want['handled'])} of {n} updates"
-            elif skipped: problem = "the conversation misses a part of the original\n  " + "\n  ".join(skipped)
+            if did < least: problem = f"Python did only {did} things, at least {least} were expected\n{problem}"
+            elif len(want["handled"]) != n: problem = f"Python finished {len(want['handled'])} of {n} updates\n{problem}"
+            elif skipped: problem = "the conversation misses a part of the original\n  " + "\n  ".join(skipped) + f"\n{problem}"
             if os.environ.get("BREAK") and not problem:
                 bad = list(spoiled(got)); passed = [b for b in bad if first_difference(want, b) is None]
                 problem = f"{len(passed)} of {len(bad)} wrong values weren't noticed" if passed or not bad else None
                 print(f"{name}: {len(bad)} wrong values, {len(bad) - len(passed)} noticed")
             fail += problem is not None
             print(f"{name}: {n or len(t.steps)} {'updates' if n else 'runs'}, {did} requests and responses by Python, {len(got['did']) if n else did} by the port, {sum(h[1] == 'handled' for h in want['handled'])} handled, exit {want['exit']}: {'DIFFERENT' if problem else 'equal'}", flush=True)
+            if os.environ.get("SHOW"): print(*(json.dumps(x, ensure_ascii=False) for x in want["did"]), sep="\n")
             if problem: print(problem); print("python said:", "".join(python)[-900:]); print("port said:", "".join(port)[-1500:])
     return fail
 

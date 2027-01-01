@@ -5,9 +5,8 @@ pub fn router() -> aiogram.Router {
     let r = aiogram.Router.new("my_router")
     r.message.register("start", [aiogram.filters.command_start()])
     r.message.register("webview", [aiogram.filters.command("webview")])
-    // As in the original, this takes messages sent via the bot, too: a message has no field `message`. To leave them
-    // out, write `F.path("via_bot").not()`.
-    r.message.register("echo_all", [.Magic(aiogram.magic.F.path("message.via_bot").not())])
+    // All messages, except those that users send via bots.
+    r.message.register("echo_all", [.Magic(aiogram.magic.F.path("via_bot").not())])
     move r
 }
 

@@ -214,14 +214,14 @@ pub layer Routes.None: Routes {
     fn handle(mut _req: http.Request) -> http.Response { .status(404) }
 }
 /// [[Routes]] beside the routes of webhooks.
-priv layer App.WithRoutes: http.App needs { http.App, Routes } {
+layer App.WithRoutes: http.App needs { http.App, Routes } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         Routes.routes(mut b)?
     }
     fn handle(mut req: http.Request) -> http.Response { if req.route_id() < WEBHOOK_IDS { Routes.handle(mut req) } else { http.App.handle(mut req) } }
 }
-priv layer WorkerHandler.WithRoutes: http.WorkerHandler needs { http.WorkerHandler, Routes } {
+layer WorkerHandler.WithRoutes: http.WorkerHandler needs { http.WorkerHandler, Routes } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if meta.route_id < WEBHOOK_IDS { .Reply(Routes.handle(mut req)) } else { http.WorkerHandler.handle(meta, mut req, body) }
     }
@@ -306,7 +306,8 @@ pub fn Certificate.load(chain_path: str, key_path: str) -> Certificate needs { s
 /// [[serve]] together with your own pages, a layer of [[Routes]], and over HTTPS when there is a `certificate`
 /// (`web.run_app(app, ssl_context=..)`). Fails with an `SSLError` when the certificate is unusable.
 ///
-/// Give a certificate that you have signed yourself to `setWebhook` too. Only TLS 1.3 is spoken. For HTTPS provide a
+/// Give a certificate that you have signed yourself to `setWebhook` too, and make it without the rights of an authority:
+/// `openssl req -x509 -addext basicConstraints=critical,CA:FALSE ..`. Only TLS 1.3 is spoken. For HTTPS provide a
 /// layer of `tls.Tls`, such as `tls.awslc.Live`, and `tls.Disabled` otherwise; without pages provide [[Routes.None]].
 pub fn serve_app(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: ServeOptions = ServeOptions {}, certificate: Option<Certificate> = .None)
     needs {
@@ -333,7 +334,7 @@ pub fn serve_with(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: S
     provide { tls.Disabled, Routes.None } { serve_over(dp, handlers, options, .None, on_ready)? }
 }
 
-priv fn serve_over(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: ServeOptions, certificate: Option<Certificate>, on_ready: (http.ServerHandle) -> ())
+fn serve_over(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: ServeOptions, certificate: Option<Certificate>, on_ready: (http.ServerHandle) -> ())
     needs {
         aiogram.App, Routes, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, std.Log, std.tasks.Tasks, tls.Tls,
         std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Random,

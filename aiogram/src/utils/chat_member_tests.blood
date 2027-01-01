@@ -19,3 +19,9 @@ test "a restricted user who left still has a member's type" {
     assert aiogram.utils.chat_member.is_chat_member(here) && !aiogram.utils.chat_member.is_chat_member(gone)
     assert aiogram.utils.chat_member.is_member_type(here) && aiogram.utils.chat_member.is_member_type(gone)
 }
+test "what every member has" {
+    for (m, status) in [
+        (member("creator", ",\"is_anonymous\":true")?, "creator"), (member("administrator", ADMIN)?, "administrator"), (member("member")?, "member"),
+        (member("restricted", "$LIMITS,\"is_member\":true")?, "restricted"), (member("left")?, "left"), (member("kicked", ",\"until_date\":0")?, "kicked"),
+    ] { assert m.status() == status && m.user().id == 42 }
+}

@@ -13,7 +13,7 @@ def run(path, base, *args):
     sessions.BaseSession.__init__.__defaults__ = (TelegramAPIServer.from_base(base), *sessions.BaseSession.__init__.__defaults__[1:])
     logging.basicConfig(level=logging.INFO)
     name = os.path.relpath(path, os.environ["EXAMPLES"])
-    ran = trace_lines(os.environ["EXAMPLES"])
+    ran = trace_lines(os.path.dirname(path) if "/" in name else path)
     sys.path.insert(0, os.path.dirname(path)); sys.argv = [path, *args]
     spec = importlib.util.spec_from_file_location("example", path); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
     main = getattr(m, "main", None)
@@ -21,10 +21,6 @@ def run(path, base, *args):
         async def main():
             dp = Dispatcher(); dp.include_router(m.router)
             await dp.start_polling(Bot(os.environ["BOT_TOKEN"], default=DefaultBotProperties(parse_mode="HTML")))
-    if name == "multibot.py":
-        # `Bot(parse_mode=..)` is a TypeError since aiogram 3.7, so the original doesn't even start: pass what it means.
-        init = Bot.__init__
-        Bot.__init__ = lambda self, token, session=None, default=None, parse_mode=None: init(self, token, session, default or DefaultBotProperties(parse_mode=parse_mode))
     if name == "echo_bot_webhook_ssl.py": m.WEBHOOK_SSL_CERT, m.WEBHOOK_SSL_PRIV = os.environ["WEBHOOK_SSL_CERT"], os.environ["WEBHOOK_SSL_PRIV"]
     try:
         result = main()
@@ -36,7 +32,7 @@ def run(path, base, *args):
 
 
 def trace_lines(top):
-    """Records the lines that run in files below `top`."""
+    """Records the lines that run in this file, or in files below this directory."""
     ran = set()
     def local(frame, event, _):
         ran.add((frame.f_code.co_filename, frame.f_lineno)); return local

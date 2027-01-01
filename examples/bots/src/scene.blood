@@ -11,7 +11,9 @@ fn text_is(word: str) -> aiogram.Filter { .Magic(aiogram.magic.F.path("text").ca
 
 /// Handles the cancel and back buttons: a base for scenes that have them.
 fn cancellable() -> aiogram.fsm.Scene {
-    let s = aiogram.fsm.Scene.new("CancellableScene")
+    // Handlers of the base go first. By default they are the last, and a scene that takes any text would take
+    // "Cancel", too: that is why the buttons of the original don't work.
+    let s = aiogram.fsm.Scene.new("CancellableScene", attrs_resolver: .Some(.ReversedMroUnique))
     s.on("message", "cancel", [text_is(CANCEL)], after: .Some(.Exit))
     s.on("message", "back", [text_is(BACK)], after: .Some(.Back))
     move s
