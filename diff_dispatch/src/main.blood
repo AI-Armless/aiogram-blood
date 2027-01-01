@@ -53,6 +53,9 @@ pub struct Case {
     /// The update as text, invalid ones included.
     pub update: str = "",
     pub skip_events: Vec<str> = [],
+    /// What an IP filter allows, and what is asked.
+    pub allow: Vec<str> = [],
+    pub ask: Vec<str> = [],
 }
 
 // What a step sees
@@ -280,6 +283,11 @@ priv fn run_case(c: Case, bot: aiogram.Bot) -> Vec<str> needs { std.sys.Clock } 
                 note(user)
                 note(chat)
                 note(match dp.fsm.resolve_event_context(bot.id(), event) { .Some(s) => key_text(s.key), .None => "None" })
+            },
+            "ip" => {
+                let f = aiogram.webhook.IPFilter.telegram()
+                for ip in c.allow { note("allow ${(try f.allow(ip)).is_ok()}") }
+                for ip in c.ask { note("check ${match (try f.check(ip)) { .Ok(yes) => "$yes", .Err(_) => "error" }}") }
             },
             _ => note(std.text.join(dp.router.resolve_used_update_types(c.skip_events), " ")),
         }

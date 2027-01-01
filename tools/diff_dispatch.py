@@ -19,6 +19,7 @@ from aiogram.fsm.storage.base import BaseEventIsolation, BaseStorage
 from aiogram.fsm.strategy import FSMStrategy
 from aiogram.methods import SendMessage, TelegramMethod
 from aiogram.types import ErrorEvent, Update
+from aiogram.webhook.security import IPFilter
 
 H = os.path.dirname(os.path.abspath(__file__))
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 1000
@@ -215,6 +216,14 @@ async def run_python(c, bot):
         for o in (e.user, e.chat): note("None" if o is None else js(json.loads(json.dumps(o.model_dump(by_alias=True, warnings=False, exclude_none=True), default=lambda d: round(d.timestamp())))))
         state = dp.fsm.resolve_event_context(bot, {"event_context": e})
         note(key_text(state.key) if state else "None")
+    elif op == "ip":
+        f = IPFilter.default()
+        for ip in c["allow"]:
+            try: f.allow_ip(ip); note("allow true")
+            except ValueError: note("allow false")
+        for ip in c["ask"]:
+            try: note(f"check {str(f.check(ip)).lower()}")
+            except ValueError: note("check error")
     else:
         note(" ".join(dp.resolve_used_update_types(set(c["skip_events"]))))
     return list(LOG)
@@ -299,13 +308,33 @@ def broken_update():
     return u
 
 
+def address(near=None):
+    if near and R.random() < .6: n = (near + R.choice([-2, -1, 0, 1, 2, 255, 256, 4095, 4096])) % 2**32
+    else: n = R.choice([R.randrange(2**32), 0, 2**32 - 1, 2507710464 + R.choice([0, 1, 4094, 4095, 4096]), 1533805568 + R.choice([0, 1, 1022, 1023, 1024])])
+    s = ".".join(str(n >> k & 255) for k in (24, 16, 8, 0))
+    if R.random() < .12: s = R.choice([s + ".1", s[:-1], "0" + s, s + " ", "", "x", s.replace(".", ",", 1), s.replace(".", ".0", 1), "256" + s[s.index("."):], "::1", "\u0661" + s, s + "/", "1" * 12])
+    return n, s
+
+
+def network():
+    n, s = address(); bits = R.choice([0, 8, 20, 24, 29, 30, 31, 32, R.randrange(20, 33)])
+    if bits < 20 and R.random() < .9: bits = 24  # Python lists every host
+    if R.random() < .8: s = ".".join(str((n >> (32 - bits) << (32 - bits)) >> k & 255) for k in (24, 16, 8, 0))
+    mask = R.choice([str(bits)] * 4 + [".".join(str((2**32 - 2**(32 - bits)) >> k & 255) for k in (24, 16, 8, 0)), ".".join(str((2**(32 - bits) - 1) >> k & 255) for k in (24, 16, 8, 0)), "33", "", "x", "255.0.255.0", "0" + str(bits), " 24", "-1"])
+    return n, f"{s}/{mask}" if mask not in ("0", "00", "0.0.0.0", "255.255.255.255") else f"{s}/32"
+
+
 def make_case():
-    op = R.choices(["feed", "feed_raw", "startup", "shutdown", "context", "types"], [12, 5, .7, .7, 3, .4])[0]
+    op = R.choices(["feed", "feed_raw", "startup", "shutdown", "context", "types", "ip"], [12, 5, .7, .7, 3, .4, 2])[0]
     m = Maker(R.choice([.6, 1, 2, 5]))
     c = {"op": op, "strategy": R.choice([s.name for s in FSMStrategy]), "key_on_sender_chat": R.random() < .5, "disable_fsm": R.random() < .15,
          "data": m.data(.6), "kwargs": m.data(.4), "storage": {"do": "raise" if R.random() < .04 else "", **({"raw_state": "A:x"} if R.random() < .5 else {})},
          "isolation": {"do": "raise" if R.random() < .04 else ""}, "skip_events": R.sample(["message", "poll", "error", "x"], R.randrange(0, 3)), "update_observer": {}, "router": {"name": "r0"}}
-    if op == "context":
+    if op == "ip":
+        allowed = [R.choice([address, network])() for _ in range(R.randrange(0, 4))]
+        c["allow"] = [s for _, s in allowed]; c["ask"] = [address(R.choice(allowed)[0] if allowed else None)[1] for _ in range(8)]
+        u = {"update_id": 1}
+    elif op == "context":
         fields = OBJ["TY"]["Update"]["fields"][1:]
         u = {"update_id": 1}
         for f in R.sample(fields, R.choice([1, 1, 1, 2, 0])): u[f["wire"]] = OBJ["val"](f["t"], 0, R.choice([.3, .6, 1]))
