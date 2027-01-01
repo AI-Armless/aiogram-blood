@@ -195,3 +195,15 @@ test "reading, and deleting a document nothing is left of" {
         }
     }
 }
+
+test "an election is known by all three answers of mongod" {
+    // Seen on a real server: a write in the moment of the change fails inside of an answer with `ok: 1`.
+    for answer in [
+        r#"{"ok":0,"code":10107,"errmsg":"not primary"}"#, r#"{"ok":1,"n":0,"writeErrors":[{"index":0,"code":10107,"errmsg":"Not primary while writing"}]}"#,
+        r#"{"ok":1,"n":1,"writeConcernError":{"code":11602,"errmsg":"operation was interrupted"}}"#,
+    ] { assert aiogram.fsm.mongo.left_office(fields(answer)?) }
+    for answer in [
+        r#"{"ok":1,"n":1}"#, r#"{"ok":0,"code":11000,"errmsg":"E11000"}"#, r#"{"ok":1,"writeErrors":[{"index":0,"code":11000}]}"#,
+        r#"{"ok":1,"writeErrors":[]}"#, r#"{"ok":1,"writeConcernError":{"code":64,"errmsg":"waiting for replication timed out"}}"#,
+    ] { assert !aiogram.fsm.mongo.left_office(fields(answer)?) }
+}

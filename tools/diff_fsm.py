@@ -438,7 +438,7 @@ async def mongo_cases():
 
 async def mongo_connections():
     """Logins, lost connections and elections. Python is asked too where it can be."""
-    sys.path.insert(0, H); from fake_mongo import FakeMongo, Failure
+    sys.path.insert(0, H); from fake_mongo import FakeMongo, Failure, Partial
     from aiogram.fsm.storage.pymongo import PyMongoStorage
     from urllib.parse import quote_plus
     k = storage_key("default"); wrong = []; n = 0
@@ -481,9 +481,12 @@ async def mongo_connections():
         if next(iter(cmd)) in ("find", "update"):
             count[0] += 1
             if count[0] == 2: primary[0] = names[0]
-            if count[0] >= 2: raise Failure(10107, "NotWritablePrimary", "not primary")
+            if count[0] >= 2: raise said
         return orig_b(cmd, state)
-    b.run = elected; a.log.clear(); g = port(f"mongodb://{','.join(names)}/?replicaSet=rs", steps); check("follows an election", g == f"ok{SEP}state None{SEP}{good}" and len(a.log) == 3, g, len(a.log))
+    # A real mongod reports it of the command, of the write or of the wait for the others.
+    for said, at in ((Failure(10107, "NotWritablePrimary", "not primary"), 2), (Partial(writeErrors=[dict(index=0, code=10107, errmsg="Not primary while writing")]), 1), (Partial(writeConcernError=dict(code=11602, errmsg="stepped down")), 1)):
+        primary[0] = names[1]; count[0] = 2 - at; a.data.clear(); b.data.clear(); b.run = elected; a.log.clear(); g = port(f"mongodb://{','.join(names)}/?replicaSet=rs", steps)
+        check("follows an election", g == (f"ok{SEP}state None{SEP}{good}" if at == 2 else f"{good}{SEP}{good}") and len(a.log) == 5 - at, str(said.doc), g, len(a.log))
     f = FakeMongo(hello={"maxWireVersion": 5}).start(); g = port(f"mongodb://127.0.0.1:{f.port}/?serverSelectionTimeoutMS=50", once); check("an old server", "the server is too old" in g, g)
     results["mongo connections"] = (n, len(wrong)); print(f"mongo connections against the fake server: {n} checks, {len(wrong)} failed")
     for w in wrong[:5]: print("  ", *w, sep="\n     ")

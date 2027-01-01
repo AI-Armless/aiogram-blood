@@ -72,16 +72,11 @@ pub fn Client.command(c: Client, db: str, move command: Vec<Field>, sequence: Op
         match move answer {
             .Ok(reply) => {
                 std.sync.Shared.with_mutex(c.state) { mut s => s.idle.push_linear(move conn) }
-                match refusal(reply) {
-                    .None => return move reply,
-                    .Some(.Raised { class, .. }) if class == "NotPrimaryError" && elections == 0 => {
-                        // Another server has been elected.
-                        elections += 1
-                        std.sync.Shared.with_mutex(c.state) { mut s => s.primary = .None }
-                        c.disconnect()
-                    },
-                    .Some(e) => fail e.clone(),
-                }
+                if elections == 0 && left_office(reply) {
+                    elections += 1
+                    std.sync.Shared.with_mutex(c.state) { mut s => s.primary = .None }
+                    c.disconnect()
+                } else if refusal(reply) is .Some(e) { fail e } else { return move reply }
             },
             .Err(e) => {
                 close_conn(move conn)
@@ -143,15 +138,22 @@ priv fn number(b: Option<view Bson>) -> i64 {
 }
 priv fn words(b: Option<view Bson>) -> str { match b { .Some(.Str(s)) => s.clone(), _ => "" } }
 
+/// Whether the server says that it isn't the primary, or is no longer: of the whole command, of its write, or of the wait for
+/// other members. mongod uses all three during an election.
+pub fn left_office(reply: [Field]) -> bool {
+    if number(get(reply, "ok")) != 1 { return is_election(reply) }
+    if get(reply, "writeErrors") is .Some(.Array(all)) && all.len() > 0 && all[all.len() - 1] is .Doc(last) && is_election(last) { return true }
+    get(reply, "writeConcernError") is .Some(.Doc(e)) && is_election(e)
+}
+priv fn is_election(e: [Field]) -> bool { number(get(e, "code")) is 10107 | 13435 | 13436 | 11600 | 11602 | 189 | 91 | 10058 }
 /// The error in an answer, under the name of pymongo's exception.
 priv fn refusal(reply: [Field]) -> Option<aiogram.Error> {
     if number(get(reply, "ok")) != 1 {
-        let name = match number(get(reply, "code")) {
+        let name = if is_election(reply) { "NotPrimaryError" } else { match number(get(reply, "code")) {
             11000 | 11001 | 12582 => "DuplicateKeyError",
-            10107 | 13435 | 13436 | 11600 | 11602 | 189 | 91 | 10058 => "NotPrimaryError",
             50 => "ExecutionTimeout",
             _ => "OperationFailure",
-        }
+        } }
         return .Some(server_error(reply, name))
     }
     if get(reply, "writeErrors") is .Some(.Array(all)) && all.len() > 0 && all[all.len() - 1] is .Doc(last) {

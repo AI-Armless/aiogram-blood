@@ -399,9 +399,10 @@ Checked against Python 3.34.0:
 - `tools/diff_fsm.py [cases] [seed]`: key builder, strategies, `json.dumps`, groups of states, URLs, BSON, random storage programs (memory,
   Redis, MongoDB), Redis locks. Redis is a **real server** (7.0.15, also over TLS): answers, stored bytes, and for locks the commands sent.
 - `tools/diff_scene.py [programs] [seed]`: random scene classes and programs through Python's `Dispatcher` and the port.
-- MongoDB was **never checked against a real mongod**: none could be installed here. Requests are compared byte for byte with those of
-  pymongo 4.19.0 and motor 3.7.1, and logins, lost connections, elections and TLS are checked, on `tools/fake_mongo.py`, a server written for this.
-  Run it against a real one before you rely on it.
+- MongoDB: `tools/diff_mongo.py` uses a **real server** (mongod 8.0.16): random programs through Python and the port (answers and stored documents
+  are equal), logins, TLS, and a replica set whose primary steps down or is killed while the port writes (12000 steps each, none lost).
+  `tools/diff_fsm.py` also compares the requests byte for byte with those of pymongo 4.19.0 and motor 3.7.1 on `tools/fake_mongo.py`. Older versions of
+  MongoDB, sharding and hosted services such as Atlas weren't tried.
 
 Differences:
 - Data is JSON (`std.json.Value`), so `Storage.Memory` can't keep arbitrary objects, `DataNotDictLikeError` can't happen, and values are copied
