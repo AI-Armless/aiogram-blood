@@ -4,6 +4,13 @@ One section per module: what maps to what, and every difference that is known.
 
 The reference is the released package 3.34.0. Changes made in the Python repository after the tag `v3.34.0` aren't here.
 
+## Errors that end the program
+In Python an `IndexError`, a `UnicodeDecodeError` or a division by zero in a handler is an exception: aiogram logs it, and polling goes on. In Blood an index
+out of a list, a cut inside of a letter of several bytes, an integer overflow and a division by zero are traps: **they end the whole process** (exit code 101),
+and no middleware or error handler sees them. So let a supervisor (systemd, Docker, Kubernetes) restart the bot, and use the forms that can fail (`get`, `std.num.parse_*`,
+`floor_char_boundary`) for what users send. `tools/fuzz.py` and `tools/fuzz_webhook.py` look for inputs from outside that make the library itself trap. What they
+still find is in the testing toolkit only, with numbers near 2^63.
+
 ## types, methods, enums, client.bot (generated)
 - All 428 types, 194 methods, 38 unions, 38 enums and 189 shortcuts are generated from the live Python models.
 - Checked against Python by `tools/diff_api.py` (random objects: decode + encode of types, form fields of methods).

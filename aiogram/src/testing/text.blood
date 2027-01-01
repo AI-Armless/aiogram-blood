@@ -74,11 +74,11 @@ priv fn drop_at<T>(mut items: Vec<T>, i: u64) {
 
 /// The class a method's request has in Python: `SendMessage` for `sendMessage`.
 pub fn class_name(api_method: str) -> str {
-    if api_method.is_empty() { return "" }
+    if api_method.is_empty() || api_method.byte(0) >= 128 { return api_method.clone() }
     "${std.text.ascii_upper_str(api_method[0..1].clone())}${api_method[1..].clone()}"
 }
 /// The Bot API name of a method's class: `sendMessage` for `SendMessage`.
 pub fn api_name(class: str) -> str {
-    if class.is_empty() { return "" }
+    if class.is_empty() || class.byte(0) >= 128 { return class.clone() }
     "${std.text.ascii_lower_str(class[0..1].clone())}${class[1..].clone()}"
 }

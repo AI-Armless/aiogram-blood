@@ -113,3 +113,10 @@ test "the filter reads and checks the data" {
         assert !aiogram.filters.callback_data<MyCallback>().check(mut ctx)?
     }
 }
+
+test "a uuid of letters of several bytes is refused, not cut in the middle of one" {
+    // Anyone can send such callback data. 32 bytes, where offset 8 is inside of a letter.
+    for text in ["aыыыыыыыыыыыыыыыb", "ыыыыыыыыыыыыыыыы", "{aыыыыыыыыыыыыыыыыыb}"] {
+        assert (try aiogram.filters.CallbackField.decode<std.Uuid>(text)) is .Err(_)
+    }
+}
