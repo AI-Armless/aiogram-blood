@@ -109,7 +109,7 @@ priv fn produce(out: str, name: str, ctx: aiogram.Context) -> aiogram.Outcome ne
         "rejected" => .Rejected,
         "skip" => .Skip,
         "cancel" => .Cancel,
-        _ => { fail .Misuse { message: "boom $name" } },
+        _ => { fail .Raised { class: "RuntimeError", message: "boom $name" } },
     }
 }
 priv fn change(a: Act, mut ctx: aiogram.Context) {
@@ -140,7 +140,7 @@ layer App.Tree(move c: Case): aiogram.App needs { std.Log, std.sys.Clock } {
         note("filter $name ${seen(ctx)}")
         let a = act_of(c, name)
         match a.r#do {
-            "raise" => { fail .Misuse { message: "boom $name" } },
+            "raise" => { fail .Raised { class: "RuntimeError", message: "boom $name" } },
             "fail" => { change(a, mut ctx); false },
             "has" => ctx.data.contains(a.key),
             "raw_state" => ctx.raw_state is .Some(s) && s == a.key,
@@ -178,7 +178,7 @@ layer App.Tree(move c: Case): aiogram.App needs { std.Log, std.sys.Clock } {
 
 priv fn lifecycle(c: Case, name: str, mut ctx: aiogram.LifecycleContext) needs { std.Log } fails { aiogram.Error } {
     note("callback $name [${sorted_json(ctx.data)}] router=${ctx.router} bot=${ctx.bot.id()} bots=${ctx.bots.len()}")
-    if act_of(c, name).out == "boom" { fail .Misuse { message: "boom $name" } }
+    if act_of(c, name).out == "boom" { fail .Raised { class: "RuntimeError", message: "boom $name" } }
     ctx.data.insert("leak", .Bool(true))
 }
 
@@ -225,7 +225,7 @@ layer Storage.Logged(move c: Case): aiogram.fsm.Storage needs { std.Log } {
     fn set_state(_key: aiogram.fsm.StorageKey, _state: Option<str>) {}
     fn get_state(key: aiogram.fsm.StorageKey) -> Option<str> fails { aiogram.Error } {
         note("get_state ${key_text(key)}")
-        if c.storage.r#do == "raise" { fail .Misuse { message: "boom storage" } }
+        if c.storage.r#do == "raise" { fail .Raised { class: "RuntimeError", message: "boom storage" } }
         c.storage.raw_state.clone()
     }
     fn set_data(_key: aiogram.fsm.StorageKey, _data: Map<str, std.json.Value>) {}
@@ -236,7 +236,7 @@ layer Storage.Logged(move c: Case): aiogram.fsm.Storage needs { std.Log } {
 layer EventIsolation.Logged(move c: Case): aiogram.fsm.EventIsolation needs { std.Log } {
     fn lock(key: aiogram.fsm.StorageKey, mut ctx: aiogram.Context, body: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome fails { aiogram.Error } {
         note("lock ${key_text(key)}")
-        if c.isolation.r#do == "raise" { fail .Misuse { message: "boom isolation" } }
+        if c.isolation.r#do == "raise" { fail .Raised { class: "RuntimeError", message: "boom isolation" } }
         let result = body(mut ctx)
         note("unlock ${key_text(key)}")
         move result

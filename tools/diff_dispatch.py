@@ -5,7 +5,7 @@ handler, state, event context, exception). The logs, with the framework's own re
 the result must be equal.
 
     python tools/diff_dispatch.py [CASES] [SEED]        HOST: diff_dispatch/target or $DIFF_DISPATCH
-    BREAK=1: change one act for the port only, to see the test fail
+    BREAK=1: for the port only, every handler that skips returns UNHANDLED instead, to see the test fail
 """
 import asyncio, collections, copy, json, logging, os, random, re, subprocess, sys, warnings
 from contextlib import asynccontextmanager
@@ -405,9 +405,7 @@ async def main():
     if os.environ.get("BREAK"):
         for c in sent:
             for a in c["acts"].values():
-                if a.get("out") == "skip": a["out"] = "unhandled"; break
-            else: continue
-            break
+                if a.get("out") == "skip": a["out"] = "unhandled"
     got = ask_port(sent)
     bad = [i for i in range(N) if i >= len(got) or not equal(want[i], got[i])]
     ops = collections.Counter(c["op"] for c in cases); results = collections.Counter(re.sub(r"\d+", "", w[-1].split(" \"")[0]) for c, w in zip(cases, want) if c["op"].startswith("feed"))
