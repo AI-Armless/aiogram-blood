@@ -22,8 +22,8 @@ One section per module: what maps to what, and every difference. Filled in by wh
 - `BaseSession(json_loads, json_dumps)` has no counterpart: the JSON codec is fixed. `limit` is `ClientReactorConfig.max_conns_per_host`.
 - `TelegramNetworkError.original` is the text of the error, without the token. Error class names of aiohttp appear only in `ClientResponseError`.
 - Proxy credentials are sent as UTF-8 (Python: Latin-1), which differs only for non-ASCII logins.
-- `Bot.me()` can't cache by itself because a `Bot` is an immutable value: `Bot.connected` makes the one `getMe` and keeps it. Polling does this. A webhook
-  doesn't: every command that mentions a bot (`/start@my_bot`) asks `getMe` again, unless the `RequestHandler` gets `bot.connected()?`; with tokens in paths always.
+- `Bot.me()` can't cache by itself because a `Bot` is an immutable value: `Bot.connected` makes the one `getMe` and keeps it. Polling does this at the start, a
+  webhook at the first command that mentions the bot. A handler that calls `ctx.bot.me()` itself asks each time under a webhook, unless it passes `bot.connected()?` to `RequestHandler`.
 - `async with Bot(...)`, `Bot.context()`, `auto_close`: connections belong to the layer and are closed when its `provide` block ends.
 
 ## Hand-written methods of the types (`types/extras.blood`)

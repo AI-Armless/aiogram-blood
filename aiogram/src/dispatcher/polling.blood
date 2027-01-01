@@ -332,7 +332,7 @@ priv fn Dispatcher.process(dp: Dispatcher, bot: Bot, text: str, data: Map<str, s
 {
     let .Some((update, raw)) = validate_update(dp, bot, text, data) else { return }
     let id = update.update_id
-    let (outcome, asked) = run_update(dp, bot, move update, move raw, data, .Running)
+    let (outcome, asked, _) = run_update(dp, bot, move update, move raw, data, .Running)
     log_failure(outcome, id, bot)
     if outcome is .Reply(request) {
         silent_call_request(bot, request) catch { e => log_failure(.Failed(e), id, bot) }
