@@ -7,6 +7,7 @@ priv fn message(text: str) -> aiogram.magic.Py {
     aiogram.magic.Py.from_object("Message", json("{\"message_id\":1,\"date\":1700000000,\"chat\":{\"id\":-1001234567890,\"type\":\"supergroup\",\"title\":\"T\"},\"from\":{\"id\":42,\"is_bot\":false,\"first_name\":\"Ann\",\"last_name\":\"Lee\"},\"text\":\"$text\"}")) ?? .None
 }
 priv fn at(m: aiogram.magic.Py, path: str) -> str fails { aiogram.Error } { shown(aiogram.magic.F.path(path).resolve_value(m)?) }
+priv fn root(text: str) -> aiogram.magic.Py { aiogram.magic.Py.from_json(json("{\"text\":\"$text\"}")) }
 priv fn shown(p: aiogram.magic.Py) -> str { std.json.encode(p.to_json()) }
 
 test "as_ keeps a match" {
@@ -23,9 +24,9 @@ test "as_ takes zero and false, but not an empty collection" {
     assert shown(same.resolve(json("{\"text\":\"secret\"}"))?) == "{\"value\":true}"
 }
 test "a function can turn false into none" {
-    let f = aiogram.magic.F.path("text").eq("secret").func({ v => if v.as_bool() == .Some(false) { .Null } else { v.clone() } }).as_("value")
-    assert f.resolve(json("{\"text\":\"test\"}"))? is .None
-    assert shown(f.resolve(json("{\"text\":\"secret\"}"))?) == "{\"value\":true}"
+    let f = aiogram.magic.F.path("text").eq("secret").func("drop false").as_("value")
+    assert f.resolve_with(root("test"), { _, v => .Ok(if v.as_bool() == .Some(false) { .Null } else { v.clone() }) })? is .None
+    assert shown(f.resolve_with(root("secret"), { _, v => .Ok(if v.as_bool() == .Some(false) { .Null } else { v.clone() }) })?) == "{\"value\":true}"
 }
 
 test "names and types are those of Python" {
@@ -95,12 +96,12 @@ const UPDATE: str = "{\"update_id\":1,\"message\":{\"message_id\":1,\"date\":1,\
 test "named functions run in the program's layer" {
     provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Magic } {
         let ctx = context(UPDATE, "message")?
-        assert aiogram.Filter.check(.Magic(aiogram.magic.F.path("text").func_named("double").as_("twice")), mut ctx)?
+        assert aiogram.Filter.check(.Magic(aiogram.magic.F.path("text").func("double").as_("twice")), mut ctx)?
         assert ctx.get<str>("twice") == .Some("abab")
-        assert !aiogram.Filter.check(.Magic(aiogram.magic.F.path("text").func_named("picky")), mut ctx)?
-        assert (try aiogram.Filter.check(.Magic(aiogram.magic.F.path("text").func_named("other")), mut ctx)) is .Err(.Misuse { message }) && message == "boom"
+        assert !aiogram.Filter.check(.Magic(aiogram.magic.F.path("text").func("picky")), mut ctx)?
+        assert (try aiogram.Filter.check(.Magic(aiogram.magic.F.path("text").func("other")), mut ctx)) is .Err(.Misuse { message }) && message == "boom"
     }
-    assert (try aiogram.magic.F.new().func_named("double").resolve(json("1"))) is .Err(.Misuse { .. })
+    assert (try aiogram.magic.F.new().func("double").resolve(json("1"))) is .Err(.Misuse { .. })
 }
 test "a dictionary result goes into the data" {
     provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Magic } {
@@ -140,3 +141,6 @@ test "error handlers see the update and the exception" {
         assert aiogram.Filter.check(.Magic(aiogram.magic.F.path("exception").cast(.Str).contains("slow down")), mut ctx)?
     }
 }
+
+priv fn assert_shareable<T: std.Shareable>() -> bool { true }
+test "filters can be shared between tasks" { assert assert_shareable<aiogram.Filter>() && assert_shareable<aiogram.Router>() }

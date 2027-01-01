@@ -19,6 +19,9 @@ pub fn derive_callback_data(s: std.meta.Schema) -> std.meta.DerivePlan fails { s
     let part = std.meta.declared_use(s, "aiogram.filters.callback_part")?
     let required = std.meta.declared_use(s, "aiogram.filters.required_part")?
     let with_default = std.meta.declared_use(s, "aiogram.filters.default_part")?
+    let describe = std.meta.declared_use(s, "aiogram.filters.field_spec")?
+    let sample = std.meta.declared_use(s, "aiogram.filters.sample_of")?
+    let spec = std.meta.declared_use(s, "aiogram.filters.CallbackSpec")?
     let b = std.meta.builder(s)
     let target = s.target
     let self_param = std.meta.param(mut b, 0)
@@ -27,13 +30,20 @@ pub fn derive_callback_data(s: std.meta.Schema) -> std.meta.DerivePlan fails { s
     let encoded: Vec<std.meta.Expr> = []
     let inits: Vec<std.meta.FieldInit> = []
     let fixes: Vec<std.meta.Expr> = []
+    let samples: Vec<std.meta.FieldInit> = []
+    let described: Vec<std.meta.Expr> = []
     for i in 0..fields.len() {
         let f = fields[i]
         if f.refined is .Some(_) { fail refuse(f.name, "a field of CallbackData can't have a refined type") }
         let name = std.meta.str_lit(mut b, f.name)
         let member = std.meta.field_expr(mut b, self_param, f.name)
         encoded.push(quote { $(part)($member, $name) })
+        let like = std.meta.local(mut b, "like")
+        let held = std.meta.field_expr(mut b, like, f.name)
+        let has_default = std.meta.bool_lit(mut b, !(f.default is .Required))
+        described.push(quote { $(describe)($held, $name, $has_default) })
         if f.default is .Required {
+            samples.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $(sample)() } })
             inits.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $(required)($parts_param, $i, $name)? } })
         } else {
             let out = std.meta.local(mut b, "out")
@@ -41,21 +51,18 @@ pub fn derive_callback_data(s: std.meta.Schema) -> std.meta.DerivePlan fails { s
             fixes.push(quote { $place = $(with_default)($parts_param, $i, $name, $place)? })
         }
     }
-    let n = fields.len()
-    let count = std.meta.u64_lit(mut b, n)
     let prefix_lit = std.meta.str_lit(mut b, prefix)
     let sep_lit = std.meta.str_lit(mut b, sep)
     let name_lit = std.meta.str_lit(mut b, info.name)
+    // A value with samples in the required fields shows the defaults of the others.
+    let build_spec = std.meta.seq(mut b, [std.meta.Step.Let { name: "like", ty: std.meta.named_ty(mut b, target), value: quote { $target { ..$samples } } }], quote { $spec { type_name: $name_lit, prefix: $prefix_lit, separator: $sep_lit, fields: [..$described] } })
     let list = quote { [..$encoded] }
     let steps: Vec<std.meta.Step> = [std.meta.Step.Let { name: "out", ty: std.meta.named_ty(mut b, target), value: quote { $target { ..$inits } } }]
     for e in fixes { steps.push(std.meta.Step.Do { expr: e }) }
     let result = std.meta.local(mut b, "out")
     let build = std.meta.seq(mut b, steps, result)
     std.meta.emit(b, [
-        std.meta.ImplFn { name: "prefix", overflow: .Default, body: prefix_lit },
-        std.meta.ImplFn { name: "separator", overflow: .Default, body: sep_lit },
-        std.meta.ImplFn { name: "type_name", overflow: .Default, body: name_lit },
-        std.meta.ImplFn { name: "part_count", overflow: .Default, body: count },
+        std.meta.ImplFn { name: "spec", overflow: .Default, body: build_spec },
         std.meta.ImplFn { name: "to_parts", overflow: .Default, body: list },
         std.meta.ImplFn { name: "from_parts", overflow: .Default, body: build },
     ])
@@ -72,6 +79,8 @@ pub fn derive_callback_field(s: std.meta.Schema) -> std.meta.DerivePlan fails { 
     let value_of = std.meta.declared_use(s, "aiogram.filters.enum_value")?
     let py_of = std.meta.declared_use(s, "aiogram.filters.enum_py")?
     let unknown = std.meta.declared_use(s, "aiogram.filters.unknown_part")?
+    let part_kind = std.meta.declared_use(s, "aiogram.filters.PartKind")?
+    if variants.len() == 0 { fail refuse("", "CallbackField needs an enum with a variant") }
     let b = std.meta.builder(s)
     let target = s.target
     let self_param = std.meta.param(mut b, 0)
@@ -80,6 +89,7 @@ pub fn derive_callback_field(s: std.meta.Schema) -> std.meta.DerivePlan fails { 
     let encode_arms: Vec<std.meta.MatchArm> = []
     let value_arms: Vec<std.meta.MatchArm> = []
     let steps: Vec<std.meta.Expr> = []
+    let texts: Vec<std.meta.Expr> = []
     for v in variants {
         if v.fields.len() != 0 { fail refuse(v.name, "CallbackField can only be derived for an enum without payloads") }
         let variant = v.name.clone()
@@ -89,6 +99,7 @@ pub fn derive_callback_field(s: std.meta.Schema) -> std.meta.DerivePlan fails { 
         let p2 = std.meta.push_pat(mut b, .Variant { ty: target, variant: variant.clone(), fields: [] })
         encode_arms.push(std.meta.arm(mut b, p1, quote { $(value_of)($name, $value) }))
         value_arms.push(std.meta.arm(mut b, p2, quote { $(py_of)($name, $value) }))
+        texts.push(quote { $(value_of)($name, $value) })
         steps.push(quote { if $(same)($text_param, $name, $value) { return $target.$variant {} } })
     }
     let encode = std.meta.match_expr(mut b, self_param, encode_arms)
@@ -100,7 +111,8 @@ pub fn derive_callback_field(s: std.meta.Schema) -> std.meta.DerivePlan fails { 
         std.meta.ImplFn { name: "decode", overflow: .Default, body: decode },
         std.meta.ImplFn { name: "empty", overflow: .Default, body: quote { std.Option.None } },
         std.meta.ImplFn { name: "is_blank", overflow: .Default, body: quote { false } },
-        std.meta.ImplFn { name: "is_text", overflow: .Default, body: quote { false } },
+        std.meta.ImplFn { name: "kind", overflow: .Default, body: quote { $(part_kind).OneOf([..$texts]) } },
+        std.meta.ImplFn { name: "sample", overflow: .Default, body: std.meta.enum_unit(mut b, target, variants[0].name) },
         std.meta.ImplFn { name: "value", overflow: .Default, body: value },
     ])
 }

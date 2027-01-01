@@ -49,12 +49,17 @@ fn opt(v: std.json.Value) -> Opt {
 fn unpack_job(job: std.json.Value) -> str fails { aiogram.Error } {
     let data = text(job, "text")
     match text(job, "class") {
-        "One" => fields(aiogram.filters.unpack<One>(data)?),
-        "Two" => fields(aiogram.filters.unpack<Two>(data)?),
-        "Opt" => fields(aiogram.filters.unpack<Opt>(data)?),
-        _ => fields(aiogram.filters.unpack<Wide>(data)?),
+        "One" => fields<One>(data)?,
+        "Two" => fields<Two>(data)?,
+        "Opt" => fields<Opt>(data)?,
+        _ => fields<Wide>(data)?,
     }
 }
-fn fields<T: aiogram.filters.CallbackData>(x: T) -> str {
-    "[${std.text.join([show(p.value) for p in T.to_parts(x)], ",")}]"
+/// The fields of the typed value, after checking that the filter reads the same.
+fn fields<T: aiogram.filters.CallbackData>(data: str) -> str fails { aiogram.Error } {
+    let filter: str = match aiogram.filters.CallbackData.spec<T>().read(data) { .Some(.Dict { values, .. }) => std.text.join([show(v) for v in values], ","), _ => "nothing" }
+    let x: T = aiogram.filters.unpack<T>(data) catch { e => { if filter != "nothing" { return "the filter accepts what unpack refuses" }; fail e } }
+    let typed = std.text.join([show(p.value) for p in T.to_parts(x)], ",")
+    if typed != filter { return "the filter reads $filter, unpack $typed" }
+    "[$typed]"
 }

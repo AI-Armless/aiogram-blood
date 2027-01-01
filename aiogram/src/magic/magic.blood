@@ -17,7 +17,7 @@
 /// | `F.photo[...]`, `F.photo[:]` | `.any()`, `.all()` |
 /// | `F.text[F.len() > 3]` | `.select(F.new().len().gt(3i64))` |
 /// | `F.text.lower()` | `.lower()`; any other method: `.call("name", [..])` |
-/// | `F.text.func(f)` | `.func(f)` for a pure function, `.func_named("name")` for [[aiogram.App.magic]] |
+/// | `F.text.func(f)`, `F.text.cast(f)` | `.func("name")`, `.cast_with("name")`: [[aiogram.App.magic]] runs them |
 ///
 /// Integer literals need their type (`5i64`): the methods take any kind of value.
 ///
@@ -61,10 +61,10 @@ pub enum Op {
     In { container: Arg, negated: bool },
     Contains { item: Arg, negated: bool },
     Regexp(Matcher),
-    Func(fn(std.json.Value) -> std.json.Value),
-    FuncNamed(str),
+    /// A function of the program by its name. Routers are shared between tasks, and a stored `fn` can't be.
+    Func(str),
     Cast(Cast),
-    CastWith(fn(std.json.Value) -> Option<std.json.Value>),
+    CastWith(str),
     Extract(F),
     As(str),
     /// A mistake made while building, reported when the filter runs.
@@ -260,15 +260,14 @@ pub fn F.regexp_pattern(move f: F, move pattern: Pattern, mode: RegexpMode = .Ma
     F.with(move f, move op)
 }
 
-/// Applies a function that needs no services. It gets the value as JSON, see [[Py.to_json]].
-pub fn F.func(move f: F, function: fn(std.json.Value) -> std.json.Value) -> F { F.with(move f, .Func(function)) }
-/// Applies [[aiogram.App.magic]] with this name, which may use the services of the program. Works in
-/// filters of handlers; elsewhere it is an error.
-pub fn F.func_named(move f: F, name: str) -> F { F.with(move f, .FuncNamed(name.clone())) }
+/// Applies the function `name` of the program: [[aiogram.App.magic]] for the filters of handlers, the
+/// argument of [[F.resolve_with]] elsewhere. It gets the value as JSON, see [[Py.to_json]], and may use
+/// services. A `TypeError` or `ValueError` of it rejects the chain, any other failure is an error.
+pub fn F.func(move f: F, name: str) -> F { F.with(move f, .Func(name.clone())) }
 /// `cast(int)` and the like; a value that can't be converted rejects the chain.
 pub fn F.cast(move f: F, to: Cast) -> F { F.with(move f, .Cast(to)) }
-/// `cast(function)`; `.None` stands for a raised exception and rejects the chain.
-pub fn F.cast_with(move f: F, function: fn(std.json.Value) -> Option<std.json.Value>) -> F { F.with(move f, .CastWith(function)) }
+/// `cast(function)` with a function of the program, see [[F.func]]; any failure of it rejects the chain.
+pub fn F.cast_with(move f: F, name: str) -> F { F.with(move f, .CastWith(name.clone())) }
 /// Keeps the items for which `inner` holds.
 pub fn F.extract(move f: F, move inner: F) -> F { F.with(move f, .Extract(move inner)) }
 /// Puts the value into the handler's data under `name`; `None` and empty collections don't pass.
@@ -341,7 +340,7 @@ pub fn F.groupdict(move f: F) -> F { F.call(move f, "groupdict") }
 pub fn F.resolve(f: F, value: std.json.Value) -> Py fails { aiogram.Error } { resolve_at(f, .Json(value, DYNAMIC), { n, _ => no_named(n) })? }
 /// `F.resolve(value)` for a value in hand.
 pub fn F.resolve_value(f: F, value: Py) -> Py fails { aiogram.Error } { resolve_at(f, place_of(value), { n, _ => no_named(n) })? }
-/// Like [[F.resolve_value]], with `named` running the functions of [[F.func_named]].
+/// Like [[F.resolve_value]], with `named` running the functions of [[F.func]] and [[F.cast_with]].
 pub fn F.resolve_with(f: F, value: Py, named: (str, std.json.Value) -> Result<std.json.Value, aiogram.Error>) -> Py fails { aiogram.Error } { resolve_at(f, place_of(value), named)? }
 /// Whether the filter passes for this JSON.
 pub fn F.matches(f: F, value: std.json.Value) -> bool fails { aiogram.Error } { f.resolve(value)?.is_truthy() }
@@ -442,8 +441,7 @@ priv fn step(op: Op, value: Py, start: Place, named: (str, std.json.Value) -> Re
             let .Str(s) = value else { fail Rejected {} }
             search(m, s)?
         },
-        .Func(function) => load(function(value.to_json()), DYNAMIC),
-        .FuncNamed(name) => match named(name, value.to_json()) {
+        .Func(name) => match named(name, value.to_json()) {
             .Ok(v) => load(v, DYNAMIC),
             .Err(.Raised { class, .. }) if class == "TypeError" || class == "ValueError" => fail Rejected {},
             .Err(e) => fail e,
@@ -452,7 +450,7 @@ priv fn step(op: Op, value: Py, start: Place, named: (str, std.json.Value) -> Re
             .Ok(v) => move v,
             .Err(e) => if e.class == NOT_PORTED { fail e } else { fail Rejected {} },
         },
-        .CastWith(function) => match function(value.to_json()) { .Some(v) => load(v, DYNAMIC), .None => fail Rejected {} },
+        .CastWith(name) => match named(name, value.to_json()) { .Ok(v) => load(v, DYNAMIC), .Err(_) => fail Rejected {} },
         .Extract(inner) => match items_of(value) {
             .Some(items) => {
                 let out: Vec<Py> = []

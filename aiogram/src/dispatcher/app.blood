@@ -28,8 +28,8 @@ pub shareable service App {
     /// Runs the custom filter [[Filter.Custom]] `name`. What it puts into `ctx.data` reaches the
     /// handler only if it returns `true`.
     fn check(name: str, mut ctx: Context) -> bool fails { Error } { false }
-    /// The function [[magic.F.func_named]] `name`: what Python passes to `F.func`. It gets the value as
-    /// JSON; failing with a `TypeError` or `ValueError` rejects the chain.
+    /// The function `name` of a magic filter: what Python passes to `F.func` or `F.cast`. It gets the
+    /// value as JSON; failing with a `TypeError` or `ValueError` rejects the chain.
     fn magic(name: str, _value: std.json.Value) -> std.json.Value fails { Error } {
         fail .Misuse { message: "no magic function is called `$name`" }
     }

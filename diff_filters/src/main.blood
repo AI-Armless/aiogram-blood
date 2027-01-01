@@ -113,12 +113,17 @@ fn mode_named(s: str) -> aiogram.magic.RegexpMode { match s { "search" => .Searc
 fn flags_named(s: str) -> aiogram.magic.RegexFlags {
     aiogram.magic.RegexFlags { ignore_case: s.contains("i"), multi_line: s.contains("m"), dot_all: s.contains("s"), verbose: s.contains("x"), ascii: s.contains("a") }
 }
-fn same(v: std.json.Value) -> std.json.Value { v.clone() }
-fn wrap(v: std.json.Value) -> std.json.Value {
-    let all: Vec<std.json.Value> = [v.clone()]
-    .List { items: move all.items }
+/// The functions of the program.
+fn named(name: str, v: std.json.Value) -> Result<std.json.Value, aiogram.Error> {
+    match name {
+        "wrap" => {
+            let all: Vec<std.json.Value> = [v.clone()]
+            .Ok(.List { items: move all.items })
+        },
+        "drop" => if v is .Null || v.len() == 0 { .Err(.Raised { class: "ValueError", message: "empty" }) } else { .Ok(v.clone()) },
+        _ => .Ok(v.clone()),
+    }
 }
-fn drop_empty(v: std.json.Value) -> Option<std.json.Value> { if v is .Null || v.len() == 0 { .None } else { .Some(v.clone()) } }
 
 // An operand is ["F", ops] or ["V", value].
 fn build(ops: std.json.Value) -> aiogram.magic.F {
@@ -151,10 +156,10 @@ fn build(ops: std.json.Value) -> aiogram.magic.F {
             "contains" => if is_filter(a[1]) { f.contains(build(inner(a[1]))) } else { f.contains(to_py(inner(a[1]))) },
             "not_contains" => if is_filter(a[1]) { f.not_contains(build(inner(a[1]))) } else { f.not_contains(to_py(inner(a[1]))) },
             "re" => f.regexp(s, mode_named(a[2].as_str() ?? ""), flags_named(a[3].as_str() ?? "")),
-            "func" => if s == "wrap" { f.func(wrap) } else { f.func(same) },
+            "func" => f.func(s),
             "cast" => match s {
                 "int" => f.cast(.Int), "float" => f.cast(.Float), "str" => f.cast(.Str), "bool" => f.cast(.Bool), "list" => f.cast(.List), "tuple" => f.cast(.Tuple), "len" => f.cast(.Len),
-                _ => f.cast_with(drop_empty),
+                _ => f.cast_with(s),
             },
             "as" => f.as_(s),
             "call" => f.call(s, [to_py(x) for x in items(a[2])]),
@@ -195,9 +200,8 @@ fn magic_job(job: std.json.Value) -> str fails { aiogram.Error } {
     let value = job.get_view("value") ?? job
     let type_name = text(job, "type")
     let f = build(job.get_view("expr") ?? job)
-    if type_name == "" { return show(f.resolve(value)?) }
-    let .Some(start) = aiogram.magic.Py.from_object(type_name, value) else { return "unknown type $type_name" }
-    show(f.resolve_value(start)?)
+    let start: Option<aiogram.magic.Py> = if type_name == "" { .Some(aiogram.magic.Py.from_json(value)) } else { aiogram.magic.Py.from_object(type_name, value) }
+    match start { .Some(v) => show(f.resolve_with(v, { n, x => named(n, x) })?), .None => "unknown type $type_name" }
 }
 fn regex_job(job: std.json.Value) -> str fails { aiogram.magic.PatternError } {
     let m = aiogram.magic.Matcher.new(aiogram.magic.Pattern.compile(text(job, "pattern"), flags_named(text(job, "flags")))?, mode_named(text(job, "mode")))?

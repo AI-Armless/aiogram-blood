@@ -17,8 +17,8 @@ priv fn encoded<T: aiogram.filters.CallbackField>(x: T) -> str { T.encode(x) }
 priv fn error_of<T>(r: Result<T, aiogram.Error>) -> str { match r { .Err(.Raised { class, message, .. }) => "$class: $message", .Err(e) => e.to_text(), .Ok(_) => "" } }
 
 test "prefix and separator" {
-    assert aiogram.filters.CallbackData.prefix<MyCallback>() == "test" && aiogram.filters.CallbackData.separator<MyCallback>() == ":"
-    assert aiogram.filters.CallbackData.separator<Note>() == "--"
+    assert aiogram.filters.CallbackData.spec<MyCallback>().prefix == "test" && aiogram.filters.CallbackData.spec<MyCallback>().separator == ":"
+    assert aiogram.filters.CallbackData.spec<Note>().separator == "--"
 }
 test "encode value" {
     assert encoded<Option<i64>>(.None) == "" && encoded(true) == "1" && encoded(false) == "0" && encoded(42i64) == "42" && encoded("test") == "test" && encoded(9.99f64) == "9.99"

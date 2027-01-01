@@ -63,7 +63,7 @@ def enc(v):
     if isinstance(v, float): return {"f": repr(v)}
     if isinstance(v, str): return str(v)
     if isinstance(v, uuid.UUID): return str(v)
-    if isinstance(v, decimal.Decimal): return {"f": repr(float(v))}
+    if isinstance(v, decimal.Decimal): return {"f": repr(float(v) + 0.0)}  # the port's Decimal has no negative zero
     if isinstance(v, tuple): return {"tuple": [enc(x) for x in v]}
     if isinstance(v, list): return {"list": [enc(x) for x in v]}
     if isinstance(v, (set, frozenset)): return {"set": [enc(x) for x in v]}
@@ -307,7 +307,9 @@ def command():
         job |= {"commands": cs, "prefix": R.choice(["/", "/", "/!", "!", "", "😀/"])}
         c = Command(*[x if isinstance(x, str) else re.compile(x["re"], flags(x["flags"])) for x in cs], prefix=job["prefix"], **opts)
     args = R.choice(["", "", " ", " 42", " a b  c ", "\nx", "\u00a0y", " dGVzdA", " 0L_RgNC40LLQtdGC", " a", " abcde", " _w", " 8J+YgA", "  ==", " " + encode_payload(word())])
-    text = R.choice(["/"] * 6 + ["!", "", "😀", " /", "//"]) + word_() + R.choice(["", "", "", "@tbot", "@TBOT", "@tbot_ai", "@other", "@", "@tbot@x", "@ÜMLAUT"]) + args
+    named = [x for x in job.get("commands", ["start"]) if isinstance(x, str)] + ["test7", "start", "hel"] * (R.random() < .3)
+    lead = R.choice(job.get("prefix") or "/") if R.random() < .8 else R.choice(["/", "!", "", "😀", " /", "//"])
+    text = lead + (R.choice(named) if named and R.random() < .7 else word_()) + R.choice(["", "", "", "@tbot", "@TBOT", "@tbot_ai", "@other", "@", "@tbot@x", "@ÜMLAUT"]) + args
     job["text"] = text
     async def go():
         try: o = await c.parse_command(text=text, bot=FakeBot(names))
