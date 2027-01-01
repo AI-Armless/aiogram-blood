@@ -380,9 +380,10 @@ def gen_markdown():
     return [c, s], lambda: [MD.text(*c, **k), MD.bold(*c, **k), MD.hbold(*c, **k), MD.italic(*c, **k), MD.hitalic(*c, **k), MD.code(*c, **k), MD.hcode(*c, **k), MD.pre(*c), MD.hpre(*c), MD.underline(*c, **k), MD.hunderline(*c, **k),
         MD.strikethrough(*c, **k), MD.hstrikethrough(*c, **k), MD.link(c[0], c[1]), MD.hlink(c[0], c[1]), MD.blockquote(*c), MD.hblockquote(*c, **k), MD.hide_link(c[0])]
 def gen_format():
-    spec = R.choice(["", "*", "é", "0", "<"]) + R.choice(["", "<", ">", "^", "="]) + R.choice(["", "+", "-", " "]) + R.choice(["", "#"]) + R.choice(["", "0"]) + R.choice(["", "5", "12"]) + R.choice(["", "", ",", "_"]) + R.choice(["", "d", "x", "X", "b", "o", "c"])
-    f = R.choice(["{}. ", "{0}", "{{{}}}", "{1}", "{x}", "{", "}", "{} {}", "{0} {0}", "{} {0}", "{0} {}", "{0", "é{}", ""] + ["{:" + spec + "}"] * 20)
+    spec = R.choice(["", "*", "é", "0", "<"]) + R.choice(["", "<", ">", "^", "="]) + R.choice(["", "+", "-", " "]) + R.choice(["", "#"]) + R.choice(["", "0"]) + R.choice(["", "5", "12"]) + R.choice(["", "", ",", "_"]) + R.choice(["", "", "", ".2", ".0", ".15"]) + R.choice(["", "d", "x", "X", "b", "o", "c", "e", "E", "f", "F", "g", "G", "%", "n", "s", "q"])
+    f = R.choice(["{}. ", "{0}", "{{{}}}", "{1}", "{x}", "{", "}", "{} {}", "{0} {0}", "{} {0}", "{0} {}", "{0", "é{}", "", "{!r}", "{!s:>5}", "{!a:x}", "{!z}", "{!é}", "{!}", "{!}}", "{!rr}", "{!", "{:", "{:{", "{:}}", "{0[}", "{0[:]}", "{0[!r]!r}", "{!r", "{a{", "{0.real}", "{.imag}", "{0.nope}", "{0[1]}", "{:{}}", "{0:{0}}", "{0:>{0}}", "{:{:{}}}", "{!r:*^9}", "{0.numerator:03}"] + ["{:" + spec + "}"] * 20)
     n = R.choice([0, 1, 7, -7, 65, 999, 1000, -1234567, 2**40, -2**63, 0x1F600, 0xD800])
+    if "{0}" in f[1:] and n > 10**6: n = 7  # a width of 2**40: MemoryError in Python, a ValueError here
     def run():
         try:
             r = f.format(n)

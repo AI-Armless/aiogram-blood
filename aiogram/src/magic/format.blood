@@ -287,50 +287,64 @@ priv fn expand(template: str, args: [Py], names: Py, mut numbering: Numbering, d
         if i + 1 < n && template.byte(i + 1) == c { out.push(if c == '{' { "{" } else { "}" }); i += 2; continue }
         if c == '}' { fail value_error("Single '}' encountered in format string") }
         if i + 1 == n { fail value_error("Single '{' encountered in format string") }
-        // The field goes on to the brace that closes it.
-        let open: u64 = 1
-        let end = i + 1
-        while end < n {
-            if template.byte(end) == '{' { open += 1 }
-            if template.byte(end) == '}' { open -= 1; if open == 0 { break } }
-            end += 1
+        i += 1
+        let f = next_field(template, mut i)?
+        let value = named_value(f.name, args, names, mut numbering)?
+        if f.conversion is .Some(kind) {
+            value = .Str(match kind.clone() {
+                "s" => text(value)?,
+                "r" => repr(value, false)?,
+                "a" => ascii(repr(value, false)?),
+                other => fail value_error("Unknown conversion specifier ${shown_char(other)}"),
+            })
         }
-        if open > 0 { fail value_error("expected '}' before end of string") }
-        out.push(field_text(template[i + 1..end].clone(), args, names, mut numbering, depth)?)
-        i = end + 1
+        let spec = if f.nested { expand(f.spec, args, names, mut numbering, depth - 1)? } else { f.spec.clone() }
+        out.push(format_value(value, spec)?)
     }
     move out
 }
-priv fn field_text(field: str, args: [Py], names: Py, mut numbering: Numbering, depth: u64) -> str fails { Raised } {
-    // The name ends at the first `:` or `!` outside of brackets.
-    let end: u64 = 0
-    let bracket = false
-    while end < field.len() {
-        let c = field.byte(end)
+/// A replacement field: `{name!conversion:spec}`.
+priv struct Field { name: str, conversion: Option<str>, spec: str, nested: bool }
+
+/// Reads the field whose `{` ends at `at`, and moves `at` behind its `}`.
+priv fn next_field(t: str, mut at: u64) -> Field fails { Raised } {
+    let from = at
+    let c: u8 = 0
+    while at < t.len() {
+        c = t.byte(at)
+        at += 1
         if c == '{' { fail value_error("unexpected '{' in field name") }
-        if c == '[' { bracket = true }
-        if c == ']' { bracket = false }
-        if !bracket && (c == ':' || c == '!') { break }
-        end += 1
+        if c == '[' { while at < t.len() && t.byte(at) != ']' { at += 1 } }
+        if c is '}' | ':' | '!' { break }
     }
-    let value = named_value(field[..end].clone(), args, names, mut numbering)?
-    let rest = field[end..].clone()
-    if rest.starts_with("!") {
-        if rest.len() == 1 { fail value_error("end of string while looking for conversion specifier") }
-        let kind = std.text.decode_char(rest, 1)
-        let after = rest[1 + kind.len..].clone()
-        if after != "" && !after.starts_with(":") { fail value_error("expected ':' after conversion specifier") }
-        value = .Str(match rest[1..1 + kind.len].clone() {
-            "s" => text(value)?,
-            "r" => repr(value, false)?,
-            "a" => ascii(repr(value, false)?),
-            other => fail value_error("Unknown conversion specifier '$other'"),
-        })
-        rest = move after
+    if !(c is '}' | ':' | '!') { fail value_error("expected '}' before end of string") }
+    let f = Field { name: t[from..at - 1].clone(), conversion: .None, spec: "", nested: false }
+    if c == '}' { return move f }
+    if c == '!' {
+        if at == t.len() { fail value_error("end of string while looking for conversion specifier") }
+        let kind = std.text.decode_char(t, at)
+        f.conversion = .Some(t[at..at + kind.len].clone())
+        at += kind.len
+        if at < t.len() {
+            at += 1
+            if t.byte(at - 1) == '}' { return move f }
+            if t.byte(at - 1) != ':' { fail value_error("expected ':' after conversion specifier") }
+        }
     }
-    let spec = if rest.starts_with(":") { rest[1..].clone() } else { "" }
-    if spec.contains("{") || spec.contains("}") { spec = expand(spec, args, names, mut numbering, depth - 1)? }
-    format_value(value, spec)?
+    let start = at
+    let open: u64 = 1
+    while at < t.len() {
+        c = t.byte(at)
+        at += 1
+        if c == '{' { f.nested = true; open += 1 }
+        if c == '}' { open -= 1 }
+        if open == 0 { f.spec = t[start..at - 1].clone(); return move f }
+    }
+    fail value_error("unmatched '{' in format spec")
+}
+priv fn shown_char(c: str) -> str {
+    let code = std.text.decode_char(c, 0).c.to_u64()
+    if code > 32 && code < 127 { c.clone() } else { "\\x${std.text.fmt_hex_u64(code, 1)}" }
 }
 /// `0`, `name`, or nothing for the next argument, then any `.attribute` and `[key]`.
 priv fn named_value(name: str, args: [Py], names: Py, mut numbering: Numbering) -> Py fails { Raised } {

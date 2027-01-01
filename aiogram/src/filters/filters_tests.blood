@@ -136,3 +136,18 @@ test "chat member updated" {
         assert (try join.check(mut other)) is .Err(.Raised { class, .. }) && class == "AttributeError"
     }
 }
+
+test "filters have the texts of Python" {
+    let typed: aiogram.magic.F = aiogram.magic.F.path("args")
+    for c in [
+        (aiogram.filters.command("help"), "Command('help', prefix='/', ignore_case=False, ignore_mention=False)"),
+        (aiogram.filters.command_regexp("b.*", aiogram.magic.RegexFlags { ignore_case: true, dot_all: true }, aiogram.filters.CommandOptions { prefix: "/!", magic: .Some(move typed) }),
+            "Command(re.compile('b.*', re.IGNORECASE|re.DOTALL), prefix='/!', ignore_case=False, ignore_mention=False, magic=<aiogram.utils.magic_filter.MagicFilter object>)"),
+        (aiogram.filters.command_start(aiogram.filters.StartOptions { deep_link: .Some(true) }), "CommandStart(ignore_case=False, ignore_mention=False, deep_link=True, deep_link_encoded=False)"),
+        (aiogram.filters.state(aiogram.fsm.State.new("Form", "age")), "StateFilter(<State 'Form:age'>)"),
+        (aiogram.filters.no_state(), "StateFilter(None)"),
+        (aiogram.filters.any_state(), "StateFilter('*')"),
+        (aiogram.filters.exception_message("x'"), "ExceptionMessageFilter(pattern=re.compile(\"x'\"))"),
+        (aiogram.invert_f(aiogram.filters.command("a")), "<aiogram.filters.logic._InvertFilter object>"),
+    ] { assert "${c.0}" == c.1 }
+}

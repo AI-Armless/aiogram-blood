@@ -6,13 +6,15 @@ test "formats of an integer are those of Python" {
     for c in [
         ("{}. ", 1i64, "1. "), ("{0})", -5, "-5)"), ("{{{}}}", 3, "{3}"), ("{:03d}", 7, "007"), ("{:+,}", 1234567, "+1,234,567"), ("{:#x}", 255, "0xff"),
         ("{:*^7}", 42, "**42***"), ("{:010_b}", 5, "0_0000_0101"), ("{:c}", 128512, "😀"), ("{!r}", 1, "1"), ("no number", 1, "no number"),
+        ("{:.2f}", 3, "3.00"), ("{:e}", 1500, "1.500000e+03"), ("{:.0%}", 2, "200%"), ("{:n}", 1234, "1234"), ("{0:>{0}}", 3, "  3"), ("{!r:>3}", 1, "  1"), ("{0.real}", 5, "5"),
     ] { assert show(c.0, c.1) == c.2 }
     assert show("{}", -9223372036854775808) == "-9223372036854775808" && show("{:x}", -9223372036854775808) == "-8000000000000000"
 }
 test "broken formats fail with the text of Python" {
     for c in [
         ("{", "!Single '{' encountered in format string"), ("}", "!Single '}' encountered in format string"), ("{0", "!expected '}' before end of string"),
-        ("{} {}", "!Replacement index 1 out of range for positional args tuple"), ("{x}", "!'x'"),
+        ("{} {}", "!Replacement index 1 out of range for positional args tuple"), ("{x}", "!'x'"), ("{!z}", "!Unknown conversion specifier z"), ("{!}", "!unmatched '{' in format spec"), ("{:{", "!unmatched '{' in format spec"),
+        ("{0.nope}", "!'int' object has no attribute 'nope'"), ("{0[1]}", "!'int' object is not subscriptable"),
         ("{} {0}", "!cannot switch from automatic field numbering to manual field specification"),
     ] { assert show(c.0, 1) == c.1 }
 }

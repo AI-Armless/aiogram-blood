@@ -68,10 +68,19 @@ test "a mistake in a pattern is reported by every run" {
 }
 test "what python can do and this port can't is an error" {
     let m = message("hi")
-    assert (try aiogram.magic.F.path("text").call("encode").resolve_value(m)) is .Err(.Raised { class, .. }) && class == "NotImplementedError"
-    assert (try aiogram.magic.F.path("answer").resolve_value(m)) is .Err(_)
+    assert (try aiogram.magic.F.new().call("answer", [.Str("x")]).resolve_value(m)) is .Err(.Raised { class, .. }) && class == "NotImplementedError"
     assert (try aiogram.magic.F.path("from_user.id").pow(30i64).resolve_value(m)) is .Err(.Raised { class, .. }) && class == "OverflowError"
-    assert (try aiogram.magic.F.path("from_user").cast(.Str).resolve_value(m)) is .Err(_)
+}
+priv fn text_of(move f: aiogram.magic.F) -> str fails { aiogram.Error } { match f.cast(.Str).resolve_value(message("hi you"))? { .Str(s) => s.clone(), _ => "not a text" } }
+test "texts of objects, dates and formatted values are those of Python" {
+    let m = message("hi you")
+    assert text_of(aiogram.magic.F.path("from_user"))?.starts_with("id=42 is_bot=False first_name='Ann' last_name='Lee' username=None language_code=None")
+    assert text_of(aiogram.magic.F.path("date"))? == "2023-11-14 22:13:20+00:00" && text_of(aiogram.magic.F.path("date").call("date"))? == "2023-11-14"
+    assert text_of(aiogram.magic.F.path("date").sub(std.time.seconds(3600)).call("time"))? == "21:13:20"
+    assert text_of(aiogram.magic.F.path("date").call("strftime", [.Str("%d.%m.%Y %H:%M")]))? == "14.11.2023 22:13"
+    assert text_of(aiogram.magic.F.path("text").call("encode"))? == "b'hi you'" && text_of(aiogram.magic.F.path("text").call("partition", [.Str(" ")]))? == "('hi', ' ', 'you')"
+    assert text_of(aiogram.magic.F.path("from_user.id").rmod("%05d|"))? == "00042|"
+    assert aiogram.magic.format_text("{0.first_name:>5}, {0.id:,}!", [aiogram.magic.F.path("from_user").resolve_value(m)?])? == "  Ann, 42!"
 }
 test "double negation is nothing" {
     assert aiogram.magic.F.path("text").not().not().resolve_value(message("hi"))?.equals(.Str("hi"))
