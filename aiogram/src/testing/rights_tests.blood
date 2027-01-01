@@ -1,0 +1,42 @@
+namespace aiogram.testing
+
+test "the default permissions grant everything" {
+    let all = mask("ChatPermissions", to_value(default_chat_permissions()))
+    assert all.len() == 16
+    for flag in all { assert flag.1 == .Some(true) }
+    assert granted_permissions(default_chat_permissions()) == default_chat_permissions()
+    assert granted_permissions(default_chat_permissions(), true) == default_chat_permissions()
+}
+
+test "the ordinary rights are a full unscoped mask" {
+    let rights = administrator_rights()
+    assert rights.can_manage_topics == .Some(true) && rights.can_post_messages == .Some(true) && !rights.can_promote_members
+    for flag in mask("ChatAdministratorRights", to_value(rights)) { assert flag.1 is .Some(_) }
+    for flag in mask("ChatAdministratorRights", to_value(no_administrator_rights())) { assert flag.1 == .Some(false) }
+}
+
+test "a mask reads every field by name" {
+    let rights = aiogram.types.ChatAdministratorRights { can_delete_messages: false, ..administrator_rights() }
+    let values = mask("ChatAdministratorRights", to_value(rights))
+    let .Some(t) = type_named("ChatAdministratorRights") else { assert false; return }
+    assert [v.0.clone() for v in values] == t.names()
+    assert flag(rights, "can_delete_messages") == .Some(false) && flag(rights, "can_change_info") == .Some(true) && flag(rights, "nope") is .None
+    let back: aiogram.types.ChatAdministratorRights = from_mask(values)?
+    assert back == rights
+}
+
+test "coercing turns an unstated flag into a denied one" {
+    let stated = to_value(aiogram.types.ChatPermissions { can_send_messages: .Some(true) })
+    for flag in mask("ChatPermissions", stated, true) { assert flag.1 == .Some(flag.0 == "can_send_messages") }
+    for flag in mask("ChatPermissions", stated) { assert (flag.1 is .Some(_)) == (flag.0 == "can_send_messages") }
+}
+
+test "permissions bring what the bot api couples to them" {
+    let stickers = granted_permissions(aiogram.types.ChatPermissions { can_send_other_messages: .Some(true) })
+    assert stickers.can_send_messages == .Some(true) && stickers.can_send_voice_notes == .Some(true) && stickers.can_react_to_messages == .Some(true)
+    assert stickers.can_send_polls is .None && stickers.can_edit_tag is .None
+    let polls = granted_permissions(aiogram.types.ChatPermissions { can_send_polls: .Some(true) })
+    assert polls.can_send_messages == .Some(true) && polls.can_send_photos is .None
+    let apart = granted_permissions(aiogram.types.ChatPermissions { can_send_polls: .Some(true), can_pin_messages: .Some(false) }, true)
+    assert apart.can_send_messages is .None && apart.can_edit_tag == .Some(false) && apart.can_manage_topics == .Some(false)
+}

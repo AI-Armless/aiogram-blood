@@ -385,7 +385,8 @@ pub fn ChatState.replace_primary_invite_link(mut c: ChatState, url: str, creator
 pub fn ChatState.reactions_for(c: ChatState, message_id: i64) -> Map<i64, Vec<aiogram.types.ReactionTypeUnion>> { c.reactions.get_cloned(message_id) ?? Map.new() }
 /// Replaces a user's reactions; an empty list removes them entirely.
 pub fn ChatState.set_reaction(mut c: ChatState, message_id: i64, user_id: i64, reaction: [aiogram.types.ReactionTypeUnion]) {
-    let _ = c.reactions.update_or_insert(message_id, { => Map.new<i64, Vec<aiogram.types.ReactionTypeUnion>>() }) { by_user =>
+    let _ = c.reactions.ensure(message_id, Map.new())
+    let _ = c.reactions.modify(message_id) { by_user =>
         if reaction.len() > 0 { by_user.insert(user_id, reaction.to_vec()) } else { let _ = by_user.shift_remove(user_id) }
     }
 }

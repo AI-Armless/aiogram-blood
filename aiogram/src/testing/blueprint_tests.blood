@@ -1,0 +1,158 @@
+namespace aiogram.testing
+
+priv fn said(r: Result<i64, DeclarationError>) -> str { match r { .Ok(i) => "$i", .Err(e) => e.message.clone() } }
+priv fn status_of(b: Blueprint, chat_id: i64, user_id: i64) -> str fails { DeclarationError } {
+    let c = b.chat_at(chat_id)?
+    let found = [m.status.clone() for m in b.chats[c].members if m.user_id == user_id]
+    std.text.join(found, ",")
+}
+
+test "ids count up for users and down for chats" {
+    let b = Blueprint.new()
+    assert b.add_user("Alice")? == FIRST_USER_ID && b.add_user("Bob")? == FIRST_USER_ID + 1
+    assert b.add_user("Eve", id: .Some(777))? == 777 && b.add_group("Team", id: .Some(-99))? == -99
+    assert b.add_supergroup()? == FIRST_SUPERGROUP_ID - 1 && b.add_group()? == FIRST_GROUP_ID - 2
+    assert said(try b.add_user("Mallory", id: .Some(777))) == "User 777 already exists in this world"
+    assert said(try b.add_channel("Team", id: .Some(-99))) == "Chat -99 already exists in this world"
+    assert said(try b.add_user("X", id: .Some(42))) == "User 42 already exists in this world"
+    b.taken_user_ids.insert(1003)
+    assert b.add_user("Late")? == 1004
+}
+
+test "a private chat mirrors the user" {
+    let b = Blueprint.new()
+    let alice = b.add_user("Alice", username: .Some("alice"))?
+    let chat = b.add_private_chat(alice)?
+    assert chat == alice && b.chats[0].r#type == "private" && b.chats[0].first_name == .Some("Alice") && b.chats[0].username == .Some("alice")
+    assert [m.user_id for m in b.chats[0].members] == [alice]
+    assert (try b.add_private_chat(5)) is .Err(_)
+}
+
+test "the bot is a member of every group it is declared into" {
+    let b = Blueprint.new()
+    let alice = b.add_user("Alice")?
+    for chat in [b.add_group("Team", members: [(alice, "administrator")])?, b.add_supergroup("Team", members: [(alice, "administrator")])?, b.add_channel("Team", members: [(alice, "administrator")])?] {
+        assert chat < 0 && status_of(b, chat, alice)? == "administrator" && status_of(b, chat, b.bot.id)? == "member"
+    }
+    assert status_of(b, b.add_supergroup("T", bot_status: .Some("administrator"))?, b.bot.id)? == "administrator"
+    assert status_of(b, b.add_supergroup("T", bot_status: .Some("member"))?, b.bot.id)? == "member"
+    assert status_of(b, b.add_supergroup("T", members: [(b.bot.id, "administrator")])?, b.bot.id)? == "administrator"
+    for status in ["creator", "member"] {
+        assert said(try b.add_supergroup("T", members: [(b.bot.id, "administrator")], bot_status: .Some(status.clone()))) == "The bot's status was given both via `members` and via `bot_status`; pass only one of them."
+    }
+}
+
+test "the bot's id comes from the token" {
+    assert Blueprint.new(token: "123456:ABC").bot.id == 123456 && Blueprint.new(token: "not-a-token").bot.id == FALLBACK_BOT_ID
+    assert Blueprint.new(default: aiogram.client.DefaultBotProperties { parse_mode: .Some("HTML") }).default.parse_mode == .Some("HTML")
+    let b = Blueprint.new()
+    assert said(try b.add_user("Ann", bot_to_bot_mode: true)) == "Only a bot has Bot-to-Bot Communication Mode; pass `is_bot=True`"
+}
+
+test "the default blueprint is one user in a private chat" {
+    let b = default_blueprint()?
+    assert b.users.len() == 1 && b.chats.len() == 1 && b.chats[0].r#type == "private"
+}
+
+test "a world matches the declaration" {
+    let b = Blueprint.new()
+    let alice = b.add_user("Alice")?
+    let team = b.add_supergroup("Team", members: [(alice, "creator")])?
+    let world = b.build_at(BASE_TIME)?
+    assert world.bot_user.id == b.bot.id && world.user(alice)?.first_name == "Alice"
+    let c = world.chat_at(team)?
+    let m = world.member_at(c, alice)
+    assert world.chats[c].members[m].status == "creator" && world.chats[c].last_message_id == 1
+    provide { std.sys.Clock.Fixed } { assert b.build()?.now == wall_clock() }
+}
+
+test "worlds are independent of each other and of the blueprint" {
+    let b = default_blueprint()?
+    let first = b.build_at(BASE_TIME)?
+    let second = b.build_at(BASE_TIME)?
+    first.member_at(0, 999)
+    first.chats[0].last_message_id = 17
+    assert second.chats[0].find_member(999) is .None && second.chats[0].last_message_id == 0
+    first.chats[0].members.clear()
+    assert b.chats[0].members.len() == 1
+}
+
+test "declared rights and permissions reach the world" {
+    let b = Blueprint.new()
+    let admin = b.add_user("Admin")?
+    let quiet = b.add_user("Quiet")?
+    let team = b.add_supergroup("Team")?
+    b.set_member(team, admin, rights: .Some(aiogram.types.ChatAdministratorRights { can_change_info: false, ..administrator_rights() }), custom_title: .Some("Boss"))?
+    b.set_member(team, quiet, permissions: .Some(aiogram.types.ChatPermissions { can_send_messages: .Some(true) }))?
+    b.set_member(team, b.bot.id, status: .Some("administrator"), tag: .Some("t"))?
+    let world = b.build_at(BASE_TIME)?
+    let members = world.chat(team)?.members.clone()
+    assert [m.status.clone() for m in members] == ["administrator", "administrator", "restricted"]
+    assert members[0].tag == .Some("t") && members[1].custom_title == .Some("Boss")
+    assert match members[1].rights { .Some(r) => !r.can_change_info, .None => false }
+    assert match members[2].permissions { .Some(p) => p.can_send_messages == .Some(true) && p.can_react_to_messages == .Some(true), .None => false }
+    let both = (try b.set_member(team, admin, rights: .Some(administrator_rights()), permissions: .Some(default_chat_permissions()))).err()
+    assert match both { .Some(e) => e.message.contains("pass only one of them"), .None => false }
+}
+
+test "what a chat lets its members do" {
+    let b = Blueprint.new()
+    let alice = b.add_user("Alice")?
+    let private_chat = b.add_private_chat(alice)?
+    let declared = aiogram.types.ChatPermissions { can_send_messages: .Some(true), can_send_photos: .Some(false) }
+    let group = b.add_group()?
+    let strict = b.add_supergroup("Strict", permissions: .Some(declared.clone()))?
+    let channel = b.add_channel()?
+    b.chats.push(ChatSpec { id: -5, r#type: "group", title: .Some("Hand") })
+    let world = b.build_at(BASE_TIME)?
+    assert world.chat(group)?.permissions == .Some(default_chat_permissions()) && world.chat(-5)?.permissions == .Some(default_chat_permissions())
+    assert world.chat(strict)?.permissions == .Some(granted_permissions(declared))
+    assert world.chat(private_chat)?.permissions is .None && world.chat(channel)?.permissions is .None
+}
+
+test "topics and polls are declared as the bot api would store them" {
+    let b = Blueprint.new()
+    let alice = b.add_user("Alice")?
+    let forum = b.add_supergroup("Forum")?
+    let news = b.add_channel("News")?
+    b.add_topic(forum, "Day", creator: .Some(alice))
+    b.add_topic(forum, "Night", icon_color: 5)
+    let poll = b.add_poll(forum, "Q?", ["a", "b"], poll_type: .Some("quiz"), correct_option_ids: .Some([1]))?
+    b.add_poll(news, "R?", ["a"])?
+    assert (try b.add_poll(forum, "Q?", ["a"], poll_type: .Some("quiz"))) is .Err(_)
+    let world = b.build_at(BASE_TIME)?
+    let c = world.chat_at(forum)?
+    assert [t.message_thread_id ?? 0 for t in b.topics] == [2, 3] && b.polls[poll].message_id == .Some(4) && b.polls[poll].poll_id == .Some("1")
+    let senders = [match aiogram.types.peek(m.from_user) { .Some(u) => u.id, .None => 0 } for m in world.chats[c].messages]
+    assert senders == [alice, b.bot.id, b.bot.id]
+    assert world.chats[c].topics[1].creator_id == .Some(alice) && world.chats[c].topics[2].creator_id is .None && world.chats[c].topics[2].icon_color == 5
+    assert world.poll("1")?.chat_id == .Some(forum) && world.last_query_id == 2
+    let posted = world.chat(news)?.messages[0].clone()
+    assert posted.from_user is .None && posted.sender_chat is .Some(_) && posted.poll is .Some(_)
+}
+
+test "everything else that can be declared" {
+    let b = Blueprint.new()
+    let alice = b.add_user("Alice")?
+    let team = b.add_group("Team")?
+    assert b.add_business_connection(alice) == "bc-1" && b.add_business_connection(alice, id: .Some("x"), is_enabled: false) == "x"
+    assert b.add_community("C", [team]) == FIRST_COMMUNITY_ID && b.add_community() == FIRST_COMMUNITY_ID + 1
+    assert b.add_invite_link(team, is_primary: true)? == "https://t.me/+declared-1" && b.add_invite_link(team, url: .Some("u"))? == "u"
+    b.add_sticker_set("pack", "Pack", "regular", 2)
+    b.set_star_balance(100)
+    assert b.add_owned_gift(alice) == "owned-1"
+    b.add_file("doc", b"bytes")
+    b.set_bot_commands([aiogram.types.BotCommand { command: "start", description: "Go" }])
+    b.set_bot_profile(name: .Some("Bot"), language_code: .Some("ru"), default_admin_rights: .Some(administrator_rights()), for_channels: true)
+    let start = std.time.Timestamp { ns: BASE_TIME.ns + 1_000_000_000 }
+    let world = b.build_at(start)?
+    assert world.business_connection("bc-1")?.date.unix == BASE_DATE.unix + 1 && !world.business_connection("x")?.is_enabled
+    assert world.chat(team)?.community_id == .Some(FIRST_COMMUNITY_ID) && world.chat(team)?.invite_links.len() == 2
+    assert world.sticker_set("pack")?.stickers[1].file_id == "pack-2" && world.sticker_set_containing("pack-2")? == 0
+    assert world.stars.balance() == 100 && world.gifts_of(alice).len() == 1 && world.owned_gift("owned-1")?.star_count == 15
+    assert (world.files.contents.get_cloned("doc") ?? []) == b"bytes"
+    assert (world.profile.commands.get_cloned(scope_key(.None)) ?? []).len() == 1 && localized(world.profile.name, .Some("ru")) == .Some("Bot")
+    assert world.profile.default_admin_rights.get_view(true) is .Some(_) && world.profile.default_admin_rights.get_view(false) is .None
+    b.add_community("Broken", [5])
+    assert (try { let w = b.build_at(start)?; w.now.ns } catch { WorldLookupError { .. } => 0, ApiRejection { .. } => 1 }) == 0
+}
