@@ -1,0 +1,174 @@
+/// The bot's own profile, and sticker sets.
+namespace aiogram.testing
+
+priv fn command(name: str) -> aiogram.types.BotCommand { aiogram.types.BotCommand { command: name.clone(), description: "Does it" } }
+/// The commands `getMyCommands` gives for a scope and a language, by name.
+priv fn commands_for(mut e: Environment, scope: Option<aiogram.types.BotCommandScopeUnion> = .None, language: Option<str> = .None) -> str fails { std.json.Bad, aiogram.Error } {
+    let all: Vec<aiogram.types.BotCommand> = ask(mut e, aiogram.methods.GetMyCommands { scope: match scope { .Some(s) => .Some(aiogram.types.Ref.new(s.clone())), .None => .None }, language_code: language.clone() })?
+    std.text.join([c.command.clone() for c in all], " ")
+}
+priv fn in_chat(chat: i64) -> aiogram.types.BotCommandScopeUnion { .Chat(aiogram.types.BotCommandScopeChat { chat_id: .Id(chat) }) }
+
+test "commands are kept by scope and language" {
+    let s = stage()?
+    let start = aiogram.methods.SetMyCommands { commands: [command("start"), command("help")] }
+    assert commands_for(mut s.e)? == ""
+    run(mut s.e, start.clone())?
+    run(mut s.e, aiogram.methods.SetMyCommands { commands: [command("mine")], scope: .Some(aiogram.types.Ref.new(in_chat(s.alice))) })?
+    run(mut s.e, aiogram.methods.SetMyCommands { commands: [command("hilfe")], language_code: .Some("de") })?
+    assert commands_for(mut s.e)? == "start help" && commands_for(mut s.e, .Some(in_chat(s.alice)))? == "mine" && commands_for(mut s.e, .None, .Some("de"))? == "hilfe"
+    // An omitted scope is the default one, and nothing falls back to a broader key.
+    assert commands_for(mut s.e, .Some(.Default(aiogram.types.BotCommandScopeDefault {})))? == "start help"
+    assert commands_for(mut s.e, .Some(.AllGroupChats(aiogram.types.BotCommandScopeAllGroupChats {})))? == "" && commands_for(mut s.e, .None, .Some("fr"))? == "" && commands_for(mut s.e, .Some(in_chat(s.bob)))? == ""
+    run(mut s.e, aiogram.methods.DeleteMyCommands { scope: .Some(aiogram.types.Ref.new(in_chat(s.alice))) })?
+    run(mut s.e, aiogram.methods.SetMyCommands { commands: [command("again")] })?
+    assert commands_for(mut s.e)? == "again" && commands_for(mut s.e, .Some(in_chat(s.alice)))? == "" && commands_for(mut s.e, .None, .Some("de"))? == "hilfe"
+}
+
+priv fn name_in(mut e: Environment, language: Option<str> = .None) -> str fails { std.json.Bad, aiogram.Error } {
+    let name: aiogram.types.BotName = ask(mut e, aiogram.methods.GetMyName { language_code: language.clone() })?
+    name.name
+}
+priv fn about(mut e: Environment, language: Option<str> = .None) -> str fails { std.json.Bad, aiogram.Error } {
+    let d: aiogram.types.BotDescription = ask(mut e, aiogram.methods.GetMyDescription { language_code: language.clone() })?
+    let short: aiogram.types.BotShortDescription = ask(mut e, aiogram.methods.GetMyShortDescription { language_code: language.clone() })?
+    "${d.description}/${short.short_description}"
+}
+
+test "texts fall back to the one for everyone" {
+    let s = stage()?
+    let own = s.e.world.bot_user.first_name.clone()
+    assert name_in(mut s.e)? == own && about(mut s.e)? == "/"
+    run(mut s.e, aiogram.methods.SetMyName { name: .Some("Helper") })?
+    run(mut s.e, aiogram.methods.SetMyDescription { description: .Some("For everyone") })?
+    run(mut s.e, aiogram.methods.SetMyShortDescription { short_description: .Some("Short") })?
+    assert name_in(mut s.e)? == "Helper" && name_in(mut s.e, .Some("de"))? == "Helper" && about(mut s.e, .Some("de"))? == "For everyone/Short"
+    run(mut s.e, aiogram.methods.SetMyDescription { description: .Some("Auf Deutsch"), language_code: .Some("de") })?
+    assert about(mut s.e, .Some("de"))? == "Auf Deutsch/Short" && about(mut s.e)? == "For everyone/Short"
+    // An empty text takes the dedicated one away, and so does leaving it out.
+    run(mut s.e, aiogram.methods.SetMyDescription { description: .Some(""), language_code: .Some("de") })?
+    run(mut s.e, aiogram.methods.SetMyName { name: .Some("") })?
+    run(mut s.e, aiogram.methods.SetMyShortDescription {})?
+    assert about(mut s.e, .Some("de"))? == "For everyone/" && name_in(mut s.e)? == own
+}
+
+test "default administrator rights are for groups or for channels" {
+    let s = stage()?
+    let groups = aiogram.methods.GetMyDefaultAdministratorRights {}
+    let channels = aiogram.methods.GetMyDefaultAdministratorRights { for_channels: .Some(true) }
+    let unset: aiogram.types.ChatAdministratorRights = ask(mut s.e, groups.clone())?
+    assert unset == no_administrator_rights()
+    let rights = aiogram.types.ChatAdministratorRights { can_manage_chat: true, ..no_administrator_rights() }
+    run(mut s.e, aiogram.methods.SetMyDefaultAdministratorRights { rights: .Some(aiogram.types.Ref.new(rights.clone())) })?
+    let set: aiogram.types.ChatAdministratorRights = ask(mut s.e, groups.clone())?
+    let other: aiogram.types.ChatAdministratorRights = ask(mut s.e, move channels)?
+    assert set == rights && !other.can_manage_chat
+    run(mut s.e, aiogram.methods.SetMyDefaultAdministratorRights {})?
+    let cleared: aiogram.types.ChatAdministratorRights = ask(mut s.e, move groups)?
+    assert !cleared.can_manage_chat
+}
+
+priv fn button_in(mut e: Environment, chat: Option<i64> = .None) -> str fails { std.json.Bad, aiogram.Error } {
+    let button: aiogram.types.MenuButtonUnion = ask(mut e, aiogram.methods.GetChatMenuButton { chat_id: chat })?
+    match button { .Commands(_) => "commands", .WebApp(b) => b.text.clone(), .Default(_) => "default" }
+}
+priv fn show_commands() -> aiogram.types.MenuButtonUnion { .Commands(aiogram.types.MenuButtonCommands {}) }
+
+test "a chat's menu button wins over everyone's" {
+    let s = stage()?
+    assert button_in(mut s.e)? == "default"
+    run(mut s.e, aiogram.methods.SetChatMenuButton { menu_button: .Some(aiogram.types.Ref.new(show_commands())) })?
+    let open = aiogram.types.MenuButtonUnion.WebApp(aiogram.types.MenuButtonWebApp { text: "Open", web_app: aiogram.types.WebAppInfo { url: "https://example.org" } })
+    run(mut s.e, aiogram.methods.SetChatMenuButton { chat_id: .Some(s.alice), menu_button: .Some(aiogram.types.Ref.new(move open)) })?
+    assert button_in(mut s.e)? == "commands" && button_in(mut s.e, .Some(s.alice))? == "Open" && button_in(mut s.e, .Some(s.team))? == "commands"
+    // Leaving the button out stores the default one.
+    run(mut s.e, aiogram.methods.SetChatMenuButton { chat_id: .Some(s.alice) })?
+    assert button_in(mut s.e, .Some(s.alice))? == "default"
+    assert refusal(mut s.e, aiogram.methods.SetChatMenuButton { chat_id: .Some(-99) })?.contains("not declared in the blueprint") && refusal(mut s.e, aiogram.methods.GetChatMenuButton { chat_id: .Some(-99) })?.contains("not declared in the blueprint")
+}
+
+test "a declared profile reads back, in each world apart" {
+    let b = Blueprint.new()
+    let alice = b.add_user("Alice")?
+    b.add_private_chat(alice)?
+    b.set_bot_commands([command("start")])
+    let rights = aiogram.types.ChatAdministratorRights { can_manage_chat: true, ..no_administrator_rights() }
+    b.set_bot_profile(name: .Some("Declared"), description: .Some("Long"), short_description: .Some("Short"), menu_button: .Some(show_commands()), menu_button_chat: .Some(alice), default_admin_rights: .Some(rights.clone()), for_channels: true)
+    let first = environment(mut b)?
+    let second = environment(mut b)?
+    assert commands_for(mut first)? == "start" && name_in(mut first)? == "Declared" && about(mut first)? == "Long/Short" && button_in(mut first, .Some(alice))? == "commands" && button_in(mut first)? == "default"
+    let declared: aiogram.types.ChatAdministratorRights = ask(mut first, aiogram.methods.GetMyDefaultAdministratorRights { for_channels: .Some(true) })?
+    assert declared == rights
+    run(mut first, aiogram.methods.SetMyName { name: .Some("Changed") })?
+    assert name_in(mut first)? == "Changed" && name_in(mut second)? == "Declared"
+}
+
+// -- sticker sets
+
+priv fn input_sticker(file_id: str, emoji_of_it: str = "🐱") -> aiogram.types.InputSticker { aiogram.types.InputSticker { sticker: .Str(file_id.clone()), format: "static", emoji_list: [emoji_of_it.clone()] } }
+priv fn new_pack(user: i64, files: [str]) -> aiogram.methods.CreateNewStickerSet { aiogram.methods.CreateNewStickerSet { user_id: user, name: "pack_by_bot", title: "My pack", stickers: [input_sticker(f) for f in files] } }
+priv fn pack(mut e: Environment) -> aiogram.types.StickerSet fails { std.json.Bad, aiogram.Error } { ask(mut e, aiogram.methods.GetStickerSet { name: "pack_by_bot" })? }
+priv fn files_in(set: aiogram.types.StickerSet) -> str { std.text.join([s.file_id.clone() for s in set.stickers], " ") }
+
+test "a sticker set is made and changed" {
+    let s = stage()?
+    run(mut s.e, new_pack(s.alice, ["file-1", "file-2", "file-3"]))?
+    run(mut s.e, aiogram.methods.AddStickerToSet { user_id: s.alice, name: "pack_by_bot", sticker: input_sticker("file-4", "🐶") })?
+    let made = pack(mut s.e)?
+    assert made.title == "My pack" && made.sticker_type == "regular" && files_in(made) == "file-1 file-2 file-3 file-4" && made.stickers[3].emoji == .Some("🐶") && made.stickers[0].emoji == .Some("🐱")
+    run(mut s.e, aiogram.methods.DeleteStickerFromSet { sticker: "file-1" })?
+    run(mut s.e, aiogram.methods.ReplaceStickerInSet { user_id: s.alice, name: "pack_by_bot", old_sticker: "file-3", sticker: input_sticker("file-9") })?
+    run(mut s.e, aiogram.methods.SetStickerSetTitle { name: "pack_by_bot", title: "New" })?
+    assert files_in(pack(mut s.e)?) == "file-2 file-9 file-4" && pack(mut s.e)?.title == "New"
+    // Its attributes are only recorded.
+    let before = pack(mut s.e)?
+    run(mut s.e, aiogram.methods.SetStickerKeywords { sticker: "file-2", keywords: .Some(["cat"]) })?
+    assert pack(mut s.e)? == before && s.e.calls.count<aiogram.methods.SetStickerKeywords>() == 1
+    assert refusal(mut s.e, new_pack(s.alice, ["x"]))? == "STICKER_SET_OCCUPIED"
+    run(mut s.e, aiogram.methods.DeleteStickerSet { name: "pack_by_bot" })?
+    assert refusal(mut s.e, aiogram.methods.GetStickerSet { name: "pack_by_bot" })?.contains("does not exist in this environment")
+    run(mut s.e, aiogram.methods.CreateNewStickerSet { sticker_type: .Some("custom_emoji"), ..new_pack(s.alice, ["x"]) })?
+    assert pack(mut s.e)?.sticker_type == "custom_emoji"
+}
+
+test "what isn't in a set can't be changed" {
+    let s = stage()?
+    let missing = "no_such_pack"
+    let replace = aiogram.methods.ReplaceStickerInSet { user_id: 1, name: missing.clone(), old_sticker: "not-here", sticker: input_sticker("x") }
+    let refusals = [
+        refusal(mut s.e, aiogram.methods.GetStickerSet { name: missing.clone() })?, refusal(mut s.e, aiogram.methods.SetStickerSetTitle { name: missing.clone(), title: "New" })?, refusal(mut s.e, aiogram.methods.DeleteStickerSet { name: missing.clone() })?,
+        refusal(mut s.e, aiogram.methods.AddStickerToSet { user_id: 1, name: missing.clone(), sticker: input_sticker("x") })?, refusal(mut s.e, replace.clone())?,
+    ]
+    for r in refusals { assert r.contains("does not exist in this environment") }
+    assert refusal(mut s.e, aiogram.methods.DeleteStickerFromSet { sticker: "never-added" })?.contains("not in any sticker set")
+    run(mut s.e, new_pack(s.alice, ["file-1"]))?
+    assert refusal(mut s.e, aiogram.methods.ReplaceStickerInSet { name: "pack_by_bot", ..move replace })? == "STICKER_NOT_IN_SET(not-here, pack_by_bot)"
+}
+
+test "an uploaded sticker has an id of its own and no content" {
+    let s = stage()?
+    let upload = aiogram.methods.UploadStickerFile { user_id: s.alice, sticker: upload_of("png bytes"), sticker_format: "static" }
+    let first: aiogram.types.File = ask(mut s.e, upload.clone())?
+    let second: aiogram.types.File = ask(mut s.e, move upload)?
+    assert first.file_id != second.file_id && s.e.world.files.contents.get_view(first.file_id) is .None
+    run(mut s.e, new_pack(s.alice, [first.file_id.clone()]))?
+    assert files_in(pack(mut s.e)?) == first.file_id
+    let emoji_stickers: Vec<aiogram.types.Sticker> = ask(mut s.e, aiogram.methods.GetCustomEmojiStickers { custom_emoji_ids: ["a", "b"] })?
+    assert emoji_stickers.len() == 2 && emoji_stickers[1].custom_emoji_id == .Some("b") && emoji_stickers[1].file_id == "b"
+}
+
+test "a declared set is readable, in each world apart" {
+    let b = Blueprint.new()
+    b.add_sticker_set("pack_by_bot", "Declared", "regular", 3)
+    let alice = b.add_user("Alice")?
+    b.add_private_chat(alice)?
+    let first = environment(mut b)?
+    let second = environment(mut b)?
+    let declared = pack(mut first)?
+    assert declared.title == "Declared" && declared.stickers.len() == 3
+    run(mut first, aiogram.methods.AddStickerToSet { user_id: 1, name: "pack_by_bot", sticker: input_sticker("extra") })?
+    assert pack(mut first)?.stickers.len() == 4 && pack(mut second)?.stickers.len() == 3
+    // Sent again it is the same file.
+    let sent: aiogram.types.Message = ask(mut first, aiogram.methods.SendSticker { chat_id: id(alice), sticker: .Str(declared.stickers[0].file_id.clone()) })?
+    assert match aiogram.types.peek(sent.sticker) { .Some(x) => x.file_unique_id == declared.stickers[0].file_unique_id, .None => false }
+}
