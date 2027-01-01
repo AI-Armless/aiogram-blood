@@ -2,8 +2,10 @@
 
 ## Reporting a vulnerability
 
-Please don't open a public issue. Report it privately: on GitHub open the **Security** tab of this repository and press
+Please don't describe it in a public issue. Report it privately: on GitHub open the **Security** tab of this repository and press
 [**Report a vulnerability**](https://github.com/AI-Armless/aiogram-blood/security/advisories/new). Only you and the maintainer see the report.
+
+If the button isn't there, open an issue that says only that you want to report a vulnerability, without any details, and wait for an answer.
 
 Say what an attacker can do and how to repeat it. Never include a real bot token. If one has leaked, revoke it with
 [@BotFather](https://t.me/BotFather) first.
