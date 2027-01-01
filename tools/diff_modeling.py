@@ -261,15 +261,19 @@ def carried(want):
         if some(.2): o["protect_content"] = some(.7)
         return o, s, c
     return make
+def polled(a, o, s):
+    """Now and then the message is a poll somebody voted in."""
+    found = [(c, m) for c in a.w.chats.values() for m in c.messages if m.poll and m.poll.id in a.w.polls and a.w.polls[m.poll.id].votes]
+    if found and some(.15): c, m = R.choice(found); o["from_chat_id"] = a.ref(c); return m.message_id
 plain = lambda m: not MO.is_service_message(m) and not m.has_protected_content
-def g_forward(a): o, s, _ = carried(plain)(a, ""); return {**o, "message_id": a.message_id(s, plain)}
+def g_forward(a): o, s, _ = carried(plain)(a, ""); i = polled(a, o, s); return {**o, "message_id": i or a.message_id(s, plain)}
 def batch(a, s):
     album = [m for m in s.messages if m.media_group_id]; ids = [a.message_id(s, plain) for _ in range(R.randrange(0, 5))]
     if album and some(.5): g = R.choice(album).media_group_id; ids += [m.message_id for m in album if m.media_group_id == g]
     return ids
 def g_forward_many(a): o, s, _ = carried(plain)(a, ""); return {**o, "message_ids": batch(a, s)}
 def g_copy(a):
-    o, s, c = carried(plain)(a, ""); o["message_id"] = a.message_id(s, MO._copyable); text_args(o, "caption", entities="caption_entities")
+    o, s, c = carried(plain)(a, ""); o["message_id"] = polled(a, o, s) or a.message_id(s, MO._copyable); text_args(o, "caption", entities="caption_entities")
     if some(.1): o["caption"] = ""; o.pop("parse_mode", None)
     if some(.2): o["show_caption_above_media"] = some(.7)
     if some(.3): o["reply_markup"] = keyboard() if some(.8) else {"force_reply": True}
@@ -340,7 +344,7 @@ MODERATED = ("supergroup", "channel", "group")
 maybe = lambda p, f: lambda a, c: f(a, c) if some(p) else None
 member = lambda a, c: a.user(c)
 def promoted(c): return [u for u, m in c.members.items() if m.promoted_by not in (None, BOT)]
-def g_promote(a): c = a.chat("supergroup", "channel"); return {"chat_id": a.ref(c), "user_id": R.choice(promoted(c)) if promoted(c) and some(.3) else a.user(c), **(flags(T.ChatAdministratorRights, .4) if some(.75) else {n: False for n in T.ChatAdministratorRights.model_fields} if some(.5) else {})}
+def g_promote(a): c = a.chat("supergroup", "channel", want=promoted if some(.4) else None); return {"chat_id": a.ref(c), "user_id": R.choice(promoted(c)) if promoted(c) and some(.6) else a.user(c), **(flags(T.ChatAdministratorRights, .4) if some(.75) else {n: False for n in T.ChatAdministratorRights.model_fields} if some(.5) else {})}
 def perms(a, c): return dict.fromkeys(T.ChatPermissions.model_fields, True) if some(.2) else flags(T.ChatPermissions, .5)
 def topic_call(*more, kinds=("supergroup",), **make):
     def go(a): c = a.chat(*kinds, want=lambda c: c.topics or c.deleted_topic_ids); return {"chat_id": a.ref(c), "message_thread_id": a.thread(c), **{k: v for k, v in ((k, f(a, c)) for k, f in make.items()) if v is not None}}
@@ -524,7 +528,7 @@ def user_content(w, now):
     return o
 def g_scene(env):
     """Something users do, as a step for the port and an action on Python's world."""
-    w = env.world; a = Aim(env); k = R.choice(["message"] * 9 + ["command"] * 2 + ["query"] * 2 + ["advance"] * 4 + ["join"] * 2 + ["react"] * 2 + ["charge", "ephemeral_callback", "vote", "membership", "membership", "membership", "forum", "privacy", "close", "close"]); c = a.chat(); u = a.user(c)
+    w = env.world; a = Aim(env); k = R.choice(["message"] * 9 + ["command"] * 2 + ["query"] * 2 + ["advance"] * 4 + ["join"] * 2 + ["react"] * 2 + ["charge", "ephemeral_callback", "vote", "membership", "membership", "membership", "forum", "privacy", "close", "close", "pin", "pin", "lose"]); c = a.chat(); u = a.user(c)
     if u not in w.users: u = 1000
     now = int(w.now.timestamp() // 1); op = {"op": k, "chat": c.id, "user": u}
     if k == "advance":
@@ -565,6 +569,12 @@ def g_scene(env):
             open_ = [p for p in w.polls.values() if not p.is_closed]
             if not open_: op["op"] = "privacy"; op["flag"] = w.bot_group_privacy; return True
             p = R.choice(open_); op.update(text=p.id, ids=[0]); p.votes[u] = [0]
+        elif k == "lose":  # an administrator deletes a message, best of all a poll still to close
+            held = [(f, m.message_id) for f in w.chats.values() for m in f.messages]; waiting = [(f, i) for f, i in held if (p := f.find_message(i).poll) and p.close_date and not p.is_closed]
+            if not held: op["op"] = "privacy"; op["flag"] = w.bot_group_privacy; return True
+            f, i = R.choice(waiting or held); op.update(chat=f.id, id=i); f.delete_message(i)
+        elif k == "pin":  # people pin several messages at once
+            f = a.chat(want=lambda c: len(c.messages) > 2); free = [m.message_id for m in f.messages if m.message_id not in f.pinned_message_ids]; op.update(chat=f.id, ids=R.sample(free, min(len(free), 3))); f.pinned_message_ids += op["ids"]
         elif k == "join": c.join_requests.add(u)
         elif k == "react": op.update(id=a.message_id(c), value=[{"type": "emoji", "emoji": R.choice(["👍", "👎"])}]); c.set_reaction(op["id"], u, [T.ReactionTypeEmoji(emoji=op["value"][0]["emoji"])])
         elif k == "membership":

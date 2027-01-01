@@ -116,6 +116,8 @@ priv fn act(mut e: aiogram.testing.Environment, s: Step) -> std.json.Value
             if s.word is .Some(status) { e.world.chats[c].members[m].join_or_leave(status) }
             if s.some is .Some(by) { e.world.chats[c].members[m].promoted_by = .Some(by) }
         },
+        "lose" => e.world.chats[c].delete_message(s.id)?,
+        "pin" => { for id in s.ids ?? [] { e.world.chats[c].pinned_message_ids.push(id) } },
         "forum" => e.world.chats[c].is_forum = s.flag,
         "close" => {
             e.world.chats[c].topics[s.n.to_u64()].is_closed = s.flag
