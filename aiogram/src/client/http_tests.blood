@@ -36,7 +36,7 @@ test "urls are written as yarl writes them for aiohttp" {
         ("http://h/a b?q=a b&c=д#frag", "http://h/a%20b?q=a+b&c=%D0%B4"), ("http://h/\"q\"", "http://h/%22q%22"), ("http://h:81/a+b?x=a+b", "http://h:81/a+b?x=a+b"),
         ("http://h/a[1]{2}|3^4`5\\6<7>", "http://h/a%5B1%5D%7B2%7D%7C3%5E4%605%5C6%3C7%3E"), ("http://h/x?a=%26%3D&b='()*!;,:@$$", "http://h/x?a=%26%3D&b='()*!;,:@$$"),
         ("http://h/x?a={\"b\":1}", "http://h/x?a=%7B%22b%22:1%7D"), ("http://h/a\n\tb", "http://h/ab"), ("http://h/a\u{1}b", "http://h/a%01b"), ("http://h", "http://h"),
-        ("http://пример.рф:8/x", "http://xn--e1afmkfd.xn--p1ai:8/x"), ("http://u:p@пример.рф:8/x", "http://u:p@xn--e1afmkfd.xn--p1ai:8/x"), ("http://[::1]:8/x", "http://[::1]:8/x"), ("no url", "no url"),
+        ("http://пример.рф:8/x", "http://xn--e1afmkfd.xn--p1ai:8/x"), ("http://u:p@пример.рф:8/x", "http://u:p@xn--e1afmkfd.xn--p1ai:8/x"), ("http://[::1]:8/x", "http://[::1]:8/x"), ("/файл 1?a=b c#d", "/%D1%84%D0%B0%D0%B9%D0%BB%201?a=b+c"), ("/x?to=http://ж/a b", "/x?to=http://%D0%B6/a+b"), ("", ""),
     ]
     for c in cases {
         let (from, to) = c
@@ -79,16 +79,30 @@ priv fn redirecting() -> http.ClientStubConfig fails { http.InvalidHeader } {
     http.ClientStubConfig { chunk_size: 4, routes: [
         http.StubRoute.ok(.Get, .Exact { path: "/first" }, 302, to("/second")?, []),
         http.StubRoute.text(.Get, .Exact { path: "/second" }, 200, "contents"),
+        http.StubRoute.ok(.Get, .Exact { path: "/letters" }, 301, to("файл 1.bin")?, []),
+        http.StubRoute.text(.Get, .Exact { path: "/%D1%84%D0%B0%D0%B9%D0%BB%201.bin" }, 200, "contents"),
         http.StubRoute.ok(.Get, .Exact { path: "/loop" }, 302, to("/loop")?, []),
     ] }
 }
 test "a download follows redirects" {
     provide { http.Client.Stub(redirecting()?), std.sys.Host, aiogram.client.Session.Http } {
-        let got = std.bytes.Bytes.new()
-        aiogram.client.Session.stream("http://h/first", [], std.time.seconds(5), 1024, { chunk => got.push_bytes(chunk); true })?
-        assert got.to_str()? == "contents"
+        for place in ["first", "letters"] {
+            let got = std.bytes.Bytes.new()
+            aiogram.client.Session.stream("http://h/$place", [], std.time.seconds(5), 1024, { chunk => got.push_bytes(chunk); true })?
+            assert got.to_str()? == "contents"
+        }
         let endless = try aiogram.client.Session.stream("http://h/loop", [], std.time.seconds(5), 1024, { _ => true })
         assert endless is .Err(e) && e.class_name() == "ClientError"
+    }
+}
+
+test "only a status of 400 and more fails a download" {
+    for status in [200u16, 206, 300, 304, 399, 400, 404, 500] {
+        provide { http.Client.Stub(http.ClientStubConfig { routes: [http.StubRoute.text(.Get, .Any, status, "x")] }), std.sys.Host, aiogram.client.Session.Http } {
+            let r = try aiogram.client.Session.stream("http://h/x", [], std.time.seconds(5), 1024, { _ => true })
+            assert r.is_ok() == (status < 400)
+            if r is .Err(e) { assert e.class_name() == "ClientResponseError" }
+        }
     }
 }
 

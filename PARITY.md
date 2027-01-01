@@ -32,7 +32,7 @@ One section per module: what maps to what, and every difference. Filled in by wh
 - `BaseSession(json_loads, json_dumps)` has no counterpart: the JSON codec is fixed. `limit` (100 connections in all) is `ClientReactorConfig.max_conns_per_host`: for each host, and unlimited by default.
 - `http.ClientReactorConfig` refuses `http://` and private addresses unless it gets `allow_http` and `allow_private_ips`, and aiohttp takes both. This concerns a Bot API server of your own, and
   every `URLInputFile` with such an address. TLS trusts the certificates of the system, not those of `certifi`.
-- URLs are written as yarl writes them (`%XX`, Punycode, `user:password@` as a header), but escapes that are there already stay as they are, and so does `..` in a path. Redirects are followed as aiohttp does, up to nine in a row; the time limit counts
+- URLs are written as yarl writes them (`%XX`, Punycode, `user:password@` as a header), but escapes that are there already stay as they are, and so does `..` in a path. Redirects are followed as aiohttp does, also to addresses with letters and spaces, up to nine in a row; the time limit counts
   for each of them, not for all.
 - No `Accept-Encoding` is sent (aiohttp asks for gzip and deflate), and what a server compresses without being asked arrives compressed. Listing `http.Client.Decompress(max_bytes)` between the client and `Session.Http` gives both.
 - Downloads: `download_file` and `download` give the bytes instead of a `BytesIO`; with a path they are `download_file_to` and `download_to`; in place of a file object of your own (and `seek`) `bot.stream_file` hands each

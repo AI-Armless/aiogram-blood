@@ -32,11 +32,23 @@ priv fn timeouts(total: std.time.Duration) -> http.ClientTimeout {
     http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
 }
 
+/// Rewrites the address that a redirect leads to as [[requoted]] does: servers send letters and spaces in it.
+layer Client.PlainLocation: http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let (status, headers, body) = http.OpenedResponse.into_parts(http.Client.open(req)?)
+        if headers.get_bytes("Location") is .Some(raw) {
+            let place = requoted(std.text.from_utf8_lossy(raw))
+            headers.set("Location", place) catch { _ => () }
+        }
+        http.OpenedResponse.new(status, move headers, move body)
+    }
+    ..
+}
 priv fn execute(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { http.ClientError } {
-    provide { http.Client.Redirects(REDIRECTS) } { http.Client.execute(req)? }
+    provide { Client.PlainLocation, http.Client.Redirects(REDIRECTS) } { http.Client.execute(req)? }
 }
 priv fn open(req: http.ClientRequest) -> http.OpenedResponse needs { http.Client } fails { http.ClientError } {
-    provide { http.Client.Redirects(REDIRECTS) } { http.Client.open(req)? }
+    provide { Client.PlainLocation, http.Client.Redirects(REDIRECTS) } { http.Client.open(req)? }
 }
 
 priv fn network_error(request: Request, e: http.ClientError) -> aiogram.Error {
@@ -157,15 +169,20 @@ priv fn chunk_or_default(n: u64) -> u64 { if n == 0 { aiogram.types.DEFAULT_CHUN
 /// name of the host becomes Punycode. What is an escape already stays as it is.
 pub fn requoted(url: str) -> str {
     let text = url.replace("\t", "").replace("\n", "").replace("\r", "").trim_start().clone()
-    let .Ok(scheme) = (try text.find("://")) else { return move text }
+    // Without a host it is the address of a redirect.
+    let .Ok(scheme) = (try text.find("://")) else { return quoted_path(text) }
+    for i in 0..scheme { if !(is_word(text.byte(i)) || text.byte(i) is '+' | '-' | '.') { return quoted_path(text) } }
     let from = scheme + 3
     let end = from
     while end < text.len() && !(text.byte(end) is '/' | '?' | '#') { end += 1 }
-    let out = text[..from].clone()
-    let authority = text[from..end].clone()
-    out.push(ascii_host(authority))
+    let host = ascii_host(text[from..end].clone())
+    let path = quoted_path(text[end..].clone())
+    "${text[..from]}$host$path"
+}
+priv fn quoted_path(text: str) -> str {
+    let out = ""
     let in_query = false
-    for i in end..text.len() {
+    for i in 0..text.len() {
         let c = text.byte(i)
         if c == '#' { break }
         if c == '?' { in_query = true }
@@ -210,7 +227,7 @@ priv fn stays(c: u8) -> bool {
     is_word(c) || c is '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | '-' | '.' | '/' | ':' | ';' | '=' | '?' | '@' | '~'
 }
 
-/// Downloads `url`, failing on any status but 2xx (`raise_for_status=True`).
+/// Downloads `url`, failing on a status of 400 and more (`raise_for_status=True`).
 priv fn http_stream(url: str, headers: [(str, str)], timeout: std.time.Duration, chunk_size: u64, on_chunk: ([u8]) -> bool) needs { http.Client } fails { aiogram.Error } {
     let (place, login) = without_login(requoted(url))
     let req = http.ClientRequest.get(place).with_timeout(timeouts(timeout)).with_max_response_bytes(std.u64.MAX)
@@ -221,7 +238,7 @@ priv fn http_stream(url: str, headers: [(str, str)], timeout: std.time.Duration,
     let status = opened.status
     let (_, _, body) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move body)
-    if status < 200 || status >= 300 {
+    if status >= 400 {
         fail aiogram.raised("ClientResponseError", "$status, message='${http.reason(status)}', url='${redact(url)}'", ["ClientError"])
     }
     while true {
