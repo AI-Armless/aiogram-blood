@@ -1,0 +1,75 @@
+/// Dumps requests and objects to JSON that other libraries can send or store.
+namespace aiogram.utils.serialization
+
+/// A dumped object.
+pub struct DeserializedTelegramObject {
+    pub data: std.json.Value,
+    /// Files met on the way; `data` refers to them as `attach://<name>`.
+    pub files: Vec<aiogram.types.Attachment>,
+}
+
+/// Options of [[deserialize_method]].
+pub struct DumpOptions {
+    /// Values for parameters left at their default.
+    pub default: aiogram.client.DefaultBotProperties = aiogram.client.DefaultBotProperties {},
+    /// Adds the name of the Bot API method as `method`, which makes the result a webhook answer.
+    pub include_api_method_name: bool = true,
+}
+
+/// `deserialize_telegram_object` for a request: its fields as JSON, without the empty ones.
+pub fn deserialize_method<M: aiogram.methods.TelegramMethod + std.Json>(
+    move method: M, move options: DumpOptions = DumpOptions {},
+) -> DeserializedTelegramObject needs { std.sys.Clock } fails { aiogram.Error } {
+    let name = aiogram.methods.TelegramMethod.api_method<M>(method)
+    let p = prepare_with(move options.default)
+    let ready = aiogram.methods.TelegramMethod.prepared<M>(move method, mut p)
+    let data = pruned(ready)?
+    if options.include_api_method_name { data = with_field(move data, "method", .Str(move name)) }
+    DeserializedTelegramObject { data: move data, files: move p.files }
+}
+
+/// `deserialize_telegram_object` for a type. Pass the `prepare` of the type, if it has one, to
+/// resolve its defaults and collect its files:
+/// `deserialize_object(media, { move m, mut p => aiogram.types.InputMediaPhoto.prepare(move m, mut p) })`.
+pub fn deserialize_object<T: std.Json>(
+    move object: T, prepare: (move T, mut aiogram.types.Prepare) -> T, move default: aiogram.client.DefaultBotProperties = aiogram.client.DefaultBotProperties {},
+) -> DeserializedTelegramObject needs { std.sys.Clock } fails { aiogram.Error } {
+    let p = prepare_with(move default)
+    let ready = prepare(move object, mut p)
+    DeserializedTelegramObject { data: pruned(ready)?, files: move p.files }
+}
+
+/// `deserialize_telegram_object_to_python` for a request: only the JSON.
+pub fn deserialize_method_to_json<M: aiogram.methods.TelegramMethod + std.Json>(move method: M, move options: DumpOptions = DumpOptions {}) -> std.json.Value needs { std.sys.Clock } fails { aiogram.Error } {
+    let d = deserialize_method(move method, move options)?
+    move d.data
+}
+
+priv fn prepare_with(move default: aiogram.client.DefaultBotProperties) -> aiogram.types.Prepare needs { std.sys.Clock } {
+    aiogram.types.Prepare { defaults: aiogram.client.DefaultBotProperties.completed(move default), now_ns: std.time.wall_ns() }
+}
+// JSON without nulls at any depth; empty strings stay, unlike in a form.
+priv fn pruned<T: std.Json>(x: T) -> std.json.Value fails { aiogram.Error } {
+    let text = std.json.encode(x)
+    let value = std.json.Value.parse(text) catch { e => fail .Decode { message: "Failed to encode object", original: "$e", data: move text } }
+    let wrapper = std.json.object()
+    wrapper.push("value", value)
+    let fields = aiogram.client.request_fields(std.json.ObjectBuilder.finish(move wrapper))
+    if fields.is_empty() { move value } else { fields[0].1.clone() }
+}
+priv fn with_field(move object: std.json.Value, name: str, move value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let done = false
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == name {
+                out.push(name, value)
+                done = true
+            } else {
+                out.push(keys[i], values[i])
+            }
+        }
+    }
+    if !done { out.push(name, value) }
+    std.json.ObjectBuilder.finish(move out)
+}

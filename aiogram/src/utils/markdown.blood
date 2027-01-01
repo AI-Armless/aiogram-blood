@@ -1,0 +1,68 @@
+/// Markup for plain text: functions without a prefix give MarkdownV2, those with `h` give HTML.
+///
+/// Every function joins its parts with `sep` and escapes them, so pass text that isn't markup yet.
+/// Write other values as text: `markdown.hbold(["$name", "${user.id}"])`.
+namespace aiogram.utils.markdown
+
+/// How parts of one line are joined: `bold(["a", "b"], sep: ", ")`.
+pub struct Words { pub sep: str = " " }
+/// How parts of a block are joined.
+pub struct Lines { pub sep: str = "\n" }
+
+priv fn joined(content: [str], sep: str) -> str {
+    let out = ""
+    for i in 0..content.len() {
+        if i > 0 { out.push(sep) }
+        out.push(content[i])
+    }
+    move out
+}
+priv fn md(content: [str], sep: str) -> str { aiogram.utils.text_decorations.MARKDOWN.quote(joined(content, sep)) }
+priv fn ht(content: [str], sep: str) -> str { aiogram.utils.text_decorations.HTML.quote(joined(content, sep)) }
+
+/// Joins the parts without escaping them.
+pub fn text(content: [str], options: Words = Words {}) -> str { joined(content, options.sep) }
+
+/// Bold text (Markdown).
+pub fn bold(content: [str], options: Words = Words {}) -> str { aiogram.utils.text_decorations.MARKDOWN.bold(md(content, options.sep)) }
+/// Bold text (HTML).
+pub fn hbold(content: [str], options: Words = Words {}) -> str { aiogram.utils.text_decorations.HTML.bold(ht(content, options.sep)) }
+
+/// Italic text (Markdown).
+pub fn italic(content: [str], options: Words = Words {}) -> str { aiogram.utils.text_decorations.MARKDOWN.italic(md(content, options.sep)) }
+/// Italic text (HTML).
+pub fn hitalic(content: [str], options: Words = Words {}) -> str { aiogram.utils.text_decorations.HTML.italic(ht(content, options.sep)) }
+
+/// Mono-width text (Markdown).
+pub fn code(content: [str], options: Words = Words {}) -> str { aiogram.utils.text_decorations.MARKDOWN.code(md(content, options.sep)) }
+/// Mono-width text (HTML).
+pub fn hcode(content: [str], options: Words = Words {}) -> str { aiogram.utils.text_decorations.HTML.code(ht(content, options.sep)) }
+
+/// Mono-width block (Markdown).
+pub fn pre(content: [str], options: Lines = Lines {}) -> str { aiogram.utils.text_decorations.MARKDOWN.pre(md(content, options.sep)) }
+/// Mono-width block (HTML).
+pub fn hpre(content: [str], options: Lines = Lines {}) -> str { aiogram.utils.text_decorations.HTML.pre(ht(content, options.sep)) }
+
+/// Underlined text (Markdown).
+pub fn underline(content: [str], options: Words = Words {}) -> str { aiogram.utils.text_decorations.MARKDOWN.underline(md(content, options.sep)) }
+/// Underlined text (HTML).
+pub fn hunderline(content: [str], options: Words = Words {}) -> str { aiogram.utils.text_decorations.HTML.underline(ht(content, options.sep)) }
+
+/// Strikethrough text (Markdown).
+pub fn strikethrough(content: [str], options: Words = Words {}) -> str { aiogram.utils.text_decorations.MARKDOWN.strikethrough(md(content, options.sep)) }
+/// Strikethrough text (HTML).
+pub fn hstrikethrough(content: [str], options: Words = Words {}) -> str { aiogram.utils.text_decorations.HTML.strikethrough(ht(content, options.sep)) }
+
+/// A link (Markdown). The raw `url` is escaped here; don't escape it beforehand.
+pub fn link(title: str, url: str) -> str { aiogram.utils.text_decorations.MARKDOWN.link(md([title.clone()], ""), url) }
+/// A link (HTML). The raw `url` is escaped here; don't escape it beforehand.
+pub fn hlink(title: str, url: str) -> str { aiogram.utils.text_decorations.HTML.link(ht([title.clone()], ""), url) }
+
+/// Block quotation (Markdown).
+pub fn blockquote(content: [str], options: Lines = Lines {}) -> str { aiogram.utils.text_decorations.MARKDOWN.blockquote(md(content, options.sep)) }
+/// Block quotation (HTML).
+pub fn hblockquote(content: [str], options: Lines = Lines {}) -> str { aiogram.utils.text_decorations.HTML.blockquote(ht(content, options.sep)) }
+
+/// An invisible link (HTML only): adds the preview of `url`, such as an image, to a text message.
+/// The raw `url` is escaped here; don't escape it beforehand.
+pub fn hide_link(url: str) -> str { aiogram.utils.text_decorations.HTML.link("&#8203;", url) }

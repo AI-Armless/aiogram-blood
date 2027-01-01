@@ -1,0 +1,285 @@
+/// Turns text with message entities back into HTML or MarkdownV2 markup.
+namespace aiogram.utils.text_decorations
+
+/// Markup of each kind of entity. [[HtmlDecoration]] and [[MarkdownDecoration]] implement it;
+/// implement it for a type of your own to get another markup out of [[unparse]].
+///
+/// `value` is always markup already: [[unparse]] escapes plain text with `quote`.
+pub trait TextDecoration {
+    fn link(d: Self, value: str, link: str) -> str;
+    fn bold(d: Self, value: str) -> str;
+    fn italic(d: Self, value: str) -> str;
+    fn code(d: Self, value: str) -> str;
+    fn pre(d: Self, value: str) -> str;
+    fn pre_language(d: Self, value: str, language: str) -> str;
+    fn underline(d: Self, value: str) -> str;
+    fn strikethrough(d: Self, value: str) -> str;
+    fn spoiler(d: Self, value: str) -> str;
+    /// Escapes plain text.
+    fn quote(d: Self, value: str) -> str;
+    fn custom_emoji(d: Self, value: str, custom_emoji_id: str) -> str;
+    fn blockquote(d: Self, value: str) -> str;
+    fn expandable_blockquote(d: Self, value: str) -> str;
+    /// An entity without `unix_time` is broken; Python writes `None` in its place.
+    fn date_time(d: Self, value: str, unix_time: Option<i64>, date_time_format: Option<str>) -> str;
+    /// A `text_link` entity without a URL, which Telegram never sends.
+    fn broken_link(d: Self, value: str) -> str fails { aiogram.Error } { TextDecoration.link<Self>(d, value, "None") }
+}
+
+/// Telegram's HTML. The tags are fields, so another dialect is another value.
+pub struct HtmlDecoration {
+    pub bold_tag: str = "b",
+    pub italic_tag: str = "i",
+    pub underline_tag: str = "u",
+    pub strikethrough_tag: str = "s",
+    pub code_tag: str = "code",
+    pub pre_tag: str = "pre",
+    pub link_tag: str = "a",
+    pub spoiler_tag: str = "tg-spoiler",
+    pub emoji_tag: str = "tg-emoji",
+    pub date_time_tag: str = "tg-time",
+    pub blockquote_tag: str = "blockquote",
+}
+/// Telegram's MarkdownV2.
+pub struct MarkdownDecoration {}
+
+/// Python's `html_decoration`.
+pub const HTML: HtmlDecoration = HtmlDecoration {}
+/// Python's `markdown_decoration`.
+pub const MARKDOWN: MarkdownDecoration = MarkdownDecoration {}
+
+/// `html.escape`: always `&`, `<` and `>`, and with `quote` also both quotes.
+pub fn html_escape(s: str, quote: bool = true) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let mapped = match s.byte(i) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' if quote => "&quot;",
+            '\'' if quote => "&#x27;",
+            _ => continue,
+        }
+        out.push(s[from..i])
+        out.push(mapped)
+        from = i + 1
+    }
+    out.push(s[from..])
+    move out
+}
+
+priv fn tagged(tag: str, content: str, attrs: [(str, str)] = []) -> str {
+    let out = "<$tag"
+    for a in attrs { out.push(" ${a.0}=\"${html_escape(a.1)}\"") }
+    out.push(">$content</$tag>")
+    move out
+}
+
+impl TextDecoration for HtmlDecoration {
+    fn link(d: Self, value: str, link: str) -> str { tagged(d.link_tag, value, [("href", link.clone())]) }
+    fn bold(d: Self, value: str) -> str { tagged(d.bold_tag, value) }
+    fn italic(d: Self, value: str) -> str { tagged(d.italic_tag, value) }
+    fn code(d: Self, value: str) -> str { tagged(d.code_tag, value) }
+    fn pre(d: Self, value: str) -> str { tagged(d.pre_tag, value) }
+    fn pre_language(d: Self, value: str, language: str) -> str {
+        tagged(d.pre_tag, tagged(d.code_tag, value, [("class", "language-$language")]))
+    }
+    fn underline(d: Self, value: str) -> str { tagged(d.underline_tag, value) }
+    fn strikethrough(d: Self, value: str) -> str { tagged(d.strikethrough_tag, value) }
+    fn spoiler(d: Self, value: str) -> str { tagged(d.spoiler_tag, value) }
+    fn quote(_d: Self, value: str) -> str { html_escape(value, false) }
+    fn custom_emoji(d: Self, value: str, custom_emoji_id: str) -> str { tagged(d.emoji_tag, value, [("emoji-id", custom_emoji_id.clone())]) }
+    fn blockquote(d: Self, value: str) -> str { tagged(d.blockquote_tag, value) }
+    fn expandable_blockquote(d: Self, value: str) -> str { "<${d.blockquote_tag} expandable>$value</${d.blockquote_tag}>" }
+    fn date_time(d: Self, value: str, unix_time: Option<i64>, date_time_format: Option<str>) -> str {
+        let attrs: Vec<(str, str)> = [("unix", shown(unix_time))]
+        if date_time_format is .Some(f) && f.len() > 0 { attrs.push(("format", f.clone())) }
+        tagged(d.date_time_tag, value, attrs)
+    }
+}
+priv fn shown(n: Option<i64>) -> str { match n { .Some(x) => "$x", .None => "None" } }
+
+impl TextDecoration for MarkdownDecoration {
+    fn link(_d: Self, value: str, link: str) -> str {
+        // Inside (...) of an inline link only "\" and ")" have to be escaped.
+        "[$value](${link.replace("\\", "\\\\").replace(")", "\\)")})"
+    }
+    fn bold(_d: Self, value: str) -> str { "*$value*" }
+    fn italic(_d: Self, value: str) -> str { "_\r${value}_\r" }
+    fn code(_d: Self, value: str) -> str { "`$value`" }
+    fn pre(_d: Self, value: str) -> str { "```\n$value\n```" }
+    fn pre_language(d: Self, value: str, language: str) -> str {
+        // The language ends at the first whitespace or "`" and can't be escaped.
+        for c in language.chars() { if c == 0 || c == '`' || is_space(c) { return d.pre(value) } }
+        "```$language\n$value\n```"
+    }
+    fn underline(_d: Self, value: str) -> str { "__\r${value}__\r" }
+    fn strikethrough(_d: Self, value: str) -> str { "~$value~" }
+    fn spoiler(_d: Self, value: str) -> str { "||$value||" }
+    fn quote(_d: Self, value: str) -> str {
+        let out = ""
+        let from: u64 = 0
+        for i in 0..value.len() {
+            if value.byte(i) is '_' | '*' | '[' | ']' | '(' | ')' | '~' | '`' | '>' | '#' | '+' | '-' | '=' | '|' | '{' | '}' | '.' | '!' | '\\' {
+                out.push(value[from..i])
+                out.push("\\")
+                from = i
+            }
+        }
+        out.push(value[from..])
+        move out
+    }
+    fn custom_emoji(d: Self, value: str, custom_emoji_id: str) -> str {
+        "!${d.link(value, aiogram.utils.link.create_tg_link("emoji", query: [("id", custom_emoji_id.clone())]))}"
+    }
+    fn blockquote(_d: Self, value: str) -> str { quote_lines(value, "") }
+    fn expandable_blockquote(_d: Self, value: str) -> str { quote_lines(value, "||") }
+    fn date_time(d: Self, value: str, unix_time: Option<i64>, date_time_format: Option<str>) -> str {
+        let query: Vec<(str, str)> = [("unix", shown(unix_time))]
+        if date_time_format is .Some(f) && f.len() > 0 { query.push(("format", f.clone())) }
+        "!${d.link(value, aiogram.utils.link.create_tg_link("time", query: move query))}"
+    }
+    fn broken_link(_d: Self, _value: str) -> str fails { aiogram.Error } { fail .Misuse { message: "'NoneType' object has no attribute 'replace'" } }
+}
+/// Splits on "\n" only, because "\r" separates italic and underline. A trailing newline belongs
+/// after the quote, not inside it as an empty quoted line.
+priv fn quote_lines(value: str, end: str) -> str {
+    let newline = value.ends_with("\n")
+    let body_len = if newline { value.len() - 1 } else { value.len() }
+    let out = ""
+    if body_len > 0 {
+        out.push(">")
+        out.push(value[..body_len].clone().replace("\n", "\n>"))
+    }
+    out.push(end)
+    if newline { out.push("\n") }
+    move out
+}
+
+/// `str.isspace()` of one character; unlike Unicode's White_Space it includes U+001C..U+001F.
+pub fn is_space(c: std.text.Char) -> bool { (c >= 0x1c && c <= 0x1f) || std.text.is_whitespace(c) }
+
+/// The UTF-16 code units of `text`, which is what offsets of entities count.
+pub fn add_surrogates(text: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(text.len())
+    for c in text.chars() {
+        let u: u32 = c
+        if u < 0x10000 {
+            out.push(u.to_u16())
+        } else {
+            out.push((0xd800 + ((u - 0x10000) >> 10)).to_u16())
+            out.push((0xdc00 + ((u - 0x10000) & 0x3ff)).to_u16())
+        }
+    }
+    move out
+}
+
+/// Text of UTF-16 code units. Half of a surrogate pair fails with the text of Python's
+/// `UnicodeDecodeError`, so an entity that cuts an emoji in two is an error and not garbage.
+pub fn remove_surrogates(units: [u16]) -> str fails { aiogram.Error } {
+    let out = std.text.with_capacity(units.len())
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i].to_u32()
+        if u < 0xd800 || u > 0xdfff {
+            std.text.push_scalar(mut out, u)
+        } else {
+            if u >= 0xdc00 { fail broken_pair(i, "illegal encoding") }
+            if i + 1 == units.len() { fail broken_pair(i, "unexpected end of data") }
+            let low = units[i + 1].to_u32()
+            if low < 0xdc00 || low > 0xdfff { fail broken_pair(i, "illegal UTF-16 surrogate") }
+            std.text.push_scalar(mut out, 0x10000 + ((u - 0xd800) << 10) + (low - 0xdc00))
+            i += 1
+        }
+        i += 1
+    }
+    move out
+}
+priv fn broken_pair(at: u64, reason: str) -> aiogram.Error {
+    .Misuse { message: "'utf-16-le' codec can't decode bytes in position ${at * 2}-${at * 2 + 1}: $reason" }
+}
+
+/// Python's `units[from:to]`: negative positions count from the end and nothing is out of range.
+pub fn slice_units(units: [u16], from: i64, to: i64) -> [u16] from { units } {
+    let a = python_index(from, units.len())
+    let b = python_index(to, units.len())
+    if a < b { units[a..b] } else { units[0..0] }
+}
+priv fn python_index(i: i64, len: u64) -> u64 {
+    if i >= 0 { return std.num.min(i.to_u64(), len) }
+    let back = 0 - std.num.max(i, 0 - len.to_i64())
+    len - back.to_u64()
+}
+/// `offset + length` of an entity; nonsense from the wire saturates instead of overflowing.
+pub fn entity_end(offset: i64, length: i64) -> i64 {
+    std.i64.checked_add(offset, length) ?? (if offset > 0 { std.i64.MAX } else { std.i64.MIN })
+}
+
+/// Wraps `text`, which is markup already, into the markup of one entity.
+pub fn apply_entity<D: TextDecoration>(d: D, entity: aiogram.types.MessageEntity, text: str) -> str fails { aiogram.Error } {
+    match entity.r#type {
+        // These entities should not be changed.
+        "bot_command" | "url" | "mention" | "phone_number" | "hashtag" | "cashtag" | "email" | "bank_card_number" | "ton_address" => text.clone(),
+        "bold" => TextDecoration.bold<D>(d, text),
+        "italic" => TextDecoration.italic<D>(d, text),
+        "code" => TextDecoration.code<D>(d, text),
+        "underline" => TextDecoration.underline<D>(d, text),
+        "strikethrough" => TextDecoration.strikethrough<D>(d, text),
+        "spoiler" => TextDecoration.spoiler<D>(d, text),
+        "blockquote" => TextDecoration.blockquote<D>(d, text),
+        "expandable_blockquote" => TextDecoration.expandable_blockquote<D>(d, text),
+        "pre" => if entity.language is .Some(l) && l.len() > 0 { TextDecoration.pre_language<D>(d, text, l) } else { TextDecoration.pre<D>(d, text) },
+        "text_mention" => match aiogram.types.peek(entity.user) {
+            .Some(u) => TextDecoration.link<D>(d, text, "tg://user?id=${u.id}"),
+            .None => fail .Misuse { message: "'NoneType' object has no attribute 'id'" },
+        },
+        "text_link" => match entity.url { .Some(u) => TextDecoration.link<D>(d, text, u), .None => TextDecoration.broken_link<D>(d, text)? },
+        "custom_emoji" => TextDecoration.custom_emoji<D>(d, text, match entity.custom_emoji_id { .Some(id) => id.clone(), .None => "None" }),
+        "date_time" => TextDecoration.date_time<D>(d, text, entity.unix_time, entity.date_time_format),
+        // Not known yet; Python escapes the markup once more here, and so do we.
+        _ => TextDecoration.quote<D>(d, text),
+    }
+}
+
+/// Markup of `text` with `entities`: what has to be sent with a parse mode to get the same message.
+///
+/// Fails when an entity cuts a surrogate pair or lacks what its type needs.
+pub fn unparse<D: TextDecoration>(d: D, text: str, entities: [aiogram.types.MessageEntity] = []) -> str fails { aiogram.Error } {
+    let units = add_surrogates(text)
+    let out = ""
+    unparse_level<D>(d, units, entities, sorted_by_offset(entities), 0, 0, mut out)?
+    move out
+}
+
+/// Indices of the entities in the order of their offsets; equal offsets keep their order.
+pub fn sorted_by_offset(entities: [aiogram.types.MessageEntity]) -> Vec<u64> {
+    let order = [i for i in 0..entities.len()]
+    order.sort_by { a, b => entities[a].offset.cmp(entities[b].offset) }
+    move order
+}
+/// Those of `later` that start before `end`: the ones inside the entity that ends there.
+pub fn nested_entities(entities: [aiogram.types.MessageEntity], later: [u64], end: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in later { if entities[i].offset < end { out.push(i) } }
+    move out
+}
+
+// `end == 0` means the end of the text, as Python's `length or len(text)` does: an empty entity
+// at the very start therefore repeats the whole text.
+priv fn unparse_level<D: TextDecoration>(
+    d: D, units: [u16], entities: [aiogram.types.MessageEntity], order: [u64], start: i64, end: i64, mut out: str,
+) fails { aiogram.Error } {
+    let offset = start
+    let limit = if end == 0 { units.len().to_i64() } else { end }
+    for n in 0..order.len() {
+        let e = entities[order[n]]
+        if e.offset < offset { continue }
+        if e.offset > offset { out.push(TextDecoration.quote<D>(d, remove_surrogates(slice_units(units, offset, e.offset))?)) }
+        offset = entity_end(e.offset, e.length)
+        let inner = ""
+        unparse_level<D>(d, units, entities, nested_entities(entities, order[n + 1..], offset), e.offset, offset, mut inner)?
+        out.push(apply_entity<D>(d, e, inner)?)
+    }
+    if offset < limit { out.push(TextDecoration.quote<D>(d, remove_surrogates(slice_units(units, offset, limit))?)) }
+}
