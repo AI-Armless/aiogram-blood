@@ -14,8 +14,8 @@ priv struct Wire {
     priv events: Vec<std.sys.PollEvent>,
 }
 
-priv fn net_error(message: str) -> aiogram.Error { .Storage { name: "AutoReconnect", message: message.clone() } }
-priv fn timed_out(what: str) -> aiogram.Error { .Storage { name: "NetworkTimeout", message: "$what timed out" } }
+priv fn net_error(message: str) -> aiogram.Error { .Raised { class: "AutoReconnect", message: message.clone(), bases: ["PyMongoError"] } }
+priv fn timed_out(what: str) -> aiogram.Error { .Raised { class: "NetworkTimeout", message: "$what timed out", bases: ["PyMongoError"] } }
 
 /// The moment `ms` from now; `0` is never.
 priv fn deadline(ms: u64) -> u64 needs { std.sys.Clock } {
@@ -28,7 +28,7 @@ priv fn wait_for(fd: std.os.BorrowedFd, mut poll: std.sys.Poller, mut events: Ve
 {
     std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: 1 }, want) catch { e => fail net_error("$e") }
     loop {
-        if std.tasks.scope_cancelled() { fail .Storage { name: "CancelledError", message: "cancelled while talking to MongoDB" } }
+        if std.tasks.scope_cancelled() { fail .Raised { class: "CancelledError", message: "cancelled while talking to MongoDB" } }
         let now = std.sys.Clock.now()
         if now >= until { fail timed_out(what) }
         // Short naps, so that a cancelled task doesn't sit here.

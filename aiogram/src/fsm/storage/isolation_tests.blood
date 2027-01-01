@@ -89,7 +89,7 @@ test "handlers of one key never overlap" {
 
 priv fn refused_as_cancelled() -> bool needs { EventIsolation } {
     let ctx = lock_ctx() catch { _ => return false }
-    (try EventIsolation.lock(lock_key(1), mut ctx, { _ => .Done })) is .Err(.Storage { name, .. }) && name == "CancelledError"
+    (try EventIsolation.lock(lock_key(1), mut ctx, { _ => .Done })) is .Err(.Raised { class, .. }) && class == "CancelledError"
 }
 
 test "a cancelled task stops waiting and leaves no trace" {

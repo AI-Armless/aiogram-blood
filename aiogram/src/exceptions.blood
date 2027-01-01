@@ -13,11 +13,10 @@ pub enum Error {
     File { path: str, message: str },
     /// The object lacks what the call needs, such as a `message.chat` (Python's `assert`).
     Misuse { message: str },
-    /// Scenes were used wrongly, such as entering one that isn't registered (`SceneException`).
-    Scene { message: str },
-    /// The FSM storage or the lock behind an event isolation failed. `name` is the class of the
-    /// exception that Python's driver raises, such as `LockNotOwnedError`.
-    Storage { name: str, message: str },
+    /// Any other exception, named as in Python: one of your own, or `ValueError` and the like raised
+    /// by a filter. `bases` are the classes it inherits from, for [[filters.ExceptionTypeFilter]];
+    /// those of Python's and aiogram's own classes are known.
+    Raised { class: str, message: str, bases: Vec<str> = [] },
 }
 
 /// The subclass of `TelegramAPIError` that Python would raise.
@@ -84,7 +83,8 @@ pub fn Error.to_text(e: Error) -> str {
         .Decode { message, original, data } => "$message\nCaused from error: $original\nContent: $data",
         .Token { message } => message.clone(),
         .File { path, message } => "$path: $message",
-        .Misuse { message } | .Scene { message } | .Storage { message, .. } => message.clone(),
+        .Misuse { message } => message.clone(),
+        .Raised { message, .. } => message.clone(),
     }
 }
 impl std.Show for Error { fn show(x: Self, mut s: str) { s.push(x.to_text()) } }

@@ -29,8 +29,8 @@ pub fn field(name: str, move value: Bson) -> Field { Field { name: name.clone(),
 /// How deep documents may nest, as in mongod.
 priv const MAX_DEPTH: u64 = 200
 
-priv fn bad_document(message: str) -> aiogram.Error { .Storage { name: "InvalidDocument", message: message.clone() } }
-priv fn bad_bson(message: str) -> aiogram.Error { .Storage { name: "InvalidBSON", message: message.clone() } }
+priv fn bad_document(message: str) -> aiogram.Error { .Raised { class: "InvalidDocument", message: message.clone(), bases: ["BSONError"] } }
+priv fn bad_bson(message: str) -> aiogram.Error { .Raised { class: "InvalidBSON", message: message.clone(), bases: ["BSONError"] } }
 
 /// Appends the document. Fails when a name holds a NUL or the document nests too deep.
 pub fn push_document(fields: [Field], mut out: std.bytes.Bytes) fails { aiogram.Error } { push_doc(fields, mut out, 0)? }
@@ -191,7 +191,7 @@ pub fn Bson.from_json(v: std.json.Value) -> Bson fails { aiogram.Error } {
             if n.text.contains(".") || n.text.contains("e") || n.text.contains("E") {
                 return .Double(std.num.parse_f64(n.text) catch { _ => fail bad_document("invalid number ${n.text}") })
             }
-            let i = std.num.parse_i64(n.text) catch { _ => fail .Storage { name: "OverflowError", message: "MongoDB can only handle up to 8-byte ints" } }
+            let i = std.num.parse_i64(n.text) catch { _ => fail .Raised { class: "OverflowError", message: "MongoDB can only handle up to 8-byte ints" } }
             if i >= -2_147_483_648 && i <= 2_147_483_647 { .Int32(i.to_i32()) } else { .Int64(i) }
         },
         .List(items) => {

@@ -1,0 +1,171 @@
+/// Plays random scene programs: every handler, filter and middleware is a name whose behaviour the
+/// job describes, and everything they see is written down.
+namespace diff_fsm.scene
+
+struct Play { lines: Vec<str>, fuel: i64 }
+
+fn filter_of(j: std.json.Value) -> aiogram.Filter { .Custom("text ${diff_fsm.text(j, "text")}") }
+fn filters_of(j: std.json.Value) -> Vec<aiogram.Filter> { [ filter_of(f) for f in diff_fsm.list(j, "filters") ] }
+fn after_of(j: std.json.Value) -> Option<aiogram.fsm.After> {
+    match diff_fsm.text(j, "after") {
+        "exit" => .Some(.Exit), "back" => .Some(.Back), "leave" => .Some(.Leave), "goto" => .Some(.Goto(diff_fsm.text(j, "goto"))), _ => .None,
+    }
+}
+fn opt_flag(j: std.json.Value, key: str) -> Option<bool> { match j.get_view(key) { .Some(v) => v.as_bool(), .None => .None } }
+
+fn read_scenes(j: std.json.Value) -> Vec<aiogram.fsm.Scene> {
+    let out: Vec<aiogram.fsm.Scene> = []
+    for c in diff_fsm.list(j, "classes") {
+        let bases: Vec<aiogram.fsm.Scene> = []
+        for b in diff_fsm.list(c, "bases") { for known in out { if b.as_str() == .Some(known.name.clone()) { bases.push(known.clone()) } } }
+        let resolver: Option<aiogram.fsm.AttrsResolver> = match diff_fsm.text(c, "resolver") {
+            "sorted" => .Some(.SortedMro), "reversed" => .Some(.ReversedMroUnique), "members" => .Some(.InspectMembers), _ => .None,
+        }
+        let s = aiogram.fsm.Scene.new(diff_fsm.text(c, "name"), aiogram.fsm.SceneOptions {
+            state: diff_fsm.opt_text(c, "state"), reset_data_on_enter: opt_flag(c, "reset_data"), reset_history_on_enter: opt_flag(c, "reset_history"),
+            callback_query_without_state: opt_flag(c, "without_state"), attrs_resolver: resolver, bases: move bases, mixin: diff_fsm.flag(c, "mixin"),
+        })
+        for a in diff_fsm.list(c, "attrs") {
+            let attr = diff_fsm.text(a, "attr")
+            let handler = diff_fsm.text(a, "handler")
+            if diff_fsm.flag(a, "bare") { s.after(diff_fsm.text(a, "event"), filters_of(a), after_of(a) ?? .Exit, attr) }
+            else if diff_fsm.list(a, "on").is_empty() { s.hide(attr) }
+            for d in diff_fsm.list(a, "on") {
+                let event = diff_fsm.text(d, "event")
+                match diff_fsm.text(d, "action") {
+                    "enter" => s.on_enter(event, handler, attr),
+                    "leave" => s.on_leave(event, handler, attr),
+                    "exit" => s.on_exit(event, handler, attr),
+                    "back" => s.on_back(event, handler, attr),
+                    _ => s.on(event, handler, filters_of(d), aiogram.fsm.SceneOn { after: after_of(d), attr: attr.clone() }),
+                }
+            }
+        }
+        out.push(move s)
+    }
+    move out
+}
+
+fn shown(data: Map<str, std.json.Value>) -> str {
+    let names: Vec<str> = []
+    for k in data.keys_view() { if k.starts_with("k") { names.push(k.clone()) } }
+    names.sort()
+    let parts = [ "$n=${std.json.encode(data.get_cloned(n) ?? .Null)}" for n in names ]
+    std.text.join(parts, ",")
+}
+fn write(log: std.sync.Shared<std.sync.Mutex<Play>>, line: str) { std.sync.Shared.with_mutex(log) { mut p => p.lines.push(line.clone()) } }
+fn burn(log: std.sync.Shared<std.sync.Mutex<Play>>) -> bool {
+    std.sync.Shared.with_mutex(log) { mut p =>
+        p.fuel -= 1
+        p.fuel >= 0
+    }
+}
+
+layer App.Script(job: std.json.Value, log: std.sync.Shared<std.sync.Mutex<Play>>): aiogram.App needs { aiogram.fsm.Storage, std.Log } {
+    fn routes(mut dp: aiogram.Router) {
+        dp.message.outer_middleware("adds")
+        dp.callback_query.outer_middleware("adds")
+        for h in diff_fsm.list(job, "plain") {
+            let name = diff_fsm.text(h, "handler")
+            if h.get_view("as_handler") is .Some(.Object { .. }) {
+                let scene = aiogram.fsm.Scene.new("X", state: diff_fsm.opt_text(h, "scene"))
+                name = scene.as_handler(diff_fsm.object(h, "as_handler"))
+            }
+            dp.message.register(name, filters_of(h))
+            dp.callback_query.register(name, filters_of(h))
+        }
+    }
+    fn check(name: str, mut ctx: aiogram.Context) -> bool fails { aiogram.Error } {
+        ctx.put("kf", name)
+        let event = ctx.event_value()
+        let text = diff_fsm.opt_text(event, "text") ?? diff_fsm.text(event, "data")
+        name == "text $text" || name == "text *"
+    }
+    fn around(_name: str, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome {
+        ctx.put("k_outer", 1u64)
+        let result = next(mut ctx)
+        move result
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        provide { App.Script(job, log) } { perform(job, log, name, mut ctx)? }
+    }
+}
+
+fn perform(job: std.json.Value, log: std.sync.Shared<std.sync.Mutex<Play>>, name: str, mut ctx: aiogram.Context) -> aiogram.Outcome
+    needs { aiogram.App, aiogram.fsm.Storage, std.Log } fails { aiogram.Error }
+{
+    write(log, "$name(${shown(ctx.data)}) in ${ctx.fsm()?.get_state()? ?? "None"}")
+    let script = job.get_view("scripts") ?? job
+    for s in diff_fsm.list(script, name) {
+        if !burn(log) { break }
+        let kw = diff_fsm.object(s, "data")
+        let to = diff_fsm.text(s, "to")
+        let do = diff_fsm.text(s, "do")
+        let catches = diff_fsm.flag(s, "catch")
+        try {
+            match do {
+                "goto" => aiogram.fsm.wizard.goto(mut ctx, to, kw)?,
+                "back" => aiogram.fsm.wizard.back(mut ctx, kw)?,
+                "exit" => aiogram.fsm.wizard.exit(mut ctx, kw)?,
+                "leave" => aiogram.fsm.wizard.leave(mut ctx, true, kw)?,
+                "leave_quietly" => aiogram.fsm.wizard.leave(mut ctx, false, kw)?,
+                "retake" => aiogram.fsm.wizard.retake(mut ctx, kw)?,
+                "enter" => aiogram.fsm.wizard.enter(mut ctx, kw)?,
+                "scenes.enter" => if s.get_view("to") is .Some(.Str(_)) { aiogram.fsm.scenes.enter(mut ctx, to, kw)? } else { aiogram.fsm.scenes.enter_default(mut ctx, kw)? },
+                "scenes.close" => aiogram.fsm.scenes.close(mut ctx, kw)?,
+                "update" => { let _ = ctx.fsm()?.update_data(kw)? },
+                "set_state" => ctx.fsm()?.set_raw_state(diff_fsm.opt_text(s, "to"))?,
+                "fail" => fail .Raised { class: "RuntimeError", message: "boom" },
+                "skip" => return .Skip,
+                "cancel" => return .Cancel,
+                "unhandled" => return .Unhandled,
+                _ => {},
+            }
+        } catch {
+            e => if catches { write(log, "$name caught ${problem(e)}") } else { fail e },
+        }
+    }
+    .Value(.Str(name.clone()))
+}
+fn problem(e: aiogram.Error) -> str { match e { .Raised { class, message, .. } => "$class: $message", _ => "$e" } }
+
+pub fn run(job: std.json.Value) -> str fails { aiogram.Error, std.json.Bad } {
+    let scenes = read_scenes(job)
+    // Python refuses a class with contradicting bases when it is made, used or not.
+    for s in scenes { let _ = s.resolve()? }
+    let registry = aiogram.fsm.SceneRegistry.new([])?
+    for name in diff_fsm.list(job, "registered") {
+        for s in scenes { if name.as_str() == .Some(s.name.clone()) { registry.add(s)? } }
+    }
+    let log = std.sync.Shared.new_mutex(Play { lines: [], fuel: 0 })
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.Log.Null, std.sys.Clock.Fixed, aiogram.client.Session.Offline, aiogram.fsm.Storage.Memory, App.Script(job, log), aiogram.App.Scenes(registry) } {
+        let dp = aiogram.Router.new("root")
+        aiogram.App.routes(mut dp)
+        for r in dp.sub_routers { write(log, "router ${r.name}") }
+        let bot = aiogram.Bot.new("42:TEST")?
+        let key = aiogram.fsm.StorageKey { bot_id: 42, chat_id: 1, user_id: 1 }
+        let state = aiogram.fsm.FSMContext { key: move key }
+        let history = aiogram.fsm.HistoryManager.new(state)
+        if diff_fsm.opt_text(job, "start_state") is .Some(s) { state.set_raw_state(.Some(s))? }
+        for e in diff_fsm.list(job, "events") {
+            std.sync.Shared.with_mutex(log) { mut p => p.fuel = diff_fsm.int(job, "fuel") }
+            let raw = e.get_view("update") ?? e
+            let update = std.json.decode<aiogram.types.Update>(std.json.encode(raw))?
+            let event_type = update.event_type() ?? ""
+            let data = diff_fsm.object(e, "data")
+            let ctx = aiogram.Context {
+                bot: bot.clone(), update: move update, raw: raw.to_owned(), event_type: event_type.clone(), data: move data,
+                state: if diff_fsm.flag(e, "no_fsm") { .None } else { .Some(state.clone()) }, raw_state: state.get_state()?,
+            }
+            let outcome = dp.propagate_event(event_type, [], mut ctx)
+            write(log, match outcome {
+                .Done => "=> None", .Value(v) => "=> ${std.json.encode(v)}", .Unhandled => "=> UNHANDLED", .Failed(x) => "=> ${problem(x)}",
+                .Skip => "=> SkipHandler: ", .Cancel => "=> CancelHandler: ", _ => "=> ?",
+            })
+            let records = [ "${r.state ?? "None"}${aiogram.fsm.json_dumps(r.data)}" for r in history.all()? ]
+            write(log, "state=${state.get_state()? ?? "None"} data=${aiogram.fsm.json_dumps(state.get_data()?)} history=[${std.text.join(records, "; ")}]")
+        }
+    }
+    std.sync.Shared.with_mutex(log) { mut p => std.text.join(p.lines, "\u{1f}") }
+}

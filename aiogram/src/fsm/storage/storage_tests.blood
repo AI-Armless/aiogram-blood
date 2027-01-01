@@ -100,7 +100,7 @@ test "default key builder" {
 test "a destiny has to be asked for" {
     let b = aiogram.fsm.DefaultKeyBuilder {}
     assert b.build(key(), .Some(.Data))? == "fsm:-42:42:data"
-    assert (try b.build(key("CUSTOM_TEST_DESTINY"), .Some(.Data))) is .Err(.Misuse { message }) && message == "Default key builder is not configured to use key destiny other than the default.\n\nProbably, you should set `with_destiny=True` in for DefaultKeyBuilder."
+    assert (try b.build(key("CUSTOM_TEST_DESTINY"), .Some(.Data))) is .Err(.Raised { message, .. }) && message == "Default key builder is not configured to use key destiny other than the default.\n\nProbably, you should set `with_destiny=True` in for DefaultKeyBuilder."
 }
 
 test "updates of one record in memory don't lose each other" {

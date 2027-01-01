@@ -28,7 +28,7 @@ pub struct Config {
 }
 
 priv fn local_host() -> Vec<(str, u16)> { [("localhost", 27017)] }
-priv fn misuse(message: str) -> aiogram.Error { .Misuse { message: message.clone() } }
+priv fn misuse(message: str) -> aiogram.Error { .Raised { class: "ConfigurationError", bases: ["PyMongoError"], message: message.clone() } }
 
 /// Reads `mongodb://user:password@host1:27017,host2/db?option=value`.
 ///
@@ -157,11 +157,11 @@ priv fn host_port(s: str) -> (str, u16) fails { aiogram.Error } {
 pub fn prepared_password(password: str) -> str fails { aiogram.Error } {
     for c in password.chars() {
         let code: u32 = c
-        if code < 32 || code == 127 { fail misuse("SASLprep: failed prohibited character check") }
+        if code < 32 || code == 127 { fail bad_password("SASLprep: failed prohibited character check") }
         if code < 127 { continue }
         let known = false
         for (from, to) in UNCHANGED { if code >= from && code <= to { known = true } }
-        if !known { fail misuse("the MongoDB password has a character that needs Unicode normalization, which is not supported") }
+        if !known { fail bad_password("the MongoDB password has a character that needs Unicode normalization, which is not supported") }
     }
     password.clone()
 }
@@ -172,3 +172,4 @@ priv const UNCHANGED: [(u32, u32); 23] = [
     (0x3a3, 0x3ce), (0x400, 0x482), (0x48a, 0x4ce), (0x4d0, 0x4f5), (0x4f8, 0x4f9), (0x531, 0x556), (0x561, 0x586), (0x1e00, 0x1e99),
     (0x1ea0, 0x1ef9), (0x3041, 0x3096), (0x30a1, 0x30fa), (0x3400, 0x4db5), (0x4e00, 0x9fa5), (0xac00, 0xd7a3), (0x20000, 0x2a6d6),
 ]
+priv fn bad_password(message: str) -> aiogram.Error { .Raised { class: "ValueError", message: message.clone() } }

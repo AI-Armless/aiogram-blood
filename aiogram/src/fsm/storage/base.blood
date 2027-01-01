@@ -36,7 +36,7 @@ pub shareable service Storage {
         Storage.set_data(key, current)?
         move current
     }
-    fn close() fails { aiogram.Error } {}
+    fn close() {}
 }
 
 /// Python's `BaseEventIsolation`: keeps two updates of one key from being handled at once.
@@ -61,7 +61,7 @@ pub shareable service RecordFormat {
     fn build(key: StorageKey, part: Option<KeyPart>) -> str fails { aiogram.Error }
     fn dumps(data: Map<str, std.json.Value>) -> str { json_dumps(data) }
     fn loads(text: str) -> Map<str, std.json.Value> fails { aiogram.Error } {
-        match json_loads(text) { .Ok(data) => move data, .Err(e) => fail .Storage { name: "JSONDecodeError", message: e } }
+        match json_loads(text) { .Ok(data) => move data, .Err(e) => fail .Raised { class: "JSONDecodeError", message: e, bases: ["ValueError"] } }
     }
 }
 pub layer RecordFormat.Default(keys: DefaultKeyBuilder): RecordFormat {
@@ -97,7 +97,8 @@ pub fn DefaultKeyBuilder.build(b: DefaultKeyBuilder, key: StorageKey, part: Opti
     if b.with_destiny {
         parts.push(key.destiny.clone())
     } else if key.destiny != DEFAULT_DESTINY {
-        fail .Misuse {
+        fail .Raised {
+            class: "ValueError",
             message: "Default key builder is not configured to use key destiny other than the default.\n\nProbably, you should set `with_destiny=True` in for DefaultKeyBuilder.",
         }
     }

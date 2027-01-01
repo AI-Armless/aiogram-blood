@@ -20,6 +20,7 @@ pub fn main()
                     "group" => group(job),
                     "storage" => storage(job)?,
                     "lock" => lock(job)?,
+                    "scene" => diff_fsm.scene.run(job)?,
                     "bson" => bson(job)?,
                     "unbson" => unbson(job)?,
                     "mongo_url" => mongo_url(text(job, "url"))?,
@@ -27,9 +28,7 @@ pub fn main()
                 }
             } catch {
                 std.json.Bad { .. } => "!bad json",
-                aiogram.Error.Storage { name, message } => "!$name: $message",
-                aiogram.Error.Scene { message } => "!SceneException: $message",
-                aiogram.Error.Misuse { message } => "!ValueError: $message",
+                aiogram.Error.Raised { class, message, .. } => "!$class: $message",
                 _ => "!error",
             }
             out.push_str(answer.replace("\n", "\\n"))
@@ -138,12 +137,11 @@ fn steps(j: std.json.Value) -> str needs { aiogram.fsm.Storage } {
                 "get_data" => aiogram.fsm.json_dumps(aiogram.fsm.Storage.get_data(key)?),
                 "get_value" => match aiogram.fsm.Storage.get_value(key, text(s, "name"))? { .Some(v) => std.json.encode(v), .None => "None" },
                 "update_data" => aiogram.fsm.json_dumps(aiogram.fsm.Storage.update_data(key, object(s, "data"))?),
-                "close" => { aiogram.fsm.Storage.close()?; "ok" },
+                "close" => { aiogram.fsm.Storage.close(); "ok" },
                 _ => "unknown step",
             }
         } catch {
-            aiogram.Error.Storage { name, message } => "!$name: $message",
-            aiogram.Error.Misuse { message } => "!ValueError: $message",
+            aiogram.Error.Raised { class, message, .. } => "!$class: $message",
             _ => "!error",
         })
     }

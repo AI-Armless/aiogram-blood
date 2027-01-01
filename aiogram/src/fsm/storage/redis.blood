@@ -21,10 +21,10 @@ pub struct RedisConfig {
 /// this off is refused, and certificates of your own go into [[RedisConfig.roots]].
 pub fn RedisConfig.from_url(url: str) -> RedisConfig fails { aiogram.Error } {
     let whole = with_host(url)
-    let parsed = std.url.parse_view(whole) catch { _ => fail .Misuse { message: "invalid Redis URL" } }
+    let parsed = std.url.parse_view(whole) catch { _ => fail .Raised { class: "ValueError", message: "invalid Redis URL" } }
     let secure = std.text.eq_ignore_ascii_case(parsed.scheme, "rediss")
     if std.text.eq_ignore_ascii_case(parsed.scheme, "unix") {
-        fail .Misuse { message: "unix:// sockets are not supported, use redis://" }
+        fail .Raised { class: "ValueError", message: "unix:// sockets are not supported, use redis://" }
     }
     let out = RedisConfig {}
     if secure { out.connection.tls = .Require }
@@ -36,7 +36,7 @@ pub fn RedisConfig.from_url(url: str) -> RedisConfig fails { aiogram.Error } {
     loop {
         let param = std.url.next_param(query, mut at) catch {
             NotFound { .. } => break,
-            std.Malformed { .. } => fail .Misuse { message: "invalid escape in the Redis URL" },
+            std.Malformed { .. } => fail .Raised { class: "ValueError", message: "invalid escape in the Redis URL" },
         }
         // The first value of an option counts, and empty ones don't.
         if param.value.is_empty() || !seen.insert(param.key.clone()) { continue }
@@ -45,7 +45,7 @@ pub fn RedisConfig.from_url(url: str) -> RedisConfig fails { aiogram.Error } {
             "protocol" => match param.value {
                 "2" => out.connection.protocol = .Resp2,
                 "3" => out.connection.protocol = .Resp3,
-                _ => fail .Misuse { message: "protocol must be either 2 or 3" },
+                _ => fail .Raised { class: "ValueError", message: "protocol must be either 2 or 3" },
             },
             "client_name" => out.connection.client_name = param.value.clone(),
             "username" => out.connection.username = param.value.clone(),
@@ -60,11 +60,11 @@ pub fn RedisConfig.from_url(url: str) -> RedisConfig fails { aiogram.Error } {
             "socket_keepalive" | "retry_on_timeout" | "health_check_interval" | "decode_responses" | "encoding" => {},
             "ssl_cert_reqs" if param.value == "required" => {},
             "ssl_check_hostname" if std.text.eq_ignore_ascii_case(param.value, "true") || param.value == "1" => {},
-            _ => fail .Misuse { message: "option '${param.key}' of the Redis URL is not supported" },
+            _ => fail .Raised { class: "ValueError", message: "option '${param.key}' of the Redis URL is not supported" },
         }
     }
     if !secure && !std.text.eq_ignore_ascii_case(parsed.scheme, "redis") {
-        fail .Misuse { message: "Redis URL must specify one of the following schemes (redis://, rediss://, unix://)" }
+        fail .Raised { class: "ValueError", message: "Redis URL must specify one of the following schemes (redis://, rediss://, unix://)" }
     }
     if out.max_connections == 0 { out.max_connections = RedisConfig {}.max_connections }
     out.connection.connect_timeout_ms = connect_timeout ?? out.connection.read_timeout_ms
@@ -84,7 +84,7 @@ priv fn with_host(url: str) -> str {
     while end < url.len() && !(url.byte(end) is '/' | '?' | '#') { end += 1 }
     if end > from && url.byte(end - 1) == '@' { "${url[0..end]}localhost${url[end..]}" } else { url.clone() }
 }
-priv fn bad_option(name: str) -> aiogram.Error { .Misuse { message: "Invalid value for '$name' in connection URL." } }
+priv fn bad_option(name: str) -> aiogram.Error { .Raised { class: "ValueError", message: "Invalid value for '$name' in connection URL." } }
 priv fn option_ms(p: std.url.Param) -> u64 fails { aiogram.Error } {
     let seconds = std.num.parse_f64(p.value) catch { _ => fail bad_option(p.key) }
     if !(seconds >= 0.0) { fail bad_option(p.key) }
@@ -92,7 +92,7 @@ priv fn option_ms(p: std.url.Param) -> u64 fails { aiogram.Error } {
 }
 priv fn percent_decoded(raw: str) -> str fails { aiogram.Error } {
     let out = ""
-    std.enc.push_percent_decode(mut out, raw) catch { _ => fail .Misuse { message: "invalid escape in the URL" } }
+    std.enc.push_percent_decode(mut out, raw) catch { _ => fail .Raised { class: "ValueError", message: "invalid escape in the URL" } }
     move out
 }
 
@@ -172,7 +172,7 @@ priv fn RedisPool.checkout(p: RedisPool) -> (redis.Client, bool) needs { RedisHo
         if free { s.open += 1 }
         free
     }
-    if !allowed { fail .Storage { name: "MaxConnectionsError", message: "Too many connections" } }
+    if !allowed { fail .Raised { class: "MaxConnectionsError", message: "Too many connections", bases: ["ConnectionError", "RedisError"] } }
     let fresh = match p.config.roots {
         .Some(roots) => try redis.Client.connect_with_roots(p.config.connection, roots.clone()),
         .None => try redis.Client.connect(p.config.connection),
@@ -205,12 +205,12 @@ priv fn redis_error(e: redis.Error) -> aiogram.Error {
                 "NOAUTH" | "WRONGPASS" => "AuthenticationError", "MOVED" => "MovedError", "ASK" => "AskError",
                 "TRYAGAIN" => "TryAgainError", "CLUSTERDOWN" => "ClusterDownError", "MASTERDOWN" => "MasterDownError",
                 // Other codes stay in the text.
-                _ => return .Storage { name: "ResponseError", message: if code.is_empty() { s.message() } else { "$code ${s.message()}" } },
+                _ => return .Raised { class: "ResponseError", message: if code.is_empty() { s.message() } else { "$code ${s.message()}" }, bases: ["RedisError"] },
             }
             (class, s.message())
         },
     }
-    .Storage { name: move name, message: move message }
+    .Raised { class: move name, message: move message, bases: ["RedisError"] }
 }
 
 /// Parameters of [[Storage.Redis]], those of Python's `RedisStorage`.
@@ -362,15 +362,15 @@ pub layer EventIsolation.RedisWith(pool: RedisPool, lock: RedisLockOptions): Eve
 
 /// Takes the lock and returns its token.
 priv fn redis_acquire(pool: RedisPool, name: str, lock: RedisLockOptions) -> str needs { RedisHost } fails { aiogram.Error } {
-    let token = hex(std.sys.Random.bytes(16) catch { e => fail .Storage { name: "OSError", message: "$e" } })
+    let token = hex(std.sys.Random.bytes(16) catch { e => fail .Raised { class: "OSError", message: "$e" } })
     let started = std.sys.Clock.now()
     loop {
         if redis_try_acquire(pool, name, token, lock)? { return move token }
         let waited = (std.sys.Clock.now() - started).to_i64() + lock.sleep.ns
         let late = match lock.blocking_timeout { .Some(d) => waited > d.ns, .None => false }
-        if !lock.blocking || late { fail .Storage { name: "LockError", message: "Unable to acquire lock within the time specified" } }
+        if !lock.blocking || late { fail .Raised { class: "LockError", message: "Unable to acquire lock within the time specified", bases: ["RedisError", "ValueError"] } }
         std.time.sleep(lock.sleep)
-        if std.tasks.scope_cancelled() { fail .Storage { name: "CancelledError", message: "cancelled while waiting for the lock of a key" } }
+        if std.tasks.scope_cancelled() { fail .Raised { class: "CancelledError", message: "cancelled while waiting for the lock of a key" } }
     }
 }
 priv fn hex(bytes: [u8]) -> str {
@@ -413,6 +413,6 @@ priv fn redis_release(pool: RedisPool, name: str, token: str, lock: RedisLockOpt
         }
     }?
     if released { return }
-    if lock.raise_on_release_error { fail .Storage { name: "LockNotOwnedError", message: "Cannot release a lock that's no longer owned" } }
+    if lock.raise_on_release_error { fail .Raised { class: "LockNotOwnedError", message: "Cannot release a lock that's no longer owned", bases: ["LockError", "RedisError", "ValueError"] } }
     std.Log.log(.Warn, "redis.lock", "Lock was unlocked or no longer owned when exiting context manager.")
 }

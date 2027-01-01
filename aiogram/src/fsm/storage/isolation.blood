@@ -26,7 +26,7 @@ pub layer EventIsolation.Simple: EventIsolation {
             let owned = table.with { mut t => lock_stop_waiting(mut t, line, id) }
             if !granted {
                 if owned { table.with { mut t => lock_leave(mut t, line) } }
-                fail .Storage { name: "CancelledError", message: "cancelled while waiting for the lock of a key" }
+                fail .Raised { class: "CancelledError", message: "cancelled while waiting for the lock of a key" }
             }
         }
         defer table.with { mut t => lock_leave(mut t, line) }

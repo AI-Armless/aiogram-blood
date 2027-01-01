@@ -74,7 +74,7 @@ pub fn Client.command(c: Client, db: str, move command: Vec<Field>, sequence: Op
                 std.sync.Shared.with_mutex(c.state) { mut s => s.idle.push_linear(move conn) }
                 match refusal(reply) {
                     .None => return move reply,
-                    .Some(.Storage { name, .. }) if name == "NotPrimaryError" && elections == 0 => {
+                    .Some(.Raised { class, .. }) if class == "NotPrimaryError" && elections == 0 => {
                         // Another server has been elected.
                         elections += 1
                         std.sync.Shared.with_mutex(c.state) { mut s => s.primary = .None }
@@ -85,7 +85,7 @@ pub fn Client.command(c: Client, db: str, move command: Vec<Field>, sequence: Op
             },
             .Err(e) => {
                 close_conn(move conn)
-                if !(reused && e is .Storage { name, .. } && name == "AutoReconnect") { fail e }
+                if !(reused && e is .Raised { class, .. } && class == "AutoReconnect") { fail e }
             },
         }
     }
@@ -163,7 +163,7 @@ priv fn refusal(reply: [Field]) -> Option<aiogram.Error> {
     }
     .None
 }
-priv fn server_error(e: [Field], name: str) -> aiogram.Error { .Storage { name: name.clone(), message: words(get(e, "errmsg")) } }
+priv fn server_error(e: [Field], name: str) -> aiogram.Error { .Raised { class: name.clone(), message: words(get(e, "errmsg")), bases: ["PyMongoError"] } }
 
 /// Finds the primary and connects to it, asking again until `serverSelectionTimeoutMS` is over.
 priv fn Client.connect_primary(c: Client) -> Conn needs { MongoHost } fails { aiogram.Error } {
@@ -192,9 +192,9 @@ priv fn Client.connect_primary(c: Client) -> Conn needs { MongoHost } fails { ai
         }
         let now = std.sys.Clock.now()
         if now >= until {
-            fail .Storage { name: "ServerSelectionTimeoutError", message: "${std.text.join(reasons, ", ")}, Timeout: ${c.config.server_selection_timeout_ms / 1000}s" }
+            fail .Raised { class: "ServerSelectionTimeoutError", message: "${std.text.join(reasons, ", ")}, Timeout: ${c.config.server_selection_timeout_ms / 1000}s", bases: ["PyMongoError"] }
         }
-        if std.tasks.scope_cancelled() { fail .Storage { name: "CancelledError", message: "cancelled while looking for the MongoDB primary" } }
+        if std.tasks.scope_cancelled() { fail .Raised { class: "CancelledError", message: "cancelled while looking for the MongoDB primary" } }
         std.time.sleep(std.time.nanos(std.num.min<u64>(until - now, 500_000_000)))
     }
 }
@@ -262,7 +262,7 @@ priv fn members_of(hello: [Field]) -> Vec<(str, u16)> {
 /// SCRAM-SHA-256 (RFC 7677).
 priv fn log_in(mut c: Conn, config: Config, hello: [Field], until: u64) needs { MongoHost } fails { aiogram.Error } {
     if get(hello, "saslSupportedMechs") is .Some(.Array(all)) && !all.contains(.Str("SCRAM-SHA-256")) {
-        fail .Misuse { message: "user '${config.username}' of database '${config.auth_source}' has no SCRAM-SHA-256 credentials, and no other mechanism is supported" }
+        fail .Raised { class: "ConfigurationError", bases: ["PyMongoError"], message: "user '${config.username}' of database '${config.auth_source}' has no SCRAM-SHA-256 credentials, and no other mechanism is supported" }
     }
     let password = prepared_password(config.password)?
     let nonce = std.enc.base64_str(std.sys.Random.bytes(24) catch { e => fail net_error("$e") }, .Standard)
@@ -280,7 +280,7 @@ priv fn log_in(mut c: Conn, config: Config, hello: [Field], until: u64) needs { 
     scram.verify_server_final(signature) catch { e => fail auth_error(e) }
     // Servers before 4.4 want one more, empty message.
     if number(get(checked, "done")) != 1 && number(get(sasl_continue(mut c, config, id, "", until)?, "done")) != 1 {
-        fail .Storage { name: "OperationFailure", message: "SASL conversation failed to complete." }
+        fail .Raised { class: "OperationFailure", message: "SASL conversation failed to complete.", bases: ["PyMongoError"] }
     }
 }
 priv fn sasl_continue(mut c: Conn, config: Config, id: i64, text: str, until: u64) -> Vec<Field> needs { MongoHost } fails { aiogram.Error } {
@@ -291,7 +291,8 @@ priv fn sasl_continue(mut c: Conn, config: Config, id: i64, text: str, until: u6
     move answer
 }
 priv fn auth_error(e: pg.Error) -> aiogram.Error {
-    .Storage { name: "OperationFailure", message: match e { .Auth(m) => m.clone(), _ => "$e" } }
+    let message = match e { .Auth(m) => m.clone(), _ => "$e" }
+    .Raised { class: "OperationFailure", message: move message, bases: ["PyMongoError"] }
 }
 priv fn binary(text: str) -> Bson {
     let out = std.bytes.Bytes.new()

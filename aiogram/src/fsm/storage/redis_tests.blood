@@ -134,7 +134,7 @@ priv fn unused_url() -> str needs { std.sys.Net } fails { std.sys.IoError } {
 test "a server that isn't there is a connection error" {
     provide { Plain } {
         provide { aiogram.fsm.Storage.RedisUrl(unused_url()?, .{}) } {
-            assert (try aiogram.fsm.Storage.get_state(key())) is .Err(.Storage { name, .. }) && name == "ConnectionError"
+            assert (try aiogram.fsm.Storage.get_state(key())) is .Err(.Raised { class, .. }) && class == "ConnectionError"
         }
     }
 }
@@ -172,7 +172,7 @@ priv fn context() -> aiogram.Context fails { aiogram.Error } {
     aiogram.Context { bot: aiogram.Bot.new("42:TEST")?, update: aiogram.types.Update { update_id: 1 }, raw: .Null, event_type: "update" }
 }
 priv fn outcome(r: Result<aiogram.Outcome, aiogram.Error>) -> str {
-    match r { .Ok(.Done) => "done", .Ok(_) => "?", .Err(.Storage { name, message }) => "$name: $message", .Err(e) => "$e" }
+    match r { .Ok(.Done) => "done", .Ok(_) => "?", .Err(.Raised { class, message, .. }) => "$class: $message", .Err(e) => "$e" }
 }
 /// Takes a lock against the script: the commands, with `T` for the tokens, and what came out.
 priv fn lock_run(listener: std.os.Fd, script: [[str; 4]]) -> (str, str) needs { std.sys.Net, std.tasks.Tasks, aiogram.fsm.EventIsolation } fails { aiogram.Error } {
@@ -233,7 +233,7 @@ test "urls" {
         ("redis://x?db=y", "Invalid value for 'db' in connection URL."),
         ("unix:///run/redis.sock", "unix:// sockets are not supported, use redis://"),
         ("rediss://x?ssl_cert_reqs=none", "option 'ssl_cert_reqs' of the Redis URL is not supported"),
-    ] { assert (try aiogram.fsm.RedisConfig.from_url(url)) is .Err(.Misuse { message }) && message == want }
+    ] { assert (try aiogram.fsm.RedisConfig.from_url(url)) is .Err(.Raised { message, .. }) && message == want }
 }
 
 test "floats are written like Python writes them" {

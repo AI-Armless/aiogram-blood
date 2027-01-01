@@ -49,7 +49,7 @@ test "a group with states" {
     assert g.state("state1")?.full_name() == .Some("MyGroup:state1")
     assert g.state("state1")?.group == .Some("MyGroup")
     assert g.matches(.Some("MyGroup:state1")) && g.matches(.Some("MyGroup:state2")) && !g.matches(.Some("MyGroup:state3"))
-    assert (try g.state("state3")) is .Err(.Misuse { message }) && message == "group 'MyGroup' has no state 'state3'"
+    assert (try g.state("state3")) is .Err(.Raised { message, .. }) && message == "group 'MyGroup' has no state 'state3'"
 }
 
 test "a nested group" {

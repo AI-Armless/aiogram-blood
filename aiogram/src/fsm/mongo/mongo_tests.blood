@@ -49,12 +49,12 @@ test "types without a JSON form survive a round trip" {
 
 test "what BSON can't hold is refused" {
     let big = std.json.Value.parse("9223372036854775808")?
-    assert (try aiogram.fsm.mongo.Bson.from_json(big)) is .Err(.Storage { name, .. }) && name == "OverflowError"
+    assert (try aiogram.fsm.mongo.Bson.from_json(big)) is .Err(.Raised { class, .. }) && class == "OverflowError"
     let out = std.bytes.Bytes.new()
-    assert (try aiogram.fsm.mongo.push_document([aiogram.fsm.mongo.field("a\0b", .Null)], mut out)) is .Err(.Storage { name, .. }) && name == "InvalidDocument"
+    assert (try aiogram.fsm.mongo.push_document([aiogram.fsm.mongo.field("a\0b", .Null)], mut out)) is .Err(.Raised { class, .. }) && class == "InvalidDocument"
     for damaged in ["", "05000000", "0500000001", "0600000000", "0b00000010610005000000", "ffffffff00", "0e00000002610000000000000000", "080000007a610000"] {
         let at: u64 = 0
-        assert (try aiogram.fsm.mongo.read_document(std.enc.hex_decode_vec(damaged)?, mut at)) is .Err(.Storage { name, .. }) && name == "InvalidBSON"
+        assert (try aiogram.fsm.mongo.read_document(std.enc.hex_decode_vec(damaged)?, mut at)) is .Err(.Raised { class, .. }) && class == "InvalidBSON"
     }
 }
 
@@ -70,12 +70,12 @@ test "connection strings" {
         ("mongodb://h/?authMechanism=SCRAM-SHA-1", "authMechanism SCRAM-SHA-1 is not supported, only SCRAM-SHA-256"),
         ("mongodb://h/?tls=maybe", "The value of tls must be 'true' or 'false'"),
         ("mongodb://h,", "Empty host (or extra comma in host list)"),
-    ] { assert (try aiogram.fsm.mongo.Config.from_url(url)) is .Err(.Misuse { message }) && message == want }
+    ] { assert (try aiogram.fsm.mongo.Config.from_url(url)) is .Err(.Raised { message, .. }) && message == want }
 }
 
 test "passwords that need normalization are refused" {
     for fine in ["", "p@ss W0rd~", "пароль Ёё", "漢字かな한글"] { assert aiogram.fsm.mongo.prepared_password(fine)? == fine }
-    for bad in ["tab\t", "Ⅸ", "e\u{301}", "a\u{a0}b", "😀"] { assert (try aiogram.fsm.mongo.prepared_password(bad)) is .Err(.Misuse { .. }) }
+    for bad in ["tab\t", "Ⅸ", "e\u{301}", "a\u{a0}b", "😀"] { assert (try aiogram.fsm.mongo.prepared_password(bad)) is .Err(.Raised { .. }) }
 }
 
 priv struct Seen { log: Vec<str>, last: str }
@@ -181,7 +181,7 @@ test "reading, and deleting a document nothing is left of" {
                 said.push(shown(try aiogram.fsm.Storage.set_data(key(), Map.new())))
                 said.push(shown(try aiogram.fsm.Storage.set_state(key(), .None)))
                 said.push(data_shown(try aiogram.fsm.Storage.update_data(key(), object(r#"{"foo":"bar"}"#))))
-                said.push(match (try aiogram.fsm.Storage.set_state(key(), .Some("s"))) { .Err(.Storage { name, message }) => "$name: $message", _ => "?" })
+                said.push(match (try aiogram.fsm.Storage.set_state(key(), .Some("s"))) { .Err(.Raised { class, message, .. }) => "$class: $message", _ => "?" })
             }
             assert said == ["nothing", "active", r#"{"foo": "bar"}"#, "()", "()", "()", "{}", "DuplicateKeyError: E11000"]
             let find = r#"{"find":"c","filter":ID,"limit":1,"singleBatch":true,"$db":"d"}"#.replace("ID", id)
