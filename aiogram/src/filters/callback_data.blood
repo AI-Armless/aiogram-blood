@@ -328,6 +328,8 @@ impl CallbackField for std.Uuid {
         if s.starts_with("urn:uuid:") { s = s[9..s.len()].clone() }
         else if s.starts_with("{") && s.ends_with("}") && s.len() == 38 { s = s[1..37].clone() }
         let bad = BadPart { message: "Input should be a valid UUID" }
+        // Anyone can send this text, and a cut inside of a letter of several bytes would end the program.
+        for i in 0..s.len() { if s.byte(i) >= 128 { fail bad } }
         if s.len() == 32 && !s.contains("-") { s = "${s[0..8]}-${s[8..12]}-${s[12..16]}-${s[16..20]}-${s[20..32]}" }
         if s.len() != 36 { fail bad }
         std.Uuid.parse(s) catch { _ => fail bad }

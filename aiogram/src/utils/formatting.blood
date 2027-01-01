@@ -514,6 +514,7 @@ pub fn Text.slice(t: Text, start: Option<i64> = .None, stop: Option<i64> = .None
     if from == 0 && stop is .None { return rebuilt(t.kind, t.body.clone(), t.params.clone())? }
     let to = stop ?? t.len()
     if from == to { return rebuilt(t.kind, [], t.params.clone())? }
+    from = std.num.max(from, 0)
     let nodes: Vec<Node> = []
     let position: i64 = 0
     for node in t.body {
