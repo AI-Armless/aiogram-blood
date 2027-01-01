@@ -1,0 +1,297 @@
+/// Chats and their members: memberships, settings, invite links and join requests.
+namespace aiogram.testing
+
+// -- membership
+
+/// The place of a member who isn't the chat's owner, or a refusal: an owner's standing is not the
+/// bot's to take away, whichever method tries.
+priv fn not_the_owner(mut w: World, c: u64, user_id: i64) -> u64 fails { ApiRejection } {
+    let m = w.member_at(c, user_id)
+    if w.chats[c].members[m].status == "creator" {
+        // TDLib's text, from its supergroup and channel path. In a basic group the server decides,
+        // and its answer isn't in the open source; this is its usual one.
+        fail (if w.chats[c].r#type == "group" { rejections.CHAT_ADMIN_REQUIRED } else { rejections.OWNER_PROTECTED }).reject()
+    }
+    m
+}
+priv fn handle_ban(mut w: World, m: aiogram.methods.BanChatMember) -> bool fails { ApiRejection, WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    let i = not_the_owner(mut w, c, m.user_id)?
+    // The Bot API applies `until_date` for supergroups and channels only, so a ban in a basic group
+    // has no end, whatever end an earlier restriction had.
+    let until: Option<aiogram.types.DateTime> = if w.chats[c].r#type == "group" { .None } else { normalize_until(w, m.until_date) }
+    w.chats[c].members[i].set_status("kicked")
+    w.chats[c].members[i].until_date = until
+    // A banned user can't join, so a pending request of theirs goes too: approving it would
+    // otherwise lift the ban.
+    let _ = w.chats[c].join_requests.remove(m.user_id)
+    true
+}
+/// The place of the chat a call names, refused unless it is a supergroup or a channel, as the Bot
+/// API server refuses unbanning and promoting elsewhere.
+priv fn supergroup_or_channel(w: World, chat_id: aiogram.types.ChatIdUnion) -> u64 fails { ApiRejection, WorldLookupError } {
+    let c = w.resolve_chat(chat_id)?
+    if !(w.chats[c].r#type is "supergroup" | "channel") { fail rejections.SUPERGROUP_OR_CHANNEL_ONLY.reject() }
+    c
+}
+/// Leaves the user free to join, and outside the chat: by default the Bot API also removes a user
+/// who is a member. `only_if_banned` leaves anyone who isn't banned as they are.
+priv fn handle_unban(mut w: World, m: aiogram.methods.UnbanChatMember) -> bool fails { ApiRejection, WorldLookupError } {
+    let c = supergroup_or_channel(w, m.chat_id)?
+    let i = w.member_at(c, m.user_id)
+    if m.only_if_banned == .Some(true) && w.chats[c].members[i].status != "kicked" { return true }
+    let _ = not_the_owner(mut w, c, m.user_id)?
+    w.chats[c].members[i].set_status("left")
+    true
+}
+/// Promotes or demotes a member and keeps exactly the rights the request granted.
+///
+/// `promoteChatMember` sets every right on each call, so a right the request doesn't pass isn't
+/// granted. Demotion is a request that grants nothing; any right, `is_anonymous` alone included,
+/// keeps the member an administrator. Demotion drops the custom title, which is an administrator's,
+/// and keeps the tag, which belongs to the membership.
+priv fn handle_promote(mut w: World, m: aiogram.methods.PromoteChatMember) -> bool fails { ApiRejection, WorldLookupError } {
+    let c = supergroup_or_channel(w, m.chat_id)?
+    let i = not_the_owner(mut w, c, m.user_id)?
+    let bot_id: Option<i64> = .Some(w.bot_user.id)
+    let was_administrator = w.chats[c].members[i].status == "administrator"
+    let promoted_by = w.chats[c].members[i].promoted_by
+    // The bot may edit only the administrators it promoted, which is what `can_be_edited` reports.
+    if was_administrator && promoted_by is .Some(_) && promoted_by != bot_id { fail rejections.NO_RIGHTS_TO_EDIT_ADMINISTRATOR.reject() }
+    let granted = aiogram.types.ChatAdministratorRights {
+        is_anonymous: m.is_anonymous ?? false, can_manage_chat: m.can_manage_chat ?? false, can_delete_messages: m.can_delete_messages ?? false,
+        can_manage_video_chats: m.can_manage_video_chats ?? false, can_restrict_members: m.can_restrict_members ?? false,
+        can_promote_members: m.can_promote_members ?? false, can_change_info: m.can_change_info ?? false, can_invite_users: m.can_invite_users ?? false,
+        can_post_stories: m.can_post_stories ?? false, can_edit_stories: m.can_edit_stories ?? false, can_delete_stories: m.can_delete_stories ?? false,
+        can_send_welcome_messages: m.can_send_welcome_messages ?? false,
+        can_post_messages: .Some(m.can_post_messages ?? false), can_edit_messages: .Some(m.can_edit_messages ?? false),
+        can_pin_messages: .Some(m.can_pin_messages ?? false), can_manage_topics: .Some(m.can_manage_topics ?? false),
+        can_manage_direct_messages: .Some(m.can_manage_direct_messages ?? false), can_manage_tags: .Some(m.can_manage_tags ?? false),
+    }
+    if granted == no_administrator_rights() {
+        // Demotion takes away an administrator's standing only: it neither lifts a restriction or a
+        // ban nor brings anyone in.
+        if was_administrator { w.chats[c].members[i].set_status("member") }
+        w.chats[c].members[i].rights = .None
+        w.chats[c].members[i].custom_title = .None
+        return true
+    }
+    w.chats[c].members[i].set_status("administrator")
+    w.chats[c].members[i].rights = .Some(move granted)
+    // Editing an administrator's rights doesn't make the bot the one who promoted them.
+    if !was_administrator { w.chats[c].members[i].promoted_by = bot_id }
+    true
+}
+/// Restricts a member and keeps what the request actually grants, see [[granted_permissions]].
+/// Granting every permission lifts a restriction. Restricting is for supergroups only.
+priv fn handle_restrict(mut w: World, m: aiogram.methods.RestrictChatMember) -> bool fails { ApiRejection, WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    if w.chats[c].r#type != "supergroup" { fail rejections.SUPERGROUPS_ONLY.reject() }
+    let i = not_the_owner(mut w, c, m.user_id)?
+    let granted = granted_permissions(m.permissions, m.use_independent_chat_permissions ?? false)
+    if granted == default_chat_permissions() {
+        if w.chats[c].members[i].status == "restricted" { w.chats[c].members[i].lift_restriction() }
+        return true
+    }
+    let until = normalize_until(w, m.until_date)
+    w.chats[c].members[i].set_status("restricted")
+    w.chats[c].members[i].permissions = .Some(move granted)
+    w.chats[c].members[i].rights = .None
+    w.chats[c].members[i].until_date = until
+    true
+}
+priv fn handle_leave(mut w: World, m: aiogram.methods.LeaveChat) -> bool fails { WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    let i = w.member_at(c, w.bot_user.id)
+    // Leaving is leaving however it happens: a restriction outlives it.
+    w.chats[c].members[i].join_or_leave("left")
+    true
+}
+priv fn handle_get_chat_member(mut w: World, m: aiogram.methods.GetChatMember) -> aiogram.types.ChatMemberUnion fails { WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    let user = w.user(m.user_id)?.as_user()
+    let i = w.member_at(c, m.user_id)
+    w.chats[c].members[i].as_chat_member(user, w.chats[c].r#type, .Some(w.bot_user.id))
+}
+priv fn handle_get_chat_member_count(mut w: World, m: aiogram.methods.GetChatMemberCount) -> i64 fails { WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    w.chats[c].present_members(w.now).len().to_i64()
+}
+/// The chat's administrators, the owner first and the others by id. Telegram leaves out bots other
+/// than the caller unless `return_bots` is passed.
+priv fn handle_get_chat_administrators(w: World, m: aiogram.methods.GetChatAdministrators) -> Vec<aiogram.types.ChatMemberUnion> fails { WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    let found: Vec<MemberState> = []
+    for member in w.chats[c].members {
+        if !is_administrator(member.status) { continue }
+        if m.return_bots != .Some(true) && member.user_id != w.bot_user.id && w.user(member.user_id)?.is_bot { continue }
+        found.push(member.clone())
+    }
+    found.sort_by_key { member => (member.status != "creator", member.user_id) }
+    let out: Vec<aiogram.types.ChatMemberUnion> = []
+    for member in found { out.push(member.as_chat_member(w.user(member.user_id)?.as_user(), w.chats[c].r#type, .Some(w.bot_user.id))) }
+    move out
+}
+
+priv fn handle_set_custom_title(mut w: World, m: aiogram.methods.SetChatAdministratorCustomTitle) -> bool fails { ApiRejection, WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    let _ = w.user(m.user_id)?
+    let i = w.member_at(c, m.user_id)
+    if !is_administrator(w.chats[c].members[i].status) { fail rejections.NOT_AN_ADMINISTRATOR.reject() }
+    // The title is the bot's to set only on an administrator it promoted, as for
+    // `promoteChatMember`.
+    if w.chats[c].members[i].promoted_by is .Some(by) && by != w.bot_user.id { fail rejections.NO_RIGHTS_TO_CHANGE_CUSTOM_TITLE.reject() }
+    w.chats[c].members[i].custom_title = .Some(m.custom_title.clone())
+    true
+}
+/// A tag belongs to a regular member; an administrator carries a custom title instead.
+priv fn handle_set_member_tag(mut w: World, m: aiogram.methods.SetChatMemberTag) -> bool fails { ApiRejection, WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    let _ = w.user(m.user_id)?
+    let i = w.member_at(c, m.user_id)
+    if !(w.chats[c].members[i].status is "member" | "restricted") { fail rejections.NOT_A_REGULAR_MEMBER.reject() }
+    // A restriction outlives leaving, but a user outside the chat isn't one of its members to tag.
+    if !w.chats[c].members[i].is_present() { fail rejections.USER_NOT_A_MEMBER.reject() }
+    w.chats[c].members[i].tag = m.tag.clone()
+    true
+}
+
+// -- the chat itself
+
+/// The chat as the Bot API reports it.
+priv fn handle_get_chat(mut w: World, m: aiogram.methods.GetChat) -> std.json.Value fails { WorldLookupError, SynthesisError } {
+    let c = w.resolve_chat(m.chat_id)?
+    let info = pairs_of(w.synthesize_with({ ctx => try synthesize("ChatFullInfo", mut ctx, "chat") })?)
+    let chat = w.chats[c].as_chat()
+    for name in ["id", "type", "title", "username", "first_name", "last_name", "is_forum"] { set_pair(mut info, name, pair_value(pairs_of(to_value(chat)), name)) }
+    set_pair(mut info, "description", to_value(w.chats[c].description))
+    set_pair(mut info, "permissions", to_value(w.chats[c].permissions))
+    set_pair(mut info, "photo", to_value(w.chats[c].photo))
+    set_pair(mut info, "sticker_set_name", to_value(w.chats[c].sticker_set_name))
+    let link: std.json.Value = match w.chats[c].primary_invite_link_at() { .Some(i) => .Str(w.chats[c].invite_links[i].invite_link.clone()), .None => .Null }
+    set_pair(mut info, "invite_link", move link)
+    let community: std.json.Value = match w.chats[c].community_id { .Some(id) => to_value(w.community(id)?.as_community()), .None => .Null }
+    set_pair(mut info, "community", move community)
+    object_of(info)
+}
+/// The place of a chat that can be administered: a private chat can't.
+priv fn administrable(w: World, chat_id: aiogram.types.ChatIdUnion) -> u64 fails { ApiRejection, WorldLookupError } {
+    let c = w.resolve_chat(chat_id)?
+    if w.chats[c].r#type == "private" { fail rejections.SUPERGROUP_OR_CHANNEL_ONLY.reject() }
+    c
+}
+priv fn handle_set_chat_title(mut w: World, m: aiogram.methods.SetChatTitle) -> bool fails { ApiRejection, WorldLookupError } {
+    let c = administrable(w, m.chat_id)?
+    w.chats[c].title = .Some(m.title.clone())
+    w.service_message(c) { about => about.new_chat_title = .Some(m.title.clone()) }?
+    true
+}
+priv fn handle_set_chat_description(mut w: World, m: aiogram.methods.SetChatDescription) -> bool fails { ApiRejection, WorldLookupError } {
+    w.chats[administrable(w, m.chat_id)?].description = m.description.clone()
+    true
+}
+/// Stores what the request grants, which the bot's sends and a user's topics then obey.
+priv fn handle_set_chat_permissions(mut w: World, m: aiogram.methods.SetChatPermissions) -> bool fails { ApiRejection, WorldLookupError } {
+    w.chats[administrable(w, m.chat_id)?].permissions = .Some(granted_permissions(m.permissions, m.use_independent_chat_permissions ?? false))
+    true
+}
+priv fn handle_set_chat_sticker_set(mut w: World, m: aiogram.methods.SetChatStickerSet) -> bool fails { ApiRejection, WorldLookupError } {
+    w.chats[administrable(w, m.chat_id)?].sticker_set_name = .Some(m.sticker_set_name.clone())
+    true
+}
+priv fn handle_delete_chat_sticker_set(mut w: World, m: aiogram.methods.DeleteChatStickerSet) -> bool fails { ApiRejection, WorldLookupError } {
+    w.chats[administrable(w, m.chat_id)?].sticker_set_name = .None
+    true
+}
+priv fn handle_delete_chat_photo(mut w: World, m: aiogram.methods.DeleteChatPhoto) -> bool fails { ApiRejection, WorldLookupError } {
+    let c = administrable(w, m.chat_id)?
+    w.chats[c].photo = .None
+    w.service_message(c) { about => about.delete_chat_photo = .Some(true) }?
+    true
+}
+
+// -- join requests
+
+/// Takes the pending request of a user out of the chat a call names.
+priv fn pending_request(mut w: World, chat_id: aiogram.types.ChatIdUnion, user_id: i64) -> u64 fails { ApiRejection, WorldLookupError } {
+    let c = w.resolve_chat(chat_id)?
+    if !w.chats[c].join_requests.remove(user_id) { fail rejections.JOIN_REQUEST_NOT_PENDING.reject() }
+    c
+}
+priv fn handle_approve_join_request(mut w: World, m: aiogram.methods.ApproveChatJoinRequest) -> bool fails { ApiRejection, WorldLookupError } {
+    let c = pending_request(mut w, m.chat_id, m.user_id)?
+    // An approved user joins as any other does: a restriction stays.
+    let i = w.member_at(c, m.user_id)
+    w.chats[c].members[i].join_or_leave("member")
+    true
+}
+priv fn handle_decline_join_request(mut w: World, m: aiogram.methods.DeclineChatJoinRequest) -> bool fails { ApiRejection, WorldLookupError } {
+    let _ = pending_request(mut w, m.chat_id, m.user_id)?
+    true
+}
+
+// -- invite links
+
+/// The one period the Bot API takes for a subscription, in seconds: 30 days.
+pub const SUBSCRIPTION_PERIOD: i64 = 2_592_000
+
+/// Unique and the same on every run, so a test can follow a link across calls.
+priv fn next_invite_link(mut w: World) -> str { "https://t.me/+${w.next_query_id()}" }
+priv fn shown_link(w: World, c: u64, i: u64) -> aiogram.types.ChatInviteLink fails { WorldLookupError } {
+    w.chats[c].invite_links[i].as_chat_invite_link(w.user(w.chats[c].invite_links[i].creator_id)?.as_user())
+}
+priv fn handle_create_invite_link(mut w: World, m: aiogram.methods.CreateChatInviteLink) -> aiogram.types.ChatInviteLink fails { WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    let invite_link = next_invite_link(mut w)
+    w.chats[c].invite_links.push(InviteLinkState {
+        invite_link: move invite_link, creator_id: w.bot_user.id, name: m.name.clone(), expire_date: date_in(m.expire_date),
+        member_limit: m.member_limit, creates_join_request: m.creates_join_request ?? false,
+    })
+    shown_link(w, c, w.chats[c].invite_links.len() - 1)?
+}
+priv fn handle_create_subscription_invite_link(mut w: World, m: aiogram.methods.CreateChatSubscriptionInviteLink) -> aiogram.types.ChatInviteLink fails { ApiRejection, WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    // A period given as a duration reaches the session as a date that far from now.
+    let asked = match date_in(.Some(m.subscription_period.clone())) { .Some(date) => date.unix, .None => 0 }
+    if asked != SUBSCRIPTION_PERIOD && asked != whole_second(w) + SUBSCRIPTION_PERIOD { fail rejections.SUBSCRIPTION_PERIOD.with([("period", "$SUBSCRIPTION_PERIOD")]) }
+    let invite_link = next_invite_link(mut w)
+    w.chats[c].invite_links.push(InviteLinkState {
+        invite_link: move invite_link, creator_id: w.bot_user.id, name: m.name.clone(), subscription_period: .Some(SUBSCRIPTION_PERIOD), subscription_price: .Some(m.subscription_price),
+    })
+    shown_link(w, c, w.chats[c].invite_links.len() - 1)?
+}
+priv fn handle_edit_invite_link(mut w: World, m: aiogram.methods.EditChatInviteLink) -> aiogram.types.ChatInviteLink fails { ApiRejection, WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    let i = w.chats[c].invite_link_at(m.invite_link)?
+    w.chats[c].invite_links[i].name = m.name.clone()
+    w.chats[c].invite_links[i].expire_date = date_in(m.expire_date)
+    w.chats[c].invite_links[i].member_limit = m.member_limit
+    w.chats[c].invite_links[i].creates_join_request = m.creates_join_request ?? false
+    shown_link(w, c, i)?
+}
+/// Only the name can be edited; the terms of the subscription stay.
+priv fn handle_edit_subscription_invite_link(mut w: World, m: aiogram.methods.EditChatSubscriptionInviteLink) -> aiogram.types.ChatInviteLink fails { ApiRejection, WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    let i = w.chats[c].invite_link_at(m.invite_link)?
+    if w.chats[c].invite_links[i].subscription_period is .None { fail rejections.NOT_A_SUBSCRIPTION_LINK.reject() }
+    w.chats[c].invite_links[i].name = m.name.clone()
+    shown_link(w, c, i)?
+}
+priv fn handle_revoke_invite_link(mut w: World, m: aiogram.methods.RevokeChatInviteLink) -> aiogram.types.ChatInviteLink fails { ApiRejection, WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    let i = w.chats[c].invite_link_at(m.invite_link)?
+    let was_primary = w.chats[c].invite_links[i].is_primary && !w.chats[c].invite_links[i].is_revoked
+    w.chats[c].invite_links[i].is_revoked = true
+    // Telegram makes a new one when the primary link is revoked.
+    if was_primary {
+        let url = next_invite_link(mut w)
+        let _ = w.chats[c].replace_primary_invite_link(url, w.bot_user.id)
+    }
+    shown_link(w, c, i)?
+}
+priv fn handle_export_invite_link(mut w: World, m: aiogram.methods.ExportChatInviteLink) -> str fails { WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    let url = next_invite_link(mut w)
+    let _ = w.chats[c].replace_primary_invite_link(url, w.bot_user.id)
+    move url
+}

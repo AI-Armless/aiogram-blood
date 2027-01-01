@@ -1,0 +1,64 @@
+/// The bot's own profile.
+namespace aiogram.testing
+
+priv fn scope_of(scope: Option<aiogram.types.Ref<aiogram.types.BotCommandScopeUnion>>, language_code: Option<str>) -> str {
+    scope_key(match aiogram.types.peek(scope) { .Some(s) => .Some(s.to_owned()), .None => .None }, language_code)
+}
+priv fn handle_set_my_commands(mut p: BotProfileState, m: aiogram.methods.SetMyCommands) -> bool {
+    p.commands.insert(scope_of(m.scope, m.language_code), m.commands.clone())
+    true
+}
+/// Exactly what was set for this scope and language, or nothing: the Bot API doesn't fall back to a
+/// broader scope here.
+priv fn handle_get_my_commands(p: BotProfileState, m: aiogram.methods.GetMyCommands) -> Vec<aiogram.types.BotCommand> {
+    p.commands.get_cloned(scope_of(m.scope, m.language_code)) ?? []
+}
+priv fn handle_delete_my_commands(mut p: BotProfileState, m: aiogram.methods.DeleteMyCommands) -> bool {
+    let _ = p.commands.shift_remove(scope_of(m.scope, m.language_code))
+    true
+}
+priv fn handle_set_my_name(mut p: BotProfileState, m: aiogram.methods.SetMyName) -> bool {
+    set_localized(mut p.name, m.language_code, m.name)
+    true
+}
+priv fn handle_get_my_name(w: World, m: aiogram.methods.GetMyName) -> aiogram.types.BotName {
+    aiogram.types.BotName { name: localized(w.profile.name, m.language_code) ?? w.bot_user.first_name.clone() }
+}
+priv fn handle_set_my_description(mut p: BotProfileState, m: aiogram.methods.SetMyDescription) -> bool {
+    set_localized(mut p.description, m.language_code, m.description)
+    true
+}
+priv fn handle_get_my_description(p: BotProfileState, m: aiogram.methods.GetMyDescription) -> aiogram.types.BotDescription {
+    aiogram.types.BotDescription { description: localized(p.description, m.language_code) ?? "" }
+}
+priv fn handle_set_my_short_description(mut p: BotProfileState, m: aiogram.methods.SetMyShortDescription) -> bool {
+    set_localized(mut p.short_description, m.language_code, m.short_description)
+    true
+}
+priv fn handle_get_my_short_description(p: BotProfileState, m: aiogram.methods.GetMyShortDescription) -> aiogram.types.BotShortDescription {
+    aiogram.types.BotShortDescription { short_description: localized(p.short_description, m.language_code) ?? "" }
+}
+/// Omitting the rights clears them.
+priv fn handle_set_default_admin_rights(mut p: BotProfileState, m: aiogram.methods.SetMyDefaultAdministratorRights) -> bool {
+    let for_channels = m.for_channels ?? false
+    match aiogram.types.peek(m.rights) {
+        .Some(rights) => p.default_admin_rights.insert(for_channels, rights.to_owned()),
+        .None => { let _ = p.default_admin_rights.shift_remove(for_channels) },
+    }
+    true
+}
+priv fn handle_get_default_admin_rights(p: BotProfileState, m: aiogram.methods.GetMyDefaultAdministratorRights) -> aiogram.types.ChatAdministratorRights {
+    p.default_admin_rights.get_cloned(m.for_channels ?? false) ?? no_administrator_rights()
+}
+priv fn handle_set_chat_menu_button(mut w: World, m: aiogram.methods.SetChatMenuButton) -> bool fails { WorldLookupError } {
+    if m.chat_id is .Some(id) { let _ = w.resolve_chat(.Id(id))? }
+    let button: aiogram.types.MenuButtonUnion = match aiogram.types.peek(m.menu_button) { .Some(b) => b.to_owned(), .None => .Default(aiogram.types.MenuButtonDefault {}) }
+    w.profile.menu_buttons.insert(m.chat_id, move button)
+    true
+}
+/// A chat with no button of its own reports the one for everyone else.
+priv fn handle_get_chat_menu_button(w: World, m: aiogram.methods.GetChatMenuButton) -> aiogram.types.MenuButtonUnion fails { WorldLookupError } {
+    if m.chat_id is .Some(id) { let _ = w.resolve_chat(.Id(id))? }
+    if w.profile.menu_buttons.get_view(m.chat_id) is .Some(button) { return button.to_owned() }
+    match w.profile.menu_buttons.get_view(.None) { .Some(button) => button.to_owned(), .None => .Default(aiogram.types.MenuButtonDefault {}) }
+}

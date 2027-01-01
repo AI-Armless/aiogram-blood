@@ -1,0 +1,174 @@
+/// Stars, gifts, and business accounts.
+namespace aiogram.testing
+
+/// A bot with a thousand stars and a customer.
+priv fn shop() -> (Environment, i64) fails { DeclarationError, WorldLookupError, ApiRejection } {
+    let b = Blueprint.new()
+    let customer = b.add_user("Customer")?
+    b.add_private_chat(customer)?
+    b.set_star_balance(1000)
+    let e = environment(mut b)?
+    (move e, customer)
+}
+priv fn balance(mut e: Environment) -> i64 fails { std.json.Bad, aiogram.Error } {
+    let stars: aiogram.types.StarAmount = ask(mut e, aiogram.methods.GetMyStarBalance {})?
+    stars.amount
+}
+/// Records a payment as the world does when a user pays, and gives its charge.
+priv fn paid(mut e: Environment, user: i64, amount: i64, is_subscription: bool = false) -> str {
+    let charge = "charge-${e.world.stars.charges.len() + 1}"
+    e.world.stars.charges.push(ChargeState { id: charge.clone(), user_id: user, amount, is_subscription })
+    e.world.stars.record(charge, amount, e.world.next_date(), .Some(charge.clone()), .Some(user))
+    move charge
+}
+priv fn gifts(mut e: Environment, user: i64) -> aiogram.types.OwnedGifts fails { std.json.Bad, aiogram.Error } { ask(mut e, aiogram.methods.GetUserGifts { user_id: user })? }
+priv fn gift_to(user: i64, gift_id: str = "gift-heart") -> aiogram.methods.SendGift { aiogram.methods.SendGift { gift_id: gift_id.clone(), user_id: .Some(user) } }
+
+test "the balance is the sum of the transactions" {
+    let s = shop()?
+    assert balance(mut s.0)? == 1000
+    paid(mut s.0, s.1, 100)
+    paid(mut s.0, s.1, 40)
+    run(mut s.0, gift_to(s.1))?
+    assert balance(mut s.0)? == 1090 && s.0.world.stars.balance() == 1090
+    let all: aiogram.types.StarTransactions = ask(mut s.0, aiogram.methods.GetStarTransactions {})?
+    assert [t.amount for t in all.transactions][0] == 100 && all.transactions.len() == 3 && all.transactions[2].amount == 50 && all.transactions[2].source is .None
+    assert all.transactions[0].source is .Some(_) && all.transactions[0].receiver is .None
+}
+
+test "a payment is refunded once and to who paid" {
+    let s = shop()?
+    let other = s.0.world.bot_user.id
+    let charge = paid(mut s.0, s.1, 250)
+    let refund = aiogram.methods.RefundStarPayment { user_id: s.1, telegram_payment_charge_id: charge.clone() }
+    assert refusal(mut s.0, aiogram.methods.RefundStarPayment { user_id: other, ..refund.clone() })? == "CHARGE_NOT_PAID_BY($charge, $other)" && balance(mut s.0)? == 1250
+    run(mut s.0, refund.clone())?
+    assert balance(mut s.0)? == 1000 && s.0.world.stars.charges[0].is_refunded && refusal(mut s.0, move refund)? == "CHARGE_REFUNDED($charge)"
+    // The refund is a transaction of the same id, the other way.
+    let all: aiogram.types.StarTransactions = ask(mut s.0, aiogram.methods.GetStarTransactions {})?
+    assert all.transactions.len() == 2 && all.transactions[0].id == all.transactions[1].id && all.transactions[1].receiver is .Some(_)
+    assert refusal(mut s.0, aiogram.methods.RefundStarPayment { user_id: s.1, telegram_payment_charge_id: "never-happened" })?.contains("No star payment with charge id")
+}
+
+test "a subscription is cancelled and enabled again" {
+    let s = shop()?
+    let charge = paid(mut s.0, s.1, 250, true)
+    let edit = aiogram.methods.EditUserStarSubscription { user_id: s.1, telegram_payment_charge_id: charge.clone(), is_canceled: true }
+    run(mut s.0, edit.clone())?
+    assert s.0.world.stars.charges[0].is_subscription_canceled
+    run(mut s.0, aiogram.methods.EditUserStarSubscription { is_canceled: false, ..edit.clone() })?
+    assert !s.0.world.stars.charges[0].is_subscription_canceled
+    assert refusal(mut s.0, aiogram.methods.EditUserStarSubscription { telegram_payment_charge_id: "never-happened", ..move edit })?.contains("No star payment with charge id")
+}
+
+test "the gift catalogue is the same everywhere" {
+    let s = shop()?
+    let first: aiogram.types.Gifts = ask(mut s.0, aiogram.methods.GetAvailableGifts {})?
+    let second: aiogram.types.Gifts = ask(mut s.0, aiogram.methods.GetAvailableGifts {})?
+    assert first == second && first.gifts == gift_catalogue() && first.gifts[0].id == "gift-star" && first.gifts[0].star_count == 15
+}
+
+test "a sent gift is owned and paid for" {
+    let s = shop()?
+    run(mut s.0, gift_to(s.1))?
+    let owned = gifts(mut s.0, s.1)?
+    assert owned.total_count == 1 && balance(mut s.0)? == 950 && (match owned.gifts[0] { .Regular(g) => g.gift.id == "gift-heart" && g.convert_star_count == .Some(50), .Unique(_) => false })
+    run(mut s.0, aiogram.methods.SendGift { gift_id: "gift-star", chat_id: id(s.1) })?
+    let of_chat: aiogram.types.OwnedGifts = ask(mut s.0, aiogram.methods.GetChatGifts { chat_id: .Id(s.1) })?
+    assert of_chat.total_count == 2
+    assert refusal(mut s.0, gift_to(s.1, "gift-unicorn"))?.contains("gift catalogue") && refusal(mut s.0, aiogram.methods.SendGift { gift_id: "gift-star" })? == "GIFT_NEEDS_RECIPIENT"
+    // One the bot can't afford shows in the balance.
+    s.0.world.stars.opening_balance = 0
+    assert balance(mut s.0)? == -65
+}
+
+test "a gift is converted, upgraded and given away" {
+    let s = shop()?
+    for _ in 0..3 { run(mut s.0, gift_to(s.1))? }
+    let gift_ids = [g.owned_gift_id.clone() for g in s.0.world.owned_gifts]
+    assert balance(mut s.0)? == 850
+    run(mut s.0, aiogram.methods.ConvertGiftToStars { business_connection_id: "bc", owned_gift_id: gift_ids[0].clone() })?
+    assert balance(mut s.0)? == 900 && s.0.world.owned_gifts.len() == 2
+    run(mut s.0, aiogram.methods.UpgradeGift { business_connection_id: "bc", owned_gift_id: gift_ids[1].clone(), star_count: .Some(20) })?
+    run(mut s.0, aiogram.methods.UpgradeGift { business_connection_id: "bc", owned_gift_id: gift_ids[2].clone() })?
+    assert balance(mut s.0)? == 880 && s.0.world.owned_gift(gift_ids[1])?.is_unique && (match gifts(mut s.0, s.1)?.gifts[0] { .Unique(_) => true, .Regular(_) => false })
+    let transfer = aiogram.methods.TransferGift { business_connection_id: "bc", owned_gift_id: gift_ids[1].clone(), new_owner_chat_id: 987654 }
+    run(mut s.0, transfer.clone())?
+    assert balance(mut s.0)? == 880 && gifts(mut s.0, s.1)?.total_count == 1 && gifts(mut s.0, 987654)?.total_count == 1
+    run(mut s.0, aiogram.methods.TransferGift { star_count: .Some(30), ..transfer.clone() })?
+    assert balance(mut s.0)? == 850
+    let nobody = "nobody-owns-this"
+    assert refusal(mut s.0, aiogram.methods.TransferGift { owned_gift_id: nobody.clone(), ..move transfer })?.contains("not owned by anybody")
+    assert refusal(mut s.0, aiogram.methods.UpgradeGift { business_connection_id: "bc", owned_gift_id: nobody.clone() })?.contains("not owned by anybody") && refusal(mut s.0, aiogram.methods.ConvertGiftToStars { business_connection_id: "bc", owned_gift_id: nobody.clone() })?.contains("not owned by anybody")
+}
+
+test "gifting premium spends" {
+    let s = shop()?
+    run(mut s.0, aiogram.methods.GiftPremiumSubscription { user_id: s.1, month_count: 3, star_count: 200 })?
+    assert balance(mut s.0)? == 800
+}
+
+// -- business accounts
+
+test "a business account's stars and gifts" {
+    let b = Blueprint.new()
+    let owner = b.add_user("Owner")?
+    b.add_private_chat(owner)?
+    let connection = b.add_business_connection(owner)
+    b.set_star_balance(500)
+    let gift = b.add_owned_gift(owner)
+    let e = environment(mut b)?
+    let second = environment(mut b)?
+    let stars: aiogram.types.StarAmount = ask(mut e, aiogram.methods.GetBusinessAccountStarBalance { business_connection_id: connection.clone() })?
+    let owned: aiogram.types.OwnedGifts = ask(mut e, aiogram.methods.GetBusinessAccountGifts { business_connection_id: connection.clone() })?
+    assert stars.amount == 500 && owned.total_count == 1
+    run(mut e, aiogram.methods.TransferBusinessAccountStars { business_connection_id: connection.clone(), star_count: 100 })?
+    assert balance(mut e)? == 400
+    // The connection's rights aren't checked, and another world keeps its gift.
+    run(mut e, aiogram.methods.ConvertGiftToStars { business_connection_id: connection.clone(), owned_gift_id: gift.clone() })?
+    assert gifts(mut e, owner)?.total_count == 0 && gifts(mut second, owner)?.total_count == 1
+    let missing = "missing"
+    let refusals = [
+        refusal(mut e, aiogram.methods.GetBusinessAccountStarBalance { business_connection_id: missing.clone() })?, refusal(mut e, aiogram.methods.GetBusinessAccountGifts { business_connection_id: missing.clone() })?,
+        refusal(mut e, aiogram.methods.TransferBusinessAccountStars { business_connection_id: missing.clone(), star_count: 1 })?, refusal(mut e, aiogram.methods.GetBusinessConnection { business_connection_id: missing.clone() })?,
+    ]
+    for r in refusals { assert r.contains("not declared in the blueprint") }
+}
+
+/// A message on behalf of an account.
+priv fn through(connection: str, chat: i64, text: str) -> aiogram.methods.SendMessage { aiogram.methods.SendMessage { chat_id: id(chat), text: text.clone(), business_connection_id: .Some(connection.clone()) } }
+
+test "a business message is the account's" {
+    let s = stage()?
+    let state: aiogram.types.BusinessConnection = ask(mut s.e, aiogram.methods.GetBusinessConnection { business_connection_id: s.connection.clone() })?
+    assert state.id == s.connection && state.user.id == s.alice && state.is_enabled && state.date == aiogram.types.DateTime { unix: BASE_DATE.unix }
+    let sent: aiogram.types.Message = ask(mut s.e, through(s.connection, s.bob, "hi"))?
+    assert sent.business_connection_id == .Some(s.connection.clone()) && (match aiogram.types.peek(sent.from_user) { .Some(u) => u.id == s.alice, .None => false }) && (match aiogram.types.peek(sent.sender_business_bot) { .Some(u) => u.id == s.e.world.bot_user.id, .None => false })
+    let plain: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendMessage { chat_id: id(s.bob), text: "hi" })?
+    assert plain.sender_business_bot is .None && (match aiogram.types.peek(plain.from_user) { .Some(u) => u.id == s.e.world.bot_user.id, .None => false })
+    // What was sent is in the log as it was sent.
+    assert s.e.calls.count<aiogram.methods.SendMessage>() == 2 && s.e.calls.first<aiogram.methods.SendMessage>()?.business_connection_id == .Some(s.connection.clone())
+    let read = aiogram.methods.ReadBusinessMessage { business_connection_id: s.connection.clone(), chat_id: s.bob, message_id: sent.message_id }
+    assert refusal(mut s.e, read.clone())? == "" && refusal(mut s.e, aiogram.methods.ReadBusinessMessage { message_id: 404, ..move read })? == "MESSAGE_TO_READ_NOT_FOUND"
+    // The account's own settings are only recorded.
+    assert refusal(mut s.e, aiogram.methods.SetBusinessAccountName { business_connection_id: "anything", first_name: "Renamed" })? == ""
+}
+
+test "only the connection's messages are deleted through it" {
+    let s = stage()?
+    let first: aiogram.types.Message = ask(mut s.e, through(s.connection, s.bob, "one"))?
+    let plain = say(mut s.e, s.bob, "two")?
+    let copied: aiogram.types.MessageId = ask(mut s.e, copying(s.bob, s.alice, first.message_id))?
+    let copy = message_in(s.e, s.alice, copied.message_id)?
+    assert copy.business_connection_id is .None && copy.sender_business_bot is .None
+    say(mut s.e, s.alice, "plain")?
+    // Another chat's message of the same connection is not in this request's chat.
+    let there: aiogram.types.Message = ask(mut s.e, through(s.connection, s.alice, "there"))?
+    let delete = aiogram.methods.DeleteBusinessMessages { business_connection_id: s.connection.clone(), message_ids: [first.message_id, there.message_id] }
+    assert refusal(mut s.e, delete.clone())? == "MIXED_CHATS" && count(s.e, s.bob)? == 2
+    run(mut s.e, aiogram.methods.DeleteBusinessMessages { message_ids: [first.message_id, plain], ..delete.clone() })?
+    assert count(s.e, s.bob)? == 1 && s.e.world.chat(s.bob)?.message_at(plain) is .Some(_) && count(s.e, s.alice)? == 3
+    // Ids no chat holds delete nothing.
+    run(mut s.e, aiogram.methods.DeleteBusinessMessages { message_ids: [404], ..move delete })?
+    assert count(s.e, s.bob)? == 1
+}

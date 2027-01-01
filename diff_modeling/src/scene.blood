@@ -1,0 +1,141 @@
+namespace diff_modeling
+
+priv fn decoded<T: std.Json>(v: std.json.Value) -> Option<T> { if v.is_null() { .None } else { try aiogram.testing.from_value<T>(v) } }
+priv fn nonempty(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
+
+/// One declaration on the blueprint.
+pub fn declare(mut b: aiogram.testing.Blueprint, s: Step) -> std.json.Value {
+    try {
+        match s.op {
+            "user" => to_value(b.add_user(s.name, username: nonempty(s.text), id: s.some, is_bot: s.flag)?),
+            "private" => to_value(b.add_private_chat(s.user)?),
+            "group" => to_value(b.add_group(s.name, members: s.pairs.clone(), bot_status: s.word.clone(), permissions: decoded<aiogram.types.ChatPermissions>(s.value))?),
+            "supergroup" => to_value(b.add_supergroup(s.name, members: s.pairs.clone(), bot_status: s.word.clone(), permissions: decoded<aiogram.types.ChatPermissions>(s.value), is_forum: s.flag)?),
+            "channel" => to_value(b.add_channel(s.name, members: s.pairs.clone(), bot_status: s.word.clone())?),
+            // A chat's username, description, photo and sticker set have no option of their own.
+            "about" => {
+                let c = b.chat_at(s.chat)?
+                b.chats[c].username = nonempty(s.text)
+                b.chats[c].description = nonempty(s.name)
+                b.chats[c].sticker_set_name = s.word.clone()
+                b.chats[c].photo = decoded<aiogram.types.ChatPhoto>(s.value)
+                to_value(true)
+            },
+            "member" => {
+                b.set_member(s.chat, s.user, status: s.word.clone(), tag: nonempty(s.text), custom_title: nonempty(s.name),
+                    rights: if s.n == 1 { decoded<aiogram.types.ChatAdministratorRights>(s.value) } else { .None }, permissions: if s.n == 2 { decoded<aiogram.types.ChatPermissions>(s.value) } else { .None })?
+                to_value(true)
+            },
+            "topic" => to_value(b.add_topic(s.chat, s.name, creator: s.some).to_i64()),
+            "poll" => to_value(b.add_poll(s.chat, s.text, s.words, poll_type: s.word.clone(), correct_option_ids: s.ids.clone())?.to_i64()),
+            "business" => to_value(b.add_business_connection(s.user)),
+            "community" => to_value(b.add_community(s.name, s.ids ?? [])),
+            "link" => to_value(b.add_invite_link(s.chat, name: nonempty(s.name), member_limit: s.some, is_primary: s.flag)?),
+            "stickers" => {
+                b.add_sticker_set(s.name, "Pack", "regular", s.n.to_u64())
+                to_value(true)
+            },
+            "stars" => {
+                b.set_star_balance(s.n)
+                to_value(true)
+            },
+            "gift" => to_value(b.add_owned_gift(s.user, s.name, s.n, s.flag)),
+            "file" => {
+                b.add_file(s.name, std.bytes.of_str(s.text))
+                to_value(true)
+            },
+            "profile" => {
+                b.set_bot_profile(name: .Some(s.name.clone()), description: .Some(s.text.clone()), language_code: s.word.clone())
+                to_value(true)
+            },
+            _ => .Str("unknown"),
+        }
+    } catch { aiogram.testing.DeclarationError { message } => .Str("#$message") }
+}
+
+/// What happens in the world without the bot: users write, join and pay, and time passes.
+pub fn scene(mut e: aiogram.testing.Environment, s: Step) -> std.json.Value {
+    try { act(mut e, s)? } catch {
+        aiogram.testing.WorldLookupError { message } => .Str("?$message"),
+        aiogram.testing.ApiRejection { description, .. } => .Str("!$description"),
+        aiogram.testing.DeclarationError { message } => .Str("#$message"),
+        std.json.Bad { expected, .. } => .Str("#bad json: $expected"),
+    }
+}
+priv fn kind_of(name: str) -> Option<aiogram.testing.QueryKind> {
+    match name { "callback query" => .Some(.Callback), "inline query" => .Some(.Inline), "shipping query" => .Some(.Shipping), "pre-checkout query" => .Some(.PreCheckout), _ => .None }
+}
+priv fn act(mut e: aiogram.testing.Environment, s: Step) -> std.json.Value
+    fails { aiogram.testing.WorldLookupError, aiogram.testing.ApiRejection, aiogram.testing.DeclarationError, std.json.Bad } {
+    match s.op {
+        "advance" => {
+            let updates: Vec<aiogram.types.Update> = []
+            let target = std.time.Timestamp { ns: e.world.now.ns + s.n }
+            while e.advance_to(target)? is .Some(update) { updates.push(update.clone()) }
+            return to_value(updates)
+        },
+        "query" => return to_value(e.world.next_query_id(kind_of(s.name))),
+        "ephemeral_callback" => {
+            e.world.ephemeral_callbacks.insert(s.text.clone())
+            return to_value(true)
+        },
+        "charge" => {
+            let date = e.world.next_date()
+            e.world.stars.record(e.world.next_query_id(), s.n, date, .Some(s.text.clone()), .Some(s.user))
+            e.world.stars.charges.push(aiogram.testing.ChargeState { id: s.text.clone(), user_id: s.user, amount: s.n })
+            return to_value(true)
+        },
+        "vote" => {
+            let p = e.world.poll_at(s.text)?
+            let chosen: Vec<i64> = match s.ids { .Some(ids) => ids.clone(), .None => [] }
+            e.world.polls[p].votes.insert(s.user, move chosen)
+            return to_value(true)
+        },
+        "block" => {
+            let _ = e.overrides.block_chat(s.chat, s.word, e.perturb_rejection_descriptions)
+            return to_value(true)
+        },
+        "rule" => {
+            let _ = e.overrides.add(aiogram.testing.MethodMatcher { method: s.name.clone() }, aiogram.testing.Outcome { answer: .Refusal { kind: .BadRequest, message: "Bad Request: declared" }, remaining: .Some(1) })
+            return to_value(true)
+        },
+        "unblock" => {
+            e.overrides.clear()
+            return to_value(true)
+        },
+        "privacy" => {
+            e.world.bot_group_privacy = s.flag
+            return to_value(true)
+        },
+        _ => {},
+    }
+    let c = e.world.chat_at(s.chat)?
+    match s.op {
+        "message" => {
+            let m = aiogram.testing.from_value<aiogram.types.Message>(s.value)?
+            e.world.chats[c].last_message_id = std.num.max(e.world.chats[c].last_message_id, m.message_id)
+            if m.business_connection_id is .Some(id) {
+                let k = e.world.business_connection_at(id)?
+                e.world.business_connections[k].last_message_id = std.num.max(e.world.business_connections[k].last_message_id, m.message_id)
+            }
+            let _ = e.world.chats[c].add_message(move m)
+        },
+        "command" => e.world.chats[c].add_ephemeral_command(aiogram.testing.from_value<aiogram.types.Message>(s.value)?)?,
+        "join" => { let _ = e.world.chats[c].join_requests.insert(s.user) },
+        "react" => e.world.chats[c].set_reaction(s.id, s.user, aiogram.testing.from_value<Vec<aiogram.types.ReactionTypeUnion>>(s.value)?),
+        "membership" => {
+            let m = e.world.member_at(c, s.user)
+            if s.word is .Some(status) { e.world.chats[c].members[m].join_or_leave(status) }
+            if s.some is .Some(by) { e.world.chats[c].members[m].promoted_by = .Some(by) }
+        },
+        "lose" => e.world.chats[c].delete_message(s.id)?,
+        "pin" => { for id in s.ids ?? [] { e.world.chats[c].pinned_message_ids.push(id) } },
+        "forum" => e.world.chats[c].is_forum = s.flag,
+        "close" => {
+            e.world.chats[c].topics[s.n.to_u64()].is_closed = s.flag
+            e.world.chats[c].topics[s.n.to_u64()].is_hidden = s.n == 0 && s.flag
+        },
+        _ => return .Str("unknown"),
+    }
+    to_value(true)
+}

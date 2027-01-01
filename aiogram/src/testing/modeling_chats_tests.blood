@@ -1,0 +1,398 @@
+/// Chats and their members: settings, memberships, invite links and join requests.
+namespace aiogram.testing
+
+priv fn chat_info(mut e: Environment, chat: i64) -> aiogram.types.ChatFullInfo fails { std.json.Bad, aiogram.Error } { ask(mut e, aiogram.methods.GetChat { chat_id: .Id(chat) })? }
+/// What `getChatMember` reports, as its JSON.
+priv fn member_info(mut e: Environment, chat: i64, user: i64) -> std.json.Value fails { std.json.Bad, aiogram.Error } {
+    let member: aiogram.types.ChatMemberUnion = ask(mut e, aiogram.methods.GetChatMember { chat_id: .Id(chat), user_id: user })?
+    to_value(member)
+}
+priv fn status_in(member: std.json.Value) -> str { match member.get_view("status") { .Some(v) => v.as_str() ?? "", .None => "" } }
+priv fn is_true(member: std.json.Value, field: str) -> bool { match member.get_view(field) { .Some(v) => v.as_bool() == .Some(true), .None => false } }
+priv fn is_false(member: std.json.Value, field: str) -> bool { match member.get_view(field) { .Some(v) => v.as_bool() == .Some(false), .None => false } }
+
+// -- settings
+
+test "getChat reports what was set" {
+    let s = stage()?
+    run(mut s.e, aiogram.methods.SetChatTitle { chat_id: .Id(s.team), title: "Renamed" })?
+    assert newest(s.e, s.team)?.new_chat_title == .Some("Renamed") && newest(s.e, s.team)?.message_id > 0
+    run(mut s.e, aiogram.methods.SetChatDescription { chat_id: .Id(s.team), description: .Some("Our team") })?
+    run(mut s.e, aiogram.methods.SetChatPermissions { chat_id: .Id(s.team), permissions: aiogram.types.ChatPermissions { can_send_messages: .Some(false) } })?
+    run(mut s.e, aiogram.methods.SetChatStickerSet { chat_id: .Id(s.team), sticker_set_name: "pack" })?
+    // Only the title is announced.
+    assert count(s.e, s.team)? == 1
+    let info = chat_info(mut s.e, s.team)?
+    assert info.id == s.team && info.r#type == "supergroup" && info.title == .Some("Renamed") && info.description == .Some("Our team") && info.sticker_set_name == .Some("pack")
+    assert match aiogram.types.peek(info.permissions) { .Some(p) => p.can_send_messages == .Some(false) && p.can_invite_users is .None, .None => false }
+    assert chat_info(mut s.e, s.alice)?.description is .None && chat_info(mut s.e, s.alice)?.permissions is .None
+    run(mut s.e, aiogram.methods.DeleteChatStickerSet { chat_id: .Id(s.team) })?
+    run(mut s.e, aiogram.methods.DeleteChatStickerSet { chat_id: .Id(s.team) })?
+    run(mut s.e, aiogram.methods.SetChatDescription { chat_id: .Id(s.team) })?
+    assert chat_info(mut s.e, s.team)?.sticker_set_name is .None && chat_info(mut s.e, s.team)?.description is .None
+}
+
+test "a private chat can't be administered" {
+    let s = stage()?
+    let chat = aiogram.types.ChatIdUnion.Id(s.alice)
+    let refusals = [
+        refusal(mut s.e, aiogram.methods.SetChatTitle { chat_id: chat.clone(), title: "Nope" })?, refusal(mut s.e, aiogram.methods.SetChatDescription { chat_id: chat.clone(), description: .Some("Nope") })?,
+        refusal(mut s.e, aiogram.methods.SetChatPermissions { chat_id: chat.clone(), permissions: default_chat_permissions() })?, refusal(mut s.e, aiogram.methods.SetChatStickerSet { chat_id: chat.clone(), sticker_set_name: "pack" })?,
+        refusal(mut s.e, aiogram.methods.DeleteChatStickerSet { chat_id: chat.clone() })?, refusal(mut s.e, aiogram.methods.DeleteChatPhoto { chat_id: chat.clone() })?,
+    ]
+    for r in refusals { assert r == "SUPERGROUP_OR_CHANNEL_ONLY" }
+    assert refusal(mut s.e, aiogram.methods.SetChatTitle { chat_id: .Id(-99), title: "Nope" })?.contains("not declared in the blueprint")
+}
+
+test "a declared photo is reported until it is deleted" {
+    let b = Blueprint.new()
+    let chat = b.add_supergroup("Team", bot_status: .Some("administrator"))?
+    b.chats[0].photo = .Some(aiogram.types.ChatPhoto { small_file_id: "s", small_file_unique_id: "su", big_file_id: "b", big_file_unique_id: "bu" })
+    let e = environment(mut b)?
+    assert chat_info(mut e, chat)?.photo is .Some(_)
+    run(mut e, aiogram.methods.DeleteChatPhoto { chat_id: .Id(chat) })?
+    assert chat_info(mut e, chat)?.photo is .None && newest(e, chat)?.delete_chat_photo == .Some(true)
+}
+
+test "a chat reports its default permissions and its community" {
+    let b = Blueprint.new()
+    let group = b.add_group("Group")?
+    let team = b.add_supergroup("Team", permissions: .Some(aiogram.types.ChatPermissions { can_send_messages: .Some(true), can_send_photos: .Some(false) }))?
+    let guild = b.add_community("Guild", [team])
+    let e = environment(mut b)?
+    assert chat_info(mut e, group)?.permissions == .Some(aiogram.types.Ref.new(default_chat_permissions())) && chat_info(mut e, group)?.community is .None
+    let info = chat_info(mut e, team)?
+    assert match aiogram.types.peek(info.permissions) { .Some(p) => p.can_react_to_messages == .Some(true) && p.can_send_photos == .Some(false) && p.can_pin_messages is .None, .None => false }
+    assert match aiogram.types.peek(info.community) { .Some(c) => c.id == guild && c.name == "Guild", .None => false }
+}
+
+// -- members
+
+priv fn ban(chat: i64, user: i64, until: Option<aiogram.types.DateTimeUnion> = .None) -> aiogram.methods.BanChatMember { aiogram.methods.BanChatMember { chat_id: .Id(chat), user_id: user, until_date: until.clone() } }
+priv fn unban(chat: i64, user: i64, only_if_banned: Option<bool> = .None) -> aiogram.methods.UnbanChatMember { aiogram.methods.UnbanChatMember { chat_id: .Id(chat), user_id: user, only_if_banned } }
+priv fn promote(chat: i64, user: i64) -> aiogram.methods.PromoteChatMember { aiogram.methods.PromoteChatMember { chat_id: .Id(chat), user_id: user, can_pin_messages: .Some(true) } }
+priv fn demote(chat: i64, user: i64) -> aiogram.methods.PromoteChatMember { aiogram.methods.PromoteChatMember { chat_id: .Id(chat), user_id: user } }
+priv fn restrict(chat: i64, user: i64, permissions: Option<aiogram.types.ChatPermissions> = .None) -> aiogram.methods.RestrictChatMember {
+    let granted = match permissions { .Some(p) => p.clone(), .None => aiogram.types.ChatPermissions { can_send_messages: .Some(false) } }
+    aiogram.methods.RestrictChatMember { chat_id: .Id(chat), user_id: user, permissions: move granted }
+}
+/// Lets a user join or leave, as [[MemberState.join_or_leave]] does.
+priv fn moves(mut e: Environment, chat: i64, user: i64, status: str) fails { WorldLookupError } {
+    let c = e.world.chat_at(chat)?
+    let m = e.world.member_at(c, user)
+    e.world.chats[c].members[m].join_or_leave(status)
+}
+/// Makes a user an administrator somebody else promoted.
+priv fn promoted_by(mut e: Environment, chat: i64, user: i64, by: i64) fails { WorldLookupError } {
+    let c = e.world.chat_at(chat)?
+    let m = e.world.member_at(c, user)
+    e.world.chats[c].members[m].set_status("administrator")
+    e.world.chats[c].members[m].promoted_by = .Some(by)
+    e.world.chats[c].members[m].rights = .Some(aiogram.types.ChatAdministratorRights { can_delete_messages: true, ..no_administrator_rights() })
+}
+
+test "a ban has an end or none" {
+    let s = stage()?
+    let day = BASE_DATE.unix + 86_400
+    run(mut s.e, ban(s.team, s.alice, .Some(.At(aiogram.types.DateTime { unix: day }))))?
+    assert membership(s.e, s.team, s.alice)?.status == "kicked" && membership(s.e, s.team, s.alice)?.until_date == .Some(aiogram.types.DateTime { unix: day })
+    run(mut s.e, ban(s.team, s.alice, .Some(.In(std.time.seconds(86_400)))))?
+    assert membership(s.e, s.team, s.alice)?.until_date == .Some(aiogram.types.DateTime { unix: day })
+    run(mut s.e, ban(s.team, s.alice, .Some(.Unix(day))))?
+    assert membership(s.e, s.team, s.alice)?.until_date == .Some(aiogram.types.DateTime { unix: day })
+    // Less than 30 seconds or more than 366 days is forever, which reads as the epoch.
+    for ahead in [29i64, 366 * 86_400 + 1] {
+        run(mut s.e, ban(s.team, s.alice, .Some(.Unix(BASE_DATE.unix + ahead))))?
+        assert membership(s.e, s.team, s.alice)?.until_date is .None
+    }
+    assert match member_info(mut s.e, s.team, s.alice)?.get_view("until_date") { .Some(v) => v.as_i64() == .Some(0), .None => false }
+    run(mut s.e, unban(s.team, s.alice))?
+    assert status_in(member_info(mut s.e, s.team, s.alice)?) == "left" && membership(s.e, s.team, s.alice)?.until_date is .None
+    // A ban that ended lets the user join again.
+    run(mut s.e, ban(s.team, s.alice, .Some(.In(std.time.seconds(300)))))?
+    pass(mut s.e, 360)?
+    assert membership(s.e, s.team, s.alice)?.status == "left"
+}
+
+test "a ban in a basic group has no end" {
+    let b = Blueprint.new()
+    let alice = b.add_user("Alice")?
+    let club = b.add_group("Club", members: [(alice, "member")], bot_status: .Some("administrator"))?
+    let e = environment(mut b)?
+    // Whatever end an earlier restriction had.
+    let m = e.world.member_at(0, alice)
+    e.world.chats[0].members[m].set_status("restricted")
+    e.world.chats[0].members[m].until_date = .Some(aiogram.types.DateTime { unix: BASE_DATE.unix + 3600 })
+    run(mut e, ban(club, alice, .Some(.Unix(BASE_DATE.unix + 7200))))?
+    pass(mut e, 10_000)?
+    assert membership(e, club, alice)?.status == "kicked" && membership(e, club, alice)?.until_date is .None
+    assert refusal(mut e, restrict(club, alice))? == "SUPERGROUPS_ONLY"
+}
+
+test "a ban drops a pending request" {
+    let s = stage()?
+    let c = s.e.world.chat_at(s.team)?
+    for user in [s.alice, s.bob] { s.e.world.chats[c].join_requests.insert(user) }
+    run(mut s.e, ban(s.team, s.bob))?
+    assert !s.e.world.chats[c].join_requests.contains(s.bob)
+    assert refusal(mut s.e, aiogram.methods.ApproveChatJoinRequest { chat_id: .Id(s.team), user_id: s.bob })? == "JOIN_REQUEST_NOT_PENDING" && membership(s.e, s.team, s.bob)?.status == "kicked"
+    // Declining clears the request without adding anyone.
+    moves(mut s.e, s.team, s.alice, "left")?
+    run(mut s.e, aiogram.methods.DeclineChatJoinRequest { chat_id: .Id(s.team), user_id: s.alice })?
+    assert s.e.world.chats[c].join_requests.is_empty() && membership(s.e, s.team, s.alice)?.status == "left"
+}
+
+test "unbanning removes a member unless asked not to" {
+    let s = stage()?
+    run(mut s.e, unban(s.team, s.alice, .Some(true)))?
+    assert membership(s.e, s.team, s.alice)?.status == "member"
+    run(mut s.e, unban(s.team, s.alice))?
+    assert membership(s.e, s.team, s.alice)?.status == "left"
+    run(mut s.e, ban(s.team, s.bob))?
+    run(mut s.e, unban(s.team, s.bob, .Some(true)))?
+    assert membership(s.e, s.team, s.bob)?.status == "left"
+}
+
+test "the owner can't be touched" {
+    let b = Blueprint.new()
+    let owner = b.add_user("Owner")?
+    let team = b.add_supergroup("Team", members: [(owner, "creator")])?
+    b.set_member(team, b.bot.id, rights: .Some(moderator_rights()))?
+    let e = environment(mut b)?
+    let refusals = [refusal(mut e, promote(team, owner))?, refusal(mut e, demote(team, owner))?, refusal(mut e, ban(team, owner))?, refusal(mut e, restrict(team, owner))?, refusal(mut e, unban(team, owner))?, refusal(mut e, promote(team, owner))?]
+    for r in refusals { assert r == "OWNER_PROTECTED" }
+    run(mut e, unban(team, owner, .Some(true)))?
+    assert status_in(member_info(mut e, team, owner)?) == "creator"
+}
+
+test "a promotion grants exactly what was asked for" {
+    let s = stage()?
+    run(mut s.e, promote(s.team, s.bob))?
+    let first = member_info(mut s.e, s.team, s.bob)?
+    assert status_in(first) == "administrator" && is_true(first, "can_pin_messages") && is_false(first, "can_delete_messages") && is_false(first, "can_manage_chat") && is_true(first, "can_be_edited")
+    run(mut s.e, aiogram.methods.PromoteChatMember { can_invite_users: .Some(true), ..demote(s.team, s.bob) })?
+    let second = member_info(mut s.e, s.team, s.bob)?
+    assert is_true(second, "can_invite_users") && is_false(second, "can_pin_messages")
+    // A right that can't exist in the chat isn't reported back as if it did.
+    run(mut s.e, aiogram.methods.PromoteChatMember { can_post_messages: .Some(true), can_manage_topics: .Some(true), ..demote(s.team, s.bob) })?
+    let scoped_member = member_info(mut s.e, s.team, s.bob)?
+    assert scoped_member.get_view("can_post_messages") is .None && is_true(scoped_member, "can_manage_topics")
+    // Hiding an administrator is a right like any other, not a demotion.
+    run(mut s.e, aiogram.methods.PromoteChatMember { is_anonymous: .Some(true), ..demote(s.team, s.bob) })?
+    assert status_in(member_info(mut s.e, s.team, s.bob)?) == "administrator"
+    run(mut s.e, aiogram.methods.PromoteChatMember { can_pin_messages: .Some(false), can_delete_messages: .Some(false), ..demote(s.team, s.bob) })?
+    assert status_in(member_info(mut s.e, s.team, s.bob)?) == "member"
+}
+
+test "a demotion drops the title and keeps the tag" {
+    let s = stage()?
+    let title = aiogram.methods.SetChatAdministratorCustomTitle { chat_id: .Id(s.team), user_id: s.bob, custom_title: "Boss" }
+    run(mut s.e, aiogram.methods.SetChatMemberTag { chat_id: .Id(s.team), user_id: s.bob, tag: .Some("veteran") })?
+    run(mut s.e, promote(s.team, s.bob))?
+    run(mut s.e, title.clone())?
+    assert match member_info(mut s.e, s.team, s.bob)?.get_view("custom_title") { .Some(v) => v.as_str() == .Some("Boss"), .None => false }
+    run(mut s.e, demote(s.team, s.bob))?
+    assert match member_info(mut s.e, s.team, s.bob)?.get_view("tag") { .Some(v) => v.as_str() == .Some("veteran"), .None => false }
+    run(mut s.e, promote(s.team, s.bob))?
+    assert member_info(mut s.e, s.team, s.bob)?.get_view("custom_title") is .None
+    // So does leaving.
+    run(mut s.e, move title)?
+    moves(mut s.e, s.team, s.bob, "left")?
+    moves(mut s.e, s.team, s.bob, "member")?
+    run(mut s.e, promote(s.team, s.bob))?
+    assert member_info(mut s.e, s.team, s.bob)?.get_view("custom_title") is .None
+}
+
+test "the bot edits only the administrators it promoted" {
+    let s = stage()?
+    run(mut s.e, promote(s.team, s.bob))?
+    let admins: Vec<aiogram.types.ChatMemberUnion> = ask(mut s.e, aiogram.methods.GetChatAdministrators { chat_id: .Id(s.team) })?
+    assert admins.len() == 2 && is_true(to_value(admins[1]), "can_be_edited") && is_false(to_value(admins[0]), "can_be_edited")
+    promoted_by(mut s.e, s.team, s.bob, s.alice)?
+    assert is_false(member_info(mut s.e, s.team, s.bob)?, "can_be_edited")
+    assert refusal(mut s.e, promote(s.team, s.bob))? == "NO_RIGHTS_TO_EDIT_ADMINISTRATOR" && refusal(mut s.e, demote(s.team, s.bob))? == "NO_RIGHTS_TO_EDIT_ADMINISTRATOR"
+    assert refusal(mut s.e, aiogram.methods.SetChatAdministratorCustomTitle { chat_id: .Id(s.team), user_id: s.bob, custom_title: "Boss" })? == "NO_RIGHTS_TO_CHANGE_CUSTOM_TITLE"
+    let kept = member_info(mut s.e, s.team, s.bob)?
+    assert status_in(kept) == "administrator" && is_true(kept, "can_delete_messages") && is_false(kept, "can_pin_messages") && membership(s.e, s.team, s.bob)?.custom_title is .None
+    // One nobody is known to have promoted is the bot's to edit, which doesn't make the bot the one
+    // who did.
+    let c = s.e.world.chat_at(s.team)?
+    let m = s.e.world.member_at(c, s.alice)
+    s.e.world.chats[c].members[m].set_status("administrator")
+    run(mut s.e, promote(s.team, s.alice))?
+    assert is_false(member_info(mut s.e, s.team, s.alice)?, "can_be_edited")
+}
+
+test "titles are for administrators and tags for members" {
+    let s = stage()?
+    assert refusal(mut s.e, aiogram.methods.SetChatAdministratorCustomTitle { chat_id: .Id(s.team), user_id: s.alice, custom_title: "Boss" })? == "NOT_AN_ADMINISTRATOR"
+    run(mut s.e, promote(s.team, s.bob))?
+    assert refusal(mut s.e, aiogram.methods.SetChatMemberTag { chat_id: .Id(s.team), user_id: s.bob, tag: .Some("VIP") })? == "NOT_A_REGULAR_MEMBER"
+    assert refusal(mut s.e, aiogram.methods.SetChatMemberTag { chat_id: .Id(s.team), user_id: 424242, tag: .Some("VIP") })?.contains("not declared in the blueprint")
+    // A restriction outlives leaving, but who isn't there can't be tagged.
+    moves(mut s.e, s.team, s.alice, "left")?
+    run(mut s.e, restrict(s.team, s.alice))?
+    assert refusal(mut s.e, aiogram.methods.SetChatMemberTag { chat_id: .Id(s.team), user_id: s.alice, tag: .Some("muted") })? == "USER_NOT_A_MEMBER" && membership(s.e, s.team, s.alice)?.tag is .None
+}
+
+priv fn listed_ids(found: Vec<aiogram.types.ChatMemberUnion>) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    for m in found { if to_value(m).get_view("user") is .Some(user) { if user.get_view("id") is .Some(v) { ids.push(v.as_i64() ?? 0) } } }
+    ids
+}
+
+test "who is listed and counted" {
+    let b = Blueprint.new()
+    let admin = b.add_user("Admin")?
+    let owner = b.add_user("Owner")?
+    let helper = b.add_user("Helper", is_bot: true)?
+    let team = b.add_supergroup("Team", members: [(admin, "administrator"), (owner, "creator"), (helper, "administrator")])?
+    b.set_member(team, b.bot.id, rights: .Some(moderator_rights()))?
+    let e = environment(mut b)?
+    let humans: Vec<aiogram.types.ChatMemberUnion> = ask(mut e, aiogram.methods.GetChatAdministrators { chat_id: .Id(team) })?
+    assert listed_ids(humans) == [owner, FALLBACK_BOT_ID, admin]
+    let all: Vec<aiogram.types.ChatMemberUnion> = ask(mut e, aiogram.methods.GetChatAdministrators { chat_id: .Id(team), return_bots: .Some(true) })?
+    assert listed_ids(all) == [owner, FALLBACK_BOT_ID, admin, helper]
+    let before: i64 = ask(mut e, aiogram.methods.GetChatMemberCount { chat_id: .Id(team) })?
+    run(mut e, ban(team, helper))?
+    let after: i64 = ask(mut e, aiogram.methods.GetChatMemberCount { chat_id: .Id(team) })?
+    assert before == 4 && after == 3
+    assert refusal(mut e, aiogram.methods.GetChatMemberCount { chat_id: .Id(-99) })?.contains("not declared in the blueprint") && refusal(mut e, aiogram.methods.GetChatAdministrators { chat_id: .Id(-99) })?.contains("not declared in the blueprint")
+    assert refusal(mut e, aiogram.methods.CreateChatInviteLink { chat_id: .Id(-99) })?.contains("not declared in the blueprint")
+}
+
+// -- restrictions
+
+test "a restriction keeps whether the user is there" {
+    let s = stage()?
+    moves(mut s.e, s.team, s.bob, "left")?
+    for user in [s.alice, s.bob] { run(mut s.e, restrict(s.team, user, .Some(aiogram.types.ChatPermissions { can_send_messages: .Some(true), can_send_photos: .Some(true) })))? }
+    let there = member_info(mut s.e, s.team, s.alice)?
+    let away = member_info(mut s.e, s.team, s.bob)?
+    assert status_in(there) == "restricted" && is_true(there, "is_member") && is_true(there, "can_send_photos") && is_false(there, "can_send_polls")
+    assert status_in(away) == "restricted" && is_false(away, "is_member")
+    assert match there.get_view("until_date") { .Some(v) => v.as_i64() == .Some(0), .None => false }
+    let present: i64 = ask(mut s.e, aiogram.methods.GetChatMemberCount { chat_id: .Id(s.team) })?
+    assert present == 2
+    run(mut s.e, restrict(s.team, s.bob))?
+    run(mut s.e, demote(s.team, s.bob))?
+    assert is_false(member_info(mut s.e, s.team, s.bob)?, "is_member") && status_in(member_info(mut s.e, s.team, s.bob)?) == "restricted"
+    // An approved request brings the user in, still restricted.
+    let c = s.e.world.chat_at(s.team)?
+    s.e.world.chats[c].join_requests.insert(s.bob)
+    run(mut s.e, aiogram.methods.ApproveChatJoinRequest { chat_id: .Id(s.team), user_id: s.bob })?
+    assert is_true(member_info(mut s.e, s.team, s.bob)?, "is_member") && status_in(member_info(mut s.e, s.team, s.bob)?) == "restricted"
+    // The bot's own restriction outlives its leaving.
+    let bot_id = s.e.world.bot_user.id
+    run(mut s.e, restrict(s.team, bot_id))?
+    run(mut s.e, aiogram.methods.LeaveChat { chat_id: .Id(s.team) })?
+    assert status_in(member_info(mut s.e, s.team, bot_id)?) == "restricted" && is_false(member_info(mut s.e, s.team, bot_id)?, "is_member")
+}
+
+test "granting everything lifts a restriction" {
+    let s = stage()?
+    run(mut s.e, restrict(s.team, s.alice, .Some(default_chat_permissions())))?
+    assert membership(s.e, s.team, s.alice)?.status == "member" && membership(s.e, s.team, s.alice)?.permissions is .None
+    let until = aiogram.types.DateTimeUnion.Unix(BASE_DATE.unix + 86_400)
+    run(mut s.e, aiogram.methods.RestrictChatMember { until_date: .Some(until.clone()), ..restrict(s.team, s.alice) })?
+    assert membership(s.e, s.team, s.alice)?.until_date is .Some(_)
+    run(mut s.e, restrict(s.team, s.alice, .Some(default_chat_permissions())))?
+    let lifted = membership(s.e, s.team, s.alice)?
+    assert lifted.status == "member" && lifted.until_date is .None && lifted.permissions is .None
+    moves(mut s.e, s.team, s.bob, "left")?
+    run(mut s.e, restrict(s.team, s.bob))?
+    run(mut s.e, restrict(s.team, s.bob, .Some(default_chat_permissions())))?
+    assert membership(s.e, s.team, s.bob)?.status == "left"
+    // A promotion ends it too.
+    run(mut s.e, aiogram.methods.RestrictChatMember { until_date: .Some(move until), ..restrict(s.team, s.alice) })?
+    run(mut s.e, promote(s.team, s.alice))?
+    assert membership(s.e, s.team, s.alice)?.until_date is .None
+}
+
+test "permissions bring others with them" {
+    let s = stage()?
+    for granted in [aiogram.types.ChatPermissions { can_send_other_messages: .Some(true) }, aiogram.types.ChatPermissions { can_add_web_page_previews: .Some(true) }] {
+        run(mut s.e, restrict(s.team, s.alice, .Some(granted.clone())))?
+        let member = member_info(mut s.e, s.team, s.alice)?
+        for name in ["can_send_messages", "can_send_audios", "can_send_documents", "can_send_photos", "can_send_videos", "can_send_video_notes", "can_send_voice_notes"] { assert is_true(member, name) }
+        assert is_false(member, "can_send_polls")
+    }
+    run(mut s.e, restrict(s.team, s.alice, .Some(aiogram.types.ChatPermissions { can_send_polls: .Some(true) })))?
+    let voter = member_info(mut s.e, s.team, s.alice)?
+    assert is_true(voter, "can_send_messages") && is_false(voter, "can_send_photos") && is_true(voter, "can_react_to_messages")
+    let independent = aiogram.methods.RestrictChatMember { use_independent_chat_permissions: .Some(true), ..restrict(s.team, s.alice, .Some(aiogram.types.ChatPermissions { can_send_other_messages: .Some(true), can_pin_messages: .Some(true) })) }
+    run(mut s.e, move independent)?
+    let apart = member_info(mut s.e, s.team, s.alice)?
+    // Three defaults hold even then.
+    assert is_true(apart, "can_send_other_messages") && is_false(apart, "can_send_messages") && is_true(apart, "can_edit_tag") && is_true(apart, "can_manage_topics")
+    run(mut s.e, aiogram.methods.SetChatPermissions { chat_id: .Id(s.team), permissions: aiogram.types.ChatPermissions { can_send_other_messages: .Some(true) } })?
+    assert match s.e.world.chat(s.team)?.permissions { .Some(p) => p.can_send_messages == .Some(true) && p.can_send_video_notes == .Some(true), .None => false }
+    // They bind members, not an administrator.
+    assert refusal(mut s.e, aiogram.methods.SetChatPermissions { chat_id: .Id(s.team), permissions: aiogram.types.ChatPermissions { can_send_messages: .Some(false) } })? == "" && refusal(mut s.e, text_to(s.team))? == ""
+}
+
+// -- invite links
+
+priv fn revoke(chat: i64, link: str) -> aiogram.methods.RevokeChatInviteLink { aiogram.methods.RevokeChatInviteLink { chat_id: .Id(chat), invite_link: link.clone() } }
+priv fn active_primaries(e: Environment, chat: i64) -> Vec<str> fails { WorldLookupError } { [l.invite_link.clone() for l in e.world.chat(chat)?.invite_links if l.is_primary && !l.is_revoked] }
+
+test "a link is created, edited and revoked" {
+    let s = stage()?
+    let link: aiogram.types.ChatInviteLink = ask(mut s.e, aiogram.methods.CreateChatInviteLink { chat_id: .Id(s.team), name: .Some("Recruiting"), member_limit: .Some(5), expire_date: .Some(.Unix(1780272000)) })?
+    assert link.name == .Some("Recruiting") && link.member_limit == .Some(5) && link.expire_date == .Some(aiogram.types.DateTime { unix: 1780272000 }) && !link.is_primary && !link.is_revoked && !link.creates_join_request
+    let other: aiogram.types.ChatInviteLink = ask(mut s.e, aiogram.methods.CreateChatInviteLink { chat_id: .Id(s.team) })?
+    assert other.invite_link != link.invite_link
+    let edited: aiogram.types.ChatInviteLink = ask(mut s.e, aiogram.methods.EditChatInviteLink { chat_id: .Id(s.team), invite_link: link.invite_link.clone(), name: .Some("New"), member_limit: .Some(3) })?
+    assert edited.invite_link == link.invite_link && edited.name == .Some("New") && edited.expire_date is .None
+    let team = s.e.world.chat(s.team)?.clone()
+    assert team.invite_links[team.invite_link_at(link.invite_link)?].member_limit == .Some(3)
+    let revoked: aiogram.types.ChatInviteLink = ask(mut s.e, revoke(s.team, link.invite_link))?
+    assert revoked.is_revoked && revoked.name == .Some("New") && active_primaries(s.e, s.team)?.is_empty()
+    let nope = "https://t.me/+nope"
+    assert refusal(mut s.e, aiogram.methods.EditChatInviteLink { chat_id: .Id(s.team), invite_link: nope.clone() })?.starts_with("INVITE_LINK_NOT_FOUND")
+    assert refusal(mut s.e, aiogram.methods.EditChatSubscriptionInviteLink { chat_id: .Id(s.team), invite_link: nope.clone() })?.starts_with("INVITE_LINK_NOT_FOUND") && refusal(mut s.e, revoke(s.team, nope))?.starts_with("INVITE_LINK_NOT_FOUND")
+}
+
+test "a subscription link keeps its terms" {
+    let s = stage()?
+    let terms = aiogram.methods.CreateChatSubscriptionInviteLink { chat_id: .Id(s.team), subscription_period: .Unix(SUBSCRIPTION_PERIOD), subscription_price: 10, name: .Some("Members") }
+    let link: aiogram.types.ChatInviteLink = ask(mut s.e, terms.clone())?
+    assert link.subscription_period == .Some(SUBSCRIPTION_PERIOD) && link.subscription_price == .Some(10)
+    // As a duration too, but not as any other number or as a date.
+    let lasting: aiogram.types.ChatInviteLink = ask(mut s.e, aiogram.methods.CreateChatSubscriptionInviteLink { subscription_period: .In(std.time.seconds(SUBSCRIPTION_PERIOD)), ..terms.clone() })?
+    assert lasting.subscription_period == .Some(SUBSCRIPTION_PERIOD)
+    assert refusal(mut s.e, aiogram.methods.CreateChatSubscriptionInviteLink { subscription_period: .Unix(60), ..terms.clone() })? == "SUBSCRIPTION_PERIOD(2592000)"
+    assert refusal(mut s.e, aiogram.methods.CreateChatSubscriptionInviteLink { subscription_period: .At(aiogram.types.DateTime { unix: 1780272000 }), ..terms.clone() })? == "SUBSCRIPTION_PERIOD(2592000)"
+    let edited: aiogram.types.ChatInviteLink = ask(mut s.e, aiogram.methods.EditChatSubscriptionInviteLink { chat_id: .Id(s.team), invite_link: link.invite_link.clone(), name: .Some("Supporters") })?
+    assert edited.name == .Some("Supporters") && edited.subscription_period == .Some(SUBSCRIPTION_PERIOD) && edited.subscription_price == .Some(10)
+    let plain: aiogram.types.ChatInviteLink = ask(mut s.e, aiogram.methods.CreateChatInviteLink { chat_id: .Id(s.team) })?
+    assert refusal(mut s.e, aiogram.methods.EditChatSubscriptionInviteLink { chat_id: .Id(s.team), invite_link: plain.invite_link.clone() })? == "NOT_A_SUBSCRIPTION_LINK"
+}
+
+test "a chat has exactly one primary link" {
+    let s = stage()?
+    run(mut s.e, aiogram.methods.CreateChatInviteLink { chat_id: .Id(s.team) })?
+    assert chat_info(mut s.e, s.team)?.invite_link is .None
+    let links: Vec<str> = []
+    for _ in 0..3 { links.push(ask(mut s.e, aiogram.methods.ExportChatInviteLink { chat_id: .Id(s.team) })?) }
+    assert links[0] != links[1] && active_primaries(s.e, s.team)? == [links[2].clone()] && chat_info(mut s.e, s.team)?.invite_link == .Some(links[2].clone())
+    // Revoking another leaves it, and revoking it brings a new one.
+    run(mut s.e, revoke(s.team, links[0]))?
+    assert active_primaries(s.e, s.team)? == [links[2].clone()]
+    let revoked: aiogram.types.ChatInviteLink = ask(mut s.e, revoke(s.team, links[2]))?
+    assert revoked.is_revoked && active_primaries(s.e, s.team)?.len() == 1 && active_primaries(s.e, s.team)? != [links[2].clone()]
+}
+
+test "a declared link is a link like any other" {
+    let b = Blueprint.new()
+    let chat = b.add_supergroup("Team", bot_status: .Some("administrator"))?
+    let link = b.add_invite_link(chat, name: .Some("Declared"), member_limit: .Some(2), is_primary: true)?
+    let first = environment(mut b)?
+    let second = environment(mut b)?
+    assert chat_info(mut first, chat)?.invite_link == .Some(link.clone())
+    let edited: aiogram.types.ChatInviteLink = ask(mut first, aiogram.methods.EditChatInviteLink { chat_id: .Id(chat), invite_link: link.clone(), name: .Some("Renamed") })?
+    let revoked: aiogram.types.ChatInviteLink = ask(mut first, revoke(chat, link))?
+    assert edited.name == .Some("Renamed") && revoked.is_revoked
+    // Another world of the same blueprint keeps its own.
+    assert active_primaries(second, chat)? == [link.clone()]
+}

@@ -882,12 +882,11 @@ pub fn is_blank(text: str) -> bool {
 
 /// Refuses a text message whose text is empty, as sent, before the chat is looked at.
 ///
-/// A request leaves an empty text out, so this is a `sendMessage` without one, or an edit without
-/// one that brings no other content either.
+/// An empty text is a field of the call here, see [[aiogram.client.Request.empty]]. A `sendMessage`
+/// without the field is refused too, while an edit may leave it out.
 pub fn refuse_empty_text(call: aiogram.client.Request) fails { ApiRejection } {
-    if sends_text(class_name(call.method)) && !(call.field("rich_message") is .Some(_)) {
-        if (call_field(call, "text").as_str() ?? "").is_empty() { fail rejections.MESSAGE_TEXT_EMPTY.reject() }
-    }
+    let given = match call.field("text") { .Some(text) => text.as_str() ?? "", .None => if call.method == "sendMessage" { "" } else { "-" } }
+    if sends_text(class_name(call.method)) && given.is_empty() { fail rejections.MESSAGE_TEXT_EMPTY.reject() }
 }
 /// Refuses a text message whose text is blank, once parsed.
 ///

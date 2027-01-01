@@ -161,13 +161,12 @@ pub fn MethodMatcher.describe(m: MethodMatcher) -> str {
 }
 
 /// Equality of JSON as Python compares the values: numbers by value, objects whatever their order.
-/// A request leaves empty texts out, so a missing field is also an empty text.
 priv fn same_json(a: std.json.Value, b: std.json.Value) -> bool {
     match a {
-        .Null => b.is_null() || b.as_str() == .Some(""),
+        .Null => b.is_null(),
         .Bool(x) => b.as_bool() == .Some(x),
         .Number(_) => if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) { x == y } else { b.is_number() && a.as_f64() == b.as_f64() },
-        .Str(x) => match b { .Str(y) => x == y, .Null => x.is_empty(), _ => false },
+        .Str(x) => match b { .Str(y) => x == y, _ => false },
         .List(items) => {
             if !b.is_array() || b.len() != items.len() { return false }
             for i in 0..items.len() {

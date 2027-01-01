@@ -1,0 +1,144 @@
+/// Polls and reactions.
+namespace aiogram.testing
+
+/// How far ahead a poll may be scheduled to close, in seconds.
+priv const POLL_SCHEDULE_RANGE: (i64, i64) = (5, 2_628_000)
+
+/// When a poll closes by itself, checked as the Bot API states.
+priv fn poll_close(w: World, m: aiogram.methods.SendPoll) -> Option<std.time.Timestamp> fails { ApiRejection } {
+    if m.open_period is .Some(_) && m.close_date is .Some(_) { fail rejections.POLL_PERIOD_CONFLICT.reject() }
+    let (shortest, longest) = POLL_SCHEDULE_RANGE
+    // A close date is in whole seconds, so it is measured from the clock's whole second.
+    let ahead: Option<i64> = match m.open_period { .Some(n) => .Some(n), .None => match date_in(m.close_date) { .Some(date) => .Some(date.unix - whole_second(w)), .None => .None } }
+    let .Some(seconds) = ahead else { return .None }
+    if seconds < shortest || seconds > longest { fail rejections.POLL_SCHEDULE_RANGE.with([("shortest", "$shortest"), ("longest", "$longest")]) }
+    .Some(if m.open_period is .Some(_) { std.time.Timestamp { ns: w.now.ns + seconds * 1_000_000_000 } } else { std.time.Timestamp { ns: (whole_second(w) + seconds) * 1_000_000_000 } })
+}
+
+/// Closes the poll at `poll` and shows it closed on every message that carries it: a forward carries
+/// the same poll as its original. A new keyboard goes on the message `origin` names, its chat and
+/// its id, and on no other.
+priv fn close_poll(mut w: World, poll: u64, origin: Option<(u64, i64)>, keyboard: Option<Option<aiogram.types.Ref<aiogram.types.InlineKeyboardMarkup>>>) -> aiogram.types.Poll {
+    w.polls[poll].is_closed = true
+    let shown = w.polls[poll].as_poll()
+    for c in 0..w.chats.len() {
+        for i in 0..w.chats[c].messages.len() {
+            let carries = match aiogram.types.peek(w.chats[c].messages[i].poll) { .Some(p) => p.id == shown.id, .None => false }
+            if !carries { continue }
+            w.chats[c].messages[i].poll = .Some(aiogram.types.Ref.new(shown.clone()))
+            if keyboard is .Some(markup) && origin == .Some((c, w.chats[c].messages[i].message_id)) { w.chats[c].messages[i].reply_markup = markup.clone() }
+        }
+    }
+    move shown
+}
+
+priv fn correct_options(ids: Option<Vec<i64>>, id: Option<i64>) -> Option<Vec<i64>> {
+    if ids is .None && id is .Some(only) { .Some([only]) } else { ids.clone() }
+}
+
+/// Stores a poll with the defaults the Bot API documents. The correct option ids fall back to the
+/// deprecated single id.
+priv fn handle_send_poll(mut e: Environment, call: aiogram.client.Request, m: aiogram.methods.SendPoll) -> aiogram.types.Message fails { ApiRejection, WorldLookupError, SynthesisError, aiogram.Error } {
+    let c = e.world.resolve_chat(m.chat_id)?
+    let close_at = poll_close(e.world, m)?
+    let options: Vec<str> = [match o { .Text(text) => text.clone(), .InputPollOption(option) => option.text.clone() } for o in m.options]
+    // Checked now, numbered once the send went through, so a refused one leaves no poll behind.
+    let poll = new_poll("", m.question, options, PollSettings {
+        poll_type: m.r#type.clone(), is_anonymous: m.is_anonymous, allows_multiple_answers: m.allows_multiple_answers, allows_revoting: m.allows_revoting,
+        correct_option_ids: correct_options(m.correct_option_ids, m.correct_option_id), members_only: m.members_only ?? false, explanation: m.explanation.clone(),
+        open_period: m.open_period, close_date: match close_at { .Some(t) => .Some(date_of(t)), .None => .None }, chat_id: .Some(e.world.chats[c].id),
+    })?
+    poll.is_closed = m.is_closed ?? false
+    let message = build_message(mut e, call, c, .None)?
+    poll.id = e.world.next_query_id()
+    if close_at is .Some(moment) && !poll.is_closed {
+        e.schedule(moment, .ClosePoll { poll_id: poll.id.clone(), chat_id: e.world.chats[c].id, message_id: message.message_id })
+    }
+    let shown = poll.as_poll()
+    e.world.polls.push(move poll)
+    let i = e.world.chats[c].update_message(message.message_id) { x => x.poll = .Some(aiogram.types.Ref.new(shown.clone())) }?
+    e.world.chats[c].messages[i].clone()
+}
+
+/// Makes what falls due happen, and returns the update the bot gets about it, if any.
+priv fn run_due(mut w: World, action: DueAction) -> Option<aiogram.types.Update> fails { WorldLookupError } {
+    match action {
+        .ClosePoll { poll_id, chat_id, message_id } => {
+            let p = w.poll_at(poll_id)?
+            // A poll stopped before its moment doesn't close twice.
+            if w.polls[p].is_closed { return .None }
+            let there = match w.find_chat(chat_id) { .Some(c) => w.chats[c].message_at(message_id) is .Some(_), .None => false }
+            let poll = close_poll(mut w, p, .None, .None)
+            // Its message is gone, but the poll still closes on schedule, so no answer counts after
+            // its close date.
+            if !there { return .None }
+            .Some(aiogram.types.Update { update_id: w.next_update_id(), poll: .Some(aiogram.types.Ref.new(move poll)) })
+        },
+    }
+}
+
+/// Stops a poll through the original message that carries it: a forward of it, which carries the
+/// same poll, is refused. The keyboard is the one the request passes, or none.
+priv fn handle_stop_poll(mut e: Environment, call: aiogram.client.Request) -> aiogram.types.Poll fails { ApiRejection, WorldLookupError, aiogram.Error } {
+    let (c, i) = edit_target(e.world, call, rejections.MESSAGE_WITH_POLL_TO_STOP_NOT_FOUND)?
+    let carried: Option<str> = match aiogram.types.peek(e.world.chats[c].messages[i].poll) { .Some(poll) => .Some(poll.id.clone()), .None => .None }
+    let .Some(poll_id) = carried else { fail rejections.NO_POLL.reject() }
+    let p = e.world.poll_at(poll_id)?
+    if e.world.polls[p].is_closed { fail rejections.POLL_CLOSED.reject() }
+    let m = decode_call<aiogram.methods.StopPoll>(call)?
+    close_poll(mut e.world, p, .Some((c, e.world.chats[c].messages[i].message_id)), .Some(m.reply_markup.clone()))
+}
+
+/// Registers the poll a copy carries: a new one, unlike a forward's.
+///
+/// It has its own id and no votes yet, so stopping or voting in one of the two leaves the other as it
+/// was, and it takes no schedule along, as nothing would close the copy on it. A poll the world
+/// doesn't hold, such as one a user sent, is read off the message.
+priv fn copied_poll(mut w: World, poll: aiogram.types.Poll, chat_id: i64) -> PollState {
+    let known: Option<u64> = .None
+    for i in 0..w.polls.len() { if w.polls[i].id == poll.id { known = .Some(i) } }
+    let copied = match known {
+        .Some(i) => w.polls[i].clone(),
+        .None => PollState {
+            id: "", question: poll.question.clone(), options: [o.text.clone() for o in poll.options], is_anonymous: poll.is_anonymous, r#type: poll.r#type.clone(),
+            allows_multiple_answers: poll.allows_multiple_answers, allows_revoting: poll.allows_revoting, members_only: poll.members_only,
+            correct_option_ids: correct_options(poll.correct_option_ids, poll.correct_option_id), explanation: poll.explanation.clone(), is_closed: poll.is_closed,
+        },
+    }
+    copied.id = w.next_query_id()
+    copied.votes = Map.new()
+    copied.open_period = .None
+    copied.close_date = .None
+    copied.chat_id = .Some(chat_id)
+    w.polls.push(copied.clone())
+    move copied
+}
+
+// -- reactions
+
+/// The place of the chat whose message a reaction method names.
+priv fn reaction_target(w: World, chat_id: aiogram.types.ChatIdUnion, message_id: i64) -> u64 fails { ApiRejection, WorldLookupError } {
+    let c = w.resolve_chat(chat_id)?
+    if w.chats[c].message_at(message_id) is .None { fail rejections.MESSAGE_TO_REACT_NOT_FOUND.reject() }
+    c
+}
+priv fn handle_set_message_reaction(mut w: World, m: aiogram.methods.SetMessageReaction) -> bool fails { ApiRejection, WorldLookupError } {
+    let c = reaction_target(w, m.chat_id, m.message_id)?
+    w.chats[c].set_reaction(m.message_id, w.bot_user.id, m.reaction ?? [])
+    true
+}
+/// Moderation: one user's or chat's reaction off one message.
+priv fn handle_delete_message_reaction(mut w: World, m: aiogram.methods.DeleteMessageReaction) -> bool fails { ApiRejection, WorldLookupError } {
+    let c = reaction_target(w, m.chat_id, m.message_id)?
+    if (if m.user_id is .Some(_) { m.user_id } else { m.actor_chat_id }) is .Some(actor) { w.chats[c].set_reaction(m.message_id, actor, []) }
+    true
+}
+/// Moderation: one user's or chat's reactions across the whole chat. There is no `message_id`: in
+/// spite of its name the method doesn't clear a message.
+priv fn handle_delete_all_message_reactions(mut w: World, m: aiogram.methods.DeleteAllMessageReactions) -> bool fails { WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    if (if m.user_id is .Some(_) { m.user_id } else { m.actor_chat_id }) is .Some(actor) {
+        for message_id in w.chats[c].reactions.keys() { w.chats[c].set_reaction(message_id, actor, []) }
+    }
+    true
+}

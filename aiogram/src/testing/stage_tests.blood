@@ -1,0 +1,139 @@
+/// What the tests of the models share: a world with somebody in it, and short ways to call the bot.
+namespace aiogram.testing
+
+/// Alice and Bob with their private chats, the supergroup Team where both are members and the bot
+/// moderates, the supergroup Forum with the topic Support and the bot as its administrator, and a
+/// business connection of Alice.
+priv struct Stage { e: Environment, alice: i64, bob: i64, team: i64, forum: i64, thread: i64, connection: str }
+
+/// The rights of an ordinary administrator, plus promoting others.
+priv fn moderator_rights() -> aiogram.types.ChatAdministratorRights { aiogram.types.ChatAdministratorRights { can_promote_members: true, ..administrator_rights() } }
+priv fn stage(options: EnvironmentOptions = EnvironmentOptions {}) -> Stage fails { DeclarationError, WorldLookupError, ApiRejection } {
+    let b = Blueprint.new()
+    let alice = b.add_user("Alice", username: .Some("alice"))?
+    let bob = b.add_user("Bob")?
+    b.add_private_chat(alice)?
+    b.add_private_chat(bob)?
+    let team = b.add_supergroup("Team", members: [(alice, "member"), (bob, "member")])?
+    b.set_member(team, b.bot.id, rights: .Some(moderator_rights()))?
+    let forum = b.add_supergroup("Forum", members: [(alice, "member")], bot_status: .Some("administrator"))?
+    b.add_topic(forum, "Support")
+    let connection = b.add_business_connection(alice)
+    let world = b.build_at(BASE_TIME)?
+    Stage { e: Environment.new(move world, options), alice, bob, team, forum, thread: b.topics[0].message_thread_id ?? 0, connection }
+}
+/// The environment of a blueprint, its clock at [[BASE_TIME]].
+priv fn environment(mut b: Blueprint, options: EnvironmentOptions = EnvironmentOptions {}) -> Environment fails { WorldLookupError, ApiRejection } { Environment.new(b.build_at(BASE_TIME)?, options) }
+
+// -- calling
+
+/// The request a bot with plain defaults sends for a method. Delays count from the world's clock.
+priv fn request_of<M: aiogram.methods.TelegramMethod + std.Json + std.Storable>(e: Environment, move method: M) -> aiogram.client.Request fails { std.json.Bad } {
+    let name = aiogram.methods.TelegramMethod.api_method<M>(method)
+    let p = aiogram.types.Prepare { defaults: aiogram.client.DefaultBotProperties {}, now_ns: whole_second(e.world) * 1_000_000_000 }
+    let ready = aiogram.methods.TelegramMethod.prepared<M>(move method, mut p)
+    let value = std.json.Value.parse(std.json.encode(ready))?
+    let empty = aiogram.client.empty_fields(value)
+    aiogram.client.Request { method: move name, fields: aiogram.client.request_fields(move value), files: move p.files, empty: move empty }
+}
+/// Calls a method and reads the result: `let sent: aiogram.types.Message = ask(mut e, method)?`.
+priv fn ask<M: aiogram.methods.TelegramMethod + std.Json + std.Storable, R: std.Json>(mut e: Environment, move method: M) -> R fails { std.json.Bad, aiogram.Error } {
+    let request = request_of(e, move method)?
+    let result = e.handle_call(request, 0.0, { _, _ => false })?
+    aiogram.client.check_response<R>(request, result_response(result))?
+}
+/// Calls a method that returns `true`, or whose result doesn't matter.
+priv fn run<M: aiogram.methods.TelegramMethod + std.Json + std.Storable>(mut e: Environment, move method: M) fails { std.json.Bad, aiogram.Error } {
+    let _ = e.handle_call(request_of(e, move method)?, 0.0, { _, _ => false })?
+}
+/// How a call is refused: the name of the rejection with what its text was filled in with, such as
+/// `NO_CONTENT_TO_EDIT(text)`; `?` and the message for a gap in the setup; `""` if it isn't.
+///
+/// Whatever the description says, the code and the kind of error are the contract, so they are
+/// checked on every refusal.
+priv fn refusal<M: aiogram.methods.TelegramMethod + std.Json + std.Storable>(mut e: Environment, move method: M) -> str fails { std.json.Bad } {
+    let request = request_of(e, move method)?
+    match (try e.handle_call(request, 0.0, { _, _ => false })) {
+        .Ok(_) => "",
+        .Err(.Raised { message, .. }) => "?$message",
+        .Err(.Api(error)) => {
+            let .Some(declared) = rejections.rejection_of(error) else { return "undeclared: ${error.message}" }
+            let kind = match error.kind { .BadRequest => 400, .Forbidden => 403, .RetryAfter { .. } => 429, _ => 0u16 }
+            assert kind == declared.error_code
+            let fields = [f.1.clone() for f in rejections.rejection_fields(error)]
+            if fields.is_empty() { declared.name.clone() } else { "${declared.name}(${std.text.join(fields, ", ")})" }
+        },
+        .Err(other) => "other: ${other.to_text()}",
+    }
+}
+
+// -- arguments
+
+priv fn id(chat: i64) -> Option<aiogram.types.ChatIdUnion> { .Some(.Id(chat)) }
+/// An inline keyboard with one button.
+priv fn keyboard(data: str = "k") -> aiogram.types.InlineKeyboardMarkup {
+    aiogram.types.InlineKeyboardMarkup { inline_keyboard: [[aiogram.types.InlineKeyboardButton { text: "K", callback_data: .Some(data.clone()) }]] }
+}
+priv fn markup(data: str = "k") -> Option<aiogram.types.Ref<aiogram.types.ReplyMarkupUnion>> { .Some(aiogram.types.Ref.new(aiogram.types.ReplyMarkupUnion.InlineKeyboardMarkup(keyboard(data)))) }
+/// A keyboard under a stored message, as an edit takes one.
+priv fn inline_markup(data: str = "k") -> Option<aiogram.types.Ref<aiogram.types.InlineKeyboardMarkup>> { .Some(aiogram.types.Ref.new(keyboard(data))) }
+priv fn replying(message_id: i64, chat: Option<i64> = .None, anyway: bool = false) -> Option<aiogram.types.Ref<aiogram.types.ReplyParameters>> {
+    .Some(aiogram.types.Ref.new(aiogram.types.ReplyParameters {
+        message_id: .Some(message_id), chat_id: match chat { .Some(c) => .Some(.Id(c)), .None => .None }, allow_sending_without_reply: if anyway { .Value(true) } else { .Default },
+    }))
+}
+/// For an ephemeral message only one user sees.
+priv fn secretly(user: i64) -> Option<aiogram.types.Ref<aiogram.types.EphemeralMessageParameters>> {
+    .Some(aiogram.types.Ref.new(aiogram.types.EphemeralMessageParameters { receiver_user_id: .Some(user) }))
+}
+priv fn bold(offset: i64, length: i64) -> aiogram.types.MessageEntity { aiogram.types.MessageEntity { r#type: "bold", offset, length } }
+priv fn photo_media(media: str, caption: Option<str> = .None) -> aiogram.types.InputMediaPhoto { aiogram.types.InputMediaPhoto { media: .Str(media.clone()), caption: caption.clone() } }
+priv fn upload_of(data: str) -> aiogram.types.InputFile { .Buffered(aiogram.types.BufferedInputFile { data: std.bytes.of_str(data), filename: "a.txt" }) }
+
+/// The bot sends a text and gets its id.
+priv fn say(mut e: Environment, chat: i64, text: str) -> i64 fails { std.json.Bad, aiogram.Error } {
+    let sent: aiogram.types.Message = ask(mut e, aiogram.methods.SendMessage { chat_id: id(chat), text: text.clone() })?
+    sent.message_id
+}
+priv fn send_photo(mut e: Environment, chat: i64, caption: Option<str> = .None) -> i64 fails { std.json.Bad, aiogram.Error } {
+    let sent: aiogram.types.Message = ask(mut e, aiogram.methods.SendPhoto { chat_id: id(chat), photo: .Str("photo"), caption: caption.clone() })?
+    sent.message_id
+}
+
+// -- what people do
+
+/// A user's message, which `fill` changes before it is stored; returns its id.
+priv fn posts(mut e: Environment, chat: i64, user: i64, fill: (mut aiogram.types.Message) -> ()) -> i64 fails { WorldLookupError } {
+    let c = e.world.chat_at(chat)?
+    let m = aiogram.types.Message { message_id: e.world.chats[c].allocate_message_id(), date: e.world.next_date(), chat: e.world.chats[c].as_chat() }
+    posted_by(mut m, e.world.chats[c], e.world.user(user)?.as_user())
+    if e.world.chats[c].r#type == "channel" { m.author_signature = .Some(e.world.user(user)?.first_name.clone()) }
+    fill(mut m)
+    let message_id = m.message_id
+    let _ = e.world.chats[c].add_message(move m)
+    message_id
+}
+priv fn writes(mut e: Environment, chat: i64, user: i64, text: str) -> i64 fails { WorldLookupError } { posts(mut e, chat, user) { m => m.text = .Some(text.clone()) }? }
+
+/// A copy of a stored message.
+priv fn message_in(e: Environment, chat: i64, message_id: i64) -> aiogram.types.Message fails { WorldLookupError, std.NotFound } {
+    let c = e.world.chat(chat)?
+    c.find_message(message_id).cloned().get()?
+}
+priv fn newest(e: Environment, chat: i64) -> aiogram.types.Message fails { WorldLookupError } {
+    let c = e.world.chat(chat)?
+    c.messages[c.messages.len() - 1].clone()
+}
+priv fn count(e: Environment, chat: i64) -> u64 fails { WorldLookupError } { e.world.chat(chat)?.messages.len() }
+/// A user's membership as it is stored.
+priv fn membership(e: Environment, chat: i64, user: i64) -> MemberState fails { WorldLookupError, std.NotFound } {
+    let c = e.world.chat(chat)?
+    c.members.get(c.find_member(user).get()?)?
+}
+/// Moves the clock, and gives the updates that causes, as their JSON.
+priv fn pass(mut e: Environment, seconds: i64) -> Vec<std.json.Value> fails { WorldLookupError } {
+    let target = std.time.Timestamp { ns: e.world.now.ns + seconds * 1_000_000_000 }
+    let updates: Vec<std.json.Value> = []
+    while e.advance_to(target)? is .Some(update) { updates.push(to_value(update)) }
+    move updates
+}

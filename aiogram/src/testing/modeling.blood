@@ -1,0 +1,308 @@
+/// What each Bot API method does to the fake world: which methods are modeled, and what their models
+/// share.
+///
+/// A model is a function `handle_*` that takes the [[Environment]] and the method, changes the world
+/// and returns what the call returns. The files `modeling_*.blood` hold them by area.
+///
+/// **Refusing a call.** Fail with a rejection of `aiogram.testing.rejections` for something the real
+/// API would refuse; the session turns it into the error its code stands for. Fail with
+/// [[WorldLookupError]] for a gap in the test's own setup or a limit of the fake: that one is no
+/// Telegram error, and the bot can't mistake it for one.
+///
+/// **Values.** Everything that enters or leaves the world is a copy, so nothing a bot or a test
+/// holds can change the world behind its back.
+namespace aiogram.testing
+
+/// Every modeled method. The others are recorded and answered with a synthesized result.
+pub const MODELED_METHODS: [str; 132] = [
+    // Messages.
+    "sendMessage", "sendPhoto", "sendAudio", "sendDocument", "sendVideo", "sendAnimation", "sendVoice", "sendVideoNote",
+    "sendSticker", "sendDice", "sendLocation", "sendVenue", "sendContact", "sendInvoice", "sendGame", "sendPaidMedia",
+    "sendChecklist", "sendLivePhoto", "sendRichMessage", "sendMediaGroup", "sendPoll", "forwardMessage", "forwardMessages",
+    "copyMessage", "copyMessages", "editMessageText", "editMessageCaption", "editMessageReplyMarkup", "editMessageMedia",
+    "editMessageLiveLocation", "stopMessageLiveLocation", "editMessageChecklist", "deleteMessage", "deleteMessages",
+    "pinChatMessage", "unpinChatMessage", "unpinAllChatMessages", "sendChatAction", "stopPoll",
+    "editEphemeralMessageText", "editEphemeralMessageCaption", "editEphemeralMessageMedia",
+    "editEphemeralMessageReplyMarkup", "deleteEphemeralMessage",
+    "setMessageReaction", "deleteMessageReaction", "deleteAllMessageReactions",
+    // Chats and their members.
+    "banChatMember", "unbanChatMember", "promoteChatMember", "restrictChatMember", "leaveChat", "getChatMember", "getChat",
+    "getChatMemberCount", "getChatAdministrators", "setChatAdministratorCustomTitle", "setChatMemberTag", "setChatTitle",
+    "setChatDescription", "setChatPermissions", "setChatStickerSet", "deleteChatStickerSet", "deleteChatPhoto",
+    "approveChatJoinRequest", "declineChatJoinRequest", "createChatInviteLink", "createChatSubscriptionInviteLink",
+    "editChatInviteLink", "editChatSubscriptionInviteLink", "revokeChatInviteLink", "exportChatInviteLink",
+    // Forum topics.
+    "createForumTopic", "editForumTopic", "closeForumTopic", "reopenForumTopic", "deleteForumTopic",
+    "unpinAllForumTopicMessages", "editGeneralForumTopic", "closeGeneralForumTopic", "reopenGeneralForumTopic",
+    "hideGeneralForumTopic", "unhideGeneralForumTopic", "unpinAllGeneralForumTopicMessages",
+    // The bot itself.
+    "getMe", "setMyCommands", "getMyCommands", "deleteMyCommands", "setMyName", "getMyName", "setMyDescription",
+    "getMyDescription", "setMyShortDescription", "getMyShortDescription", "setMyDefaultAdministratorRights",
+    "getMyDefaultAdministratorRights", "setChatMenuButton", "getChatMenuButton",
+    // Files, stickers and queries.
+    "getFile", "createInvoiceLink", "getUserPersonalChatMessages", "createNewStickerSet", "getStickerSet", "addStickerToSet",
+    "deleteStickerFromSet", "replaceStickerInSet", "setStickerSetTitle", "deleteStickerSet", "uploadStickerFile",
+    "getCustomEmojiStickers", "answerCallbackQuery", "answerInlineQuery", "answerShippingQuery", "answerPreCheckoutQuery",
+    // Stars, gifts and business accounts.
+    "getMyStarBalance", "getStarTransactions", "refundStarPayment", "editUserStarSubscription", "getAvailableGifts",
+    "sendGift", "getUserGifts", "getChatGifts", "getBusinessAccountGifts", "convertGiftToStars", "upgradeGift",
+    "transferGift", "giftPremiumSubscription", "getBusinessAccountStarBalance", "transferBusinessAccountStars",
+    "getBusinessConnection", "readBusinessMessage", "deleteBusinessMessages",
+]
+
+/// Methods that are left unmodeled on purpose, each group for its reason. The recorded call is all a
+/// test of them can use.
+///
+/// The list isn't every unmodeled method: one whose model is only missing so far isn't here.
+pub const RECORD_ONLY: [str; 43] = [
+    // Drafts are a preview Telegram doesn't keep, so there is no state to read back.
+    "sendMessageDraft", "sendRichMessageDraft",
+    // Managed bots: a second bot identity nothing else in the world reads.
+    "getManagedBotAccessSettings", "getManagedBotToken", "replaceManagedBotToken", "setManagedBotAccessSettings",
+    // Verification badges: no field shows them.
+    "removeChatVerification", "removeUserVerification", "verifyChat", "verifyUser",
+    // Profile and chat media: media isn't processed. Deleting a chat photo is modeled, as that is a
+    // change of state.
+    "getUserProfileAudios", "getUserProfilePhotos", "removeMyProfilePhoto", "setChatPhoto", "setMyProfilePhoto",
+    // Webhooks and polling: a test feeds updates directly and runs neither.
+    "deleteWebhook", "getUpdates", "getWebhookInfo", "setWebhook",
+    // Suggested posts would need the life of a post and two service messages to mean anything.
+    "approveSuggestedPost", "declineSuggestedPost",
+    // Telegram Passport: a notification nobody reads.
+    "setPassportDataErrors",
+    // Mini-app and web-app handoffs: what they exchange has no anchor in the world.
+    "answerChatJoinRequestQuery", "answerGuestQuery", "answerWebAppQuery", "savePreparedInlineMessage",
+    "savePreparedKeyboardButton", "sendChatJoinRequestWebApp",
+    // Bans of sender chats: `getChat` never shows them.
+    "banChatSenderChat", "unbanChatSenderChat",
+    // Attributes of single stickers and thumbnails: written, never read back.
+    "setCustomEmojiStickerSetThumbnail", "setStickerEmojiList", "setStickerKeywords", "setStickerMaskPosition",
+    "setStickerPositionInSet", "setStickerSetThumbnail",
+    // The life of the bot's instance: refusing calls after a logout is policy.
+    "close", "logOut",
+    // Game scores: a table nothing else reads.
+    "getGameHighScores", "setGameScore",
+    // Inert reads and settings.
+    "getForumTopicIconStickers", "getUserChatBoosts", "setUserEmojiStatus",
+]
+
+priv fn named_in(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+/// Whether a method, such as `sendMessage`, changes or reads the world.
+pub fn is_modeled(method: str) -> bool { named_in(MODELED_METHODS, method) }
+
+/// Runs the model of a method of [[MODELED_METHODS]].
+priv fn run_model(mut e: Environment, call: aiogram.client.Request) -> std.json.Value fails { ApiRejection, WorldLookupError, SynthesisError, aiogram.Error } {
+    match call.method {
+        "sendMediaGroup" => to_value(handle_send_media_group(mut e, call)?),
+        "sendPoll" => to_value(handle_send_poll(mut e, call, decode_call<aiogram.methods.SendPoll>(call)?)?),
+        "forwardMessage" => to_value(handle_forward(mut e, decode_call<aiogram.methods.ForwardMessage>(call)?)?),
+        "forwardMessages" => to_value(handle_forward_many(mut e, decode_call<aiogram.methods.ForwardMessages>(call)?)?),
+        "copyMessage" => to_value(handle_copy(mut e, call, decode_call<aiogram.methods.CopyMessage>(call)?)?),
+        "copyMessages" => to_value(handle_copy_many(mut e, decode_call<aiogram.methods.CopyMessages>(call)?)?),
+        "editMessageText" => to_value(handle_edit_text(mut e, call)?),
+        "editMessageCaption" => to_value(handle_edit_caption(mut e, call)?),
+        "editMessageReplyMarkup" => to_value(handle_edit_reply_markup(mut e, call)?),
+        "editMessageMedia" => to_value(handle_edit_media(mut e, call)?),
+        "editMessageLiveLocation" => to_value(handle_edit_live_location(mut e, call, decode_call<aiogram.methods.EditMessageLiveLocation>(call)?)?),
+        "stopMessageLiveLocation" => to_value(handle_stop_live_location(mut e, call)?),
+        "editMessageChecklist" => to_value(handle_edit_checklist(mut e, call)?),
+        "deleteMessage" => to_value(handle_delete(mut e, decode_call<aiogram.methods.DeleteMessage>(call)?)?),
+        "deleteMessages" => to_value(handle_delete_many(mut e, decode_call<aiogram.methods.DeleteMessages>(call)?)?),
+        "pinChatMessage" => to_value(handle_pin(mut e.world, decode_call<aiogram.methods.PinChatMessage>(call)?)?),
+        "unpinChatMessage" => to_value(handle_unpin(mut e.world, decode_call<aiogram.methods.UnpinChatMessage>(call)?)?),
+        "unpinAllChatMessages" => to_value(handle_unpin_all(mut e.world, decode_call<aiogram.methods.UnpinAllChatMessages>(call)?)?),
+        "sendChatAction" => to_value(handle_send_chat_action(e.world, decode_call<aiogram.methods.SendChatAction>(call)?)?),
+        "stopPoll" => to_value(handle_stop_poll(mut e, call)?),
+        "editEphemeralMessageText" | "editEphemeralMessageCaption" | "editEphemeralMessageMedia" | "editEphemeralMessageReplyMarkup" =>
+            to_value(handle_edit_ephemeral(mut e.world, call)?),
+        "deleteEphemeralMessage" => to_value(handle_delete_ephemeral(mut e.world, decode_call<aiogram.methods.DeleteEphemeralMessage>(call)?)?),
+        "setMessageReaction" => to_value(handle_set_message_reaction(mut e.world, decode_call<aiogram.methods.SetMessageReaction>(call)?)?),
+        "deleteMessageReaction" => to_value(handle_delete_message_reaction(mut e.world, decode_call<aiogram.methods.DeleteMessageReaction>(call)?)?),
+        "deleteAllMessageReactions" => to_value(handle_delete_all_message_reactions(mut e.world, decode_call<aiogram.methods.DeleteAllMessageReactions>(call)?)?),
+        "banChatMember" => to_value(handle_ban(mut e.world, decode_call<aiogram.methods.BanChatMember>(call)?)?),
+        "unbanChatMember" => to_value(handle_unban(mut e.world, decode_call<aiogram.methods.UnbanChatMember>(call)?)?),
+        "promoteChatMember" => to_value(handle_promote(mut e.world, decode_call<aiogram.methods.PromoteChatMember>(call)?)?),
+        "restrictChatMember" => to_value(handle_restrict(mut e.world, decode_call<aiogram.methods.RestrictChatMember>(call)?)?),
+        "leaveChat" => to_value(handle_leave(mut e.world, decode_call<aiogram.methods.LeaveChat>(call)?)?),
+        "getChatMember" => to_value(handle_get_chat_member(mut e.world, decode_call<aiogram.methods.GetChatMember>(call)?)?),
+        "getChat" => handle_get_chat(mut e.world, decode_call<aiogram.methods.GetChat>(call)?)?,
+        "getChatMemberCount" => to_value(handle_get_chat_member_count(mut e.world, decode_call<aiogram.methods.GetChatMemberCount>(call)?)?),
+        "getChatAdministrators" => to_value(handle_get_chat_administrators(e.world, decode_call<aiogram.methods.GetChatAdministrators>(call)?)?),
+        "setChatAdministratorCustomTitle" => to_value(handle_set_custom_title(mut e.world, decode_call<aiogram.methods.SetChatAdministratorCustomTitle>(call)?)?),
+        "setChatMemberTag" => to_value(handle_set_member_tag(mut e.world, decode_call<aiogram.methods.SetChatMemberTag>(call)?)?),
+        "setChatTitle" => to_value(handle_set_chat_title(mut e.world, decode_call<aiogram.methods.SetChatTitle>(call)?)?),
+        "setChatDescription" => to_value(handle_set_chat_description(mut e.world, decode_call<aiogram.methods.SetChatDescription>(call)?)?),
+        "setChatPermissions" => to_value(handle_set_chat_permissions(mut e.world, decode_call<aiogram.methods.SetChatPermissions>(call)?)?),
+        "setChatStickerSet" => to_value(handle_set_chat_sticker_set(mut e.world, decode_call<aiogram.methods.SetChatStickerSet>(call)?)?),
+        "deleteChatStickerSet" => to_value(handle_delete_chat_sticker_set(mut e.world, decode_call<aiogram.methods.DeleteChatStickerSet>(call)?)?),
+        "deleteChatPhoto" => to_value(handle_delete_chat_photo(mut e.world, decode_call<aiogram.methods.DeleteChatPhoto>(call)?)?),
+        "approveChatJoinRequest" => to_value(handle_approve_join_request(mut e.world, decode_call<aiogram.methods.ApproveChatJoinRequest>(call)?)?),
+        "declineChatJoinRequest" => to_value(handle_decline_join_request(mut e.world, decode_call<aiogram.methods.DeclineChatJoinRequest>(call)?)?),
+        "createChatInviteLink" => to_value(handle_create_invite_link(mut e.world, decode_call<aiogram.methods.CreateChatInviteLink>(call)?)?),
+        "createChatSubscriptionInviteLink" => to_value(handle_create_subscription_invite_link(mut e.world, decode_call<aiogram.methods.CreateChatSubscriptionInviteLink>(call)?)?),
+        "editChatInviteLink" => to_value(handle_edit_invite_link(mut e.world, decode_call<aiogram.methods.EditChatInviteLink>(call)?)?),
+        "editChatSubscriptionInviteLink" => to_value(handle_edit_subscription_invite_link(mut e.world, decode_call<aiogram.methods.EditChatSubscriptionInviteLink>(call)?)?),
+        "revokeChatInviteLink" => to_value(handle_revoke_invite_link(mut e.world, decode_call<aiogram.methods.RevokeChatInviteLink>(call)?)?),
+        "exportChatInviteLink" => to_value(handle_export_invite_link(mut e.world, decode_call<aiogram.methods.ExportChatInviteLink>(call)?)?),
+        "createForumTopic" => to_value(handle_create_forum_topic(mut e.world, decode_call<aiogram.methods.CreateForumTopic>(call)?)?),
+        "editForumTopic" => to_value(handle_edit_forum_topic(mut e.world, decode_call<aiogram.methods.EditForumTopic>(call)?)?),
+        "closeForumTopic" => to_value(handle_close_forum_topic(mut e.world, decode_call<aiogram.methods.CloseForumTopic>(call)?)?),
+        "reopenForumTopic" => to_value(handle_reopen_forum_topic(mut e.world, decode_call<aiogram.methods.ReopenForumTopic>(call)?)?),
+        "deleteForumTopic" => to_value(handle_delete_forum_topic(mut e.world, decode_call<aiogram.methods.DeleteForumTopic>(call)?)?),
+        "unpinAllForumTopicMessages" => to_value(handle_unpin_all_forum_topic_messages(mut e.world, decode_call<aiogram.methods.UnpinAllForumTopicMessages>(call)?)?),
+        "editGeneralForumTopic" => to_value(handle_edit_general_forum_topic(mut e.world, decode_call<aiogram.methods.EditGeneralForumTopic>(call)?)?),
+        "closeGeneralForumTopic" => to_value(handle_close_general_forum_topic(mut e.world, decode_call<aiogram.methods.CloseGeneralForumTopic>(call)?)?),
+        "reopenGeneralForumTopic" => to_value(handle_reopen_general_forum_topic(mut e.world, decode_call<aiogram.methods.ReopenGeneralForumTopic>(call)?)?),
+        "hideGeneralForumTopic" => to_value(handle_hide_general_forum_topic(mut e.world, decode_call<aiogram.methods.HideGeneralForumTopic>(call)?)?),
+        "unhideGeneralForumTopic" => to_value(handle_unhide_general_forum_topic(mut e.world, decode_call<aiogram.methods.UnhideGeneralForumTopic>(call)?)?),
+        "unpinAllGeneralForumTopicMessages" => to_value(handle_unpin_all_general_forum_topic_messages(mut e.world, decode_call<aiogram.methods.UnpinAllGeneralForumTopicMessages>(call)?)?),
+        "getMe" => to_value(e.world.bot_me()),
+        "setMyCommands" => to_value(handle_set_my_commands(mut e.world.profile, decode_call<aiogram.methods.SetMyCommands>(call)?)),
+        "getMyCommands" => to_value(handle_get_my_commands(e.world.profile, decode_call<aiogram.methods.GetMyCommands>(call)?)),
+        "deleteMyCommands" => to_value(handle_delete_my_commands(mut e.world.profile, decode_call<aiogram.methods.DeleteMyCommands>(call)?)),
+        "setMyName" => to_value(handle_set_my_name(mut e.world.profile, decode_call<aiogram.methods.SetMyName>(call)?)),
+        "getMyName" => to_value(handle_get_my_name(e.world, decode_call<aiogram.methods.GetMyName>(call)?)),
+        "setMyDescription" => to_value(handle_set_my_description(mut e.world.profile, decode_call<aiogram.methods.SetMyDescription>(call)?)),
+        "getMyDescription" => to_value(handle_get_my_description(e.world.profile, decode_call<aiogram.methods.GetMyDescription>(call)?)),
+        "setMyShortDescription" => to_value(handle_set_my_short_description(mut e.world.profile, decode_call<aiogram.methods.SetMyShortDescription>(call)?)),
+        "getMyShortDescription" => to_value(handle_get_my_short_description(e.world.profile, decode_call<aiogram.methods.GetMyShortDescription>(call)?)),
+        "setMyDefaultAdministratorRights" => to_value(handle_set_default_admin_rights(mut e.world.profile, decode_call<aiogram.methods.SetMyDefaultAdministratorRights>(call)?)),
+        "getMyDefaultAdministratorRights" => to_value(handle_get_default_admin_rights(e.world.profile, decode_call<aiogram.methods.GetMyDefaultAdministratorRights>(call)?)),
+        "setChatMenuButton" => to_value(handle_set_chat_menu_button(mut e.world, decode_call<aiogram.methods.SetChatMenuButton>(call)?)?),
+        "getChatMenuButton" => to_value(handle_get_chat_menu_button(e.world, decode_call<aiogram.methods.GetChatMenuButton>(call)?)?),
+        "getFile" => handle_get_file(mut e.world, decode_call<aiogram.methods.GetFile>(call)?)?,
+        "createInvoiceLink" => to_value(handle_create_invoice_link(mut e.world)),
+        "getUserPersonalChatMessages" => to_value(handle_get_user_personal_chat_messages(e.world, decode_call<aiogram.methods.GetUserPersonalChatMessages>(call)?)?),
+        "createNewStickerSet" => to_value(handle_create_sticker_set(mut e.world, call, decode_call<aiogram.methods.CreateNewStickerSet>(call)?)?),
+        "getStickerSet" => to_value(handle_get_sticker_set(e.world, decode_call<aiogram.methods.GetStickerSet>(call)?)?),
+        "addStickerToSet" => to_value(handle_add_sticker_to_set(mut e.world, call, decode_call<aiogram.methods.AddStickerToSet>(call)?)?),
+        "deleteStickerFromSet" => to_value(handle_delete_sticker_from_set(mut e.world, decode_call<aiogram.methods.DeleteStickerFromSet>(call)?)?),
+        "replaceStickerInSet" => to_value(handle_replace_sticker_in_set(mut e.world, call, decode_call<aiogram.methods.ReplaceStickerInSet>(call)?)?),
+        "setStickerSetTitle" => to_value(handle_set_sticker_set_title(mut e.world, decode_call<aiogram.methods.SetStickerSetTitle>(call)?)?),
+        "deleteStickerSet" => to_value(handle_delete_sticker_set(mut e.world, decode_call<aiogram.methods.DeleteStickerSet>(call)?)?),
+        "uploadStickerFile" => handle_upload_sticker_file(mut e.world)?,
+        "getCustomEmojiStickers" => to_value(handle_get_custom_emoji_stickers(decode_call<aiogram.methods.GetCustomEmojiStickers>(call)?)),
+        "answerCallbackQuery" => to_value(handle_answer(mut e.world, .Callback, call, "callback_query_id")?),
+        "answerInlineQuery" => to_value(handle_answer(mut e.world, .Inline, call, "inline_query_id")?),
+        "answerShippingQuery" => to_value(handle_answer(mut e.world, .Shipping, call, "shipping_query_id")?),
+        "answerPreCheckoutQuery" => to_value(handle_answer(mut e.world, .PreCheckout, call, "pre_checkout_query_id")?),
+        "getMyStarBalance" => to_value(handle_get_star_balance(e.world)),
+        "getStarTransactions" => to_value(handle_get_star_transactions(e.world)?),
+        "refundStarPayment" => to_value(handle_refund_star_payment(mut e.world, decode_call<aiogram.methods.RefundStarPayment>(call)?)?),
+        "editUserStarSubscription" => to_value(handle_edit_star_subscription(mut e.world, decode_call<aiogram.methods.EditUserStarSubscription>(call)?)?),
+        "getAvailableGifts" => to_value(aiogram.types.Gifts { gifts: gift_catalogue() }),
+        "sendGift" => to_value(handle_send_gift(mut e.world, decode_call<aiogram.methods.SendGift>(call)?)?),
+        "getUserGifts" => to_value(handle_get_user_gifts(mut e.world, decode_call<aiogram.methods.GetUserGifts>(call)?)?),
+        "getChatGifts" => to_value(handle_get_chat_gifts(mut e.world, decode_call<aiogram.methods.GetChatGifts>(call)?)?),
+        "getBusinessAccountGifts" => to_value(handle_get_business_account_gifts(mut e.world, decode_call<aiogram.methods.GetBusinessAccountGifts>(call)?)?),
+        "convertGiftToStars" => to_value(handle_convert_gift_to_stars(mut e.world, decode_call<aiogram.methods.ConvertGiftToStars>(call)?)?),
+        "upgradeGift" => to_value(handle_upgrade_gift(mut e.world, decode_call<aiogram.methods.UpgradeGift>(call)?)?),
+        "transferGift" => to_value(handle_transfer_gift(mut e.world, decode_call<aiogram.methods.TransferGift>(call)?)?),
+        "giftPremiumSubscription" => to_value(handle_gift_premium_subscription(mut e.world, decode_call<aiogram.methods.GiftPremiumSubscription>(call)?)),
+        "getBusinessAccountStarBalance" => to_value(handle_business_star_balance(e.world, decode_call<aiogram.methods.GetBusinessAccountStarBalance>(call)?)?),
+        "transferBusinessAccountStars" => to_value(handle_transfer_business_stars(mut e.world, decode_call<aiogram.methods.TransferBusinessAccountStars>(call)?)?),
+        "getBusinessConnection" => to_value(handle_get_business_connection(e.world, decode_call<aiogram.methods.GetBusinessConnection>(call)?)?),
+        "readBusinessMessage" => to_value(handle_read_business_message(e.world, decode_call<aiogram.methods.ReadBusinessMessage>(call)?)?),
+        "deleteBusinessMessages" => to_value(handle_delete_business_messages(mut e.world, decode_call<aiogram.methods.DeleteBusinessMessages>(call)?)?),
+        // Every other modeled method sends one message.
+        _ => to_value(handle_send(mut e, call)?),
+    }
+}
+
+// -- chats
+
+/// The `chat_id` of a call, or another field that names a chat.
+priv fn chat_named_by(call: aiogram.client.Request, field: str = "chat_id") -> Option<aiogram.types.ChatIdUnion> {
+    let value = call_field(call, field)
+    if value.as_i64() is .Some(id) { return .Some(.Id(id)) }
+    match value.as_str() { .Some(name) => .Some(.Username(name)), .None => .None }
+}
+/// The place of the chat a `chat_id` names, if the world has one.
+pub fn World.known_chat(w: World, chat_id: aiogram.types.ChatIdUnion) -> Option<u64> {
+    match chat_id {
+        .Id(id) => w.find_chat(id),
+        .Username(name) => {
+            let wanted = name.clone()
+            while wanted.starts_with("@") { wanted = strip_prefix(wanted, "@") }
+            for i in 0..w.chats.len() { if w.chats[i].username == .Some(wanted.clone()) { return .Some(i) } }
+            .None
+        },
+    }
+}
+/// The place of the chat a call names, by its id or by `@username`.
+///
+/// A chat this world doesn't have is a gap in the test's setup, not a refusal: a bot can't write
+/// into a private chat first, so a test in which it does describes something Telegram would never
+/// let happen. Answering "chat not found" would send the bot down the branch for a user who blocked
+/// it, which the test never meant. A test of that branch declares it:
+/// `on<SendMessage>().raises(.BadRequest, .Some("Bad Request: chat not found"))`.
+pub fn World.resolve_chat(w: World, chat_id: aiogram.types.ChatIdUnion) -> u64 fails { WorldLookupError } { resolve_named(w, .Some(chat_id.clone()))? }
+priv fn resolve_named(w: World, chat_id: Option<aiogram.types.ChatIdUnion>) -> u64 fails { WorldLookupError } {
+    if chat_id is .Some(named) && w.known_chat(named) is .Some(i) { return i }
+    fail WorldLookupError { message: undeclared_chat(w, chat_id) }
+}
+/// The place of the chat the call's `chat_id` names.
+priv fn chat_of(w: World, call: aiogram.client.Request) -> u64 fails { WorldLookupError } { resolve_named(w, chat_named_by(call))? }
+
+/// Says what this world does have, and how to add the chat the bot asked for.
+priv fn undeclared_chat(w: World, chat_id: Option<aiogram.types.ChatIdUnion>) -> str {
+    let asked = match chat_id { .Some(.Id(id)) => "$id", .Some(.Username(name)) => quoted(name), .None => "None" }
+    let known = if w.chats.is_empty() { "This world declares no chats at all." } else {
+        "Declared chats:\n${std.text.join(["  ${c.id} (${c.r#type})${chat_label(c)}" for c in w.chats], "\n")}"
+    }
+    let user: Option<u64> = match chat_id { .Some(.Id(id)) => w.find_user_at(id), _ => .None }
+    let hint = match user {
+        .Some(u) => "User ${w.users[u].id} is declared, but their private chat with the bot is not. A bot cannot write into a private chat first — it may only answer a user who wrote to it — so this path does not open one on demand the way a user actor does. Declare it with `blueprint.add_private_chat(user)`, open it with `world.ensure_private_chat(${w.users[u].id})`, or have the user write first.",
+        .None => "Declare it on the blueprint (`add_private_chat`, `add_group`, `add_supergroup`, `add_channel`), or add a `ChatState` with `world.add_chat`.",
+    }
+    "Chat $asked is not declared in the blueprint, so this environment has no state to answer for it. $known\n$hint\nTo test how the bot handles the real Bot API refusing a chat, declare that refusal instead: `on<Method>().raises(.BadRequest, .Some(\"Bad Request: chat not found\"))`."
+}
+/// The readable half of a chat's identity in a listing, if it has one.
+priv fn chat_label(c: ChatState) -> str {
+    if c.title is .Some(title) && title.len() > 0 { return " $title" }
+    if c.username is .Some(name) && name.len() > 0 { return " @$name" }
+    if c.first_name is .Some(name) && name.len() > 0 { return " $name" }
+    ""
+}
+
+// -- messages
+
+/// `m` with the fields of `changes` set by their JSON names; `.Null` clears one.
+priv fn with_fields(m: aiogram.types.Message, changes: [(str, std.json.Value)]) -> aiogram.types.Message fails { aiogram.Error } {
+    let pairs = pairs_of(to_value(m))
+    for change in changes { set_pair(mut pairs, change.0, change.1.clone()) }
+    typed<aiogram.types.Message>(object_of(pairs))?
+}
+/// A Bot API object from JSON the toolkit made.
+priv fn typed<T: std.Json>(v: std.json.Value) -> T fails { aiogram.Error } {
+    from_value<T>(v) catch { e => fail .Decode { message: "The test toolkit built an invalid object", original: "$e", data: std.json.encode(v) } }
+}
+priv fn has_any(v: std.json.Value, names: [str]) -> bool {
+    for name in names { if v.get_view(name) is .Some(_) { return true } }
+    false
+}
+
+/// How many seconds ago a message was sent, by the world's clock. Both ends are dates of the Bot API,
+/// rounded alike, so a clock between two seconds doesn't make a message a second older or younger.
+priv fn age_of(w: World, m: aiogram.types.Message) -> i64 { w.next_date().unix - m.date.unix }
+
+// -- dates
+
+/// The moment a date parameter of a request names. Delays were turned into dates before the request
+/// was sent, see [[Clock.OfWorld]].
+priv fn date_in(value: Option<aiogram.types.DateTimeUnion>) -> Option<aiogram.types.DateTime> {
+    match value { .Some(.At(date)) => .Some(date), .Some(.Unix(unix)) => .Some(aiogram.types.DateTime { unix }), _ => .None }
+}
+/// The second the clock is in.
+priv fn whole_second(w: World) -> i64 { std.i64.div_floor(w.now.ns, 1_000_000_000) }
+
+/// A restriction's or ban's end date, `.None` for forever, as which the Bot API reads an
+/// `until_date` less than 30 seconds or more than 366 days from now.
+priv fn normalize_until(w: World, value: Option<aiogram.types.DateTimeUnion>) -> Option<aiogram.types.DateTime> {
+    let .Some(date) = date_in(value) else { return .None }
+    let ahead = date.unix - whole_second(w)
+    if ahead >= 30 && ahead <= 366 * 86_400 { .Some(date) } else { .None }
+}

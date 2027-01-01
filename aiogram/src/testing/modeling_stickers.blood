@@ -1,0 +1,78 @@
+/// Sticker sets, and the answers to queries.
+namespace aiogram.testing
+
+/// The sticker a set stores for an `InputSticker`. A text is a file id the caller already has, from
+/// `uploadStickerFile` or a sticker it received; an upload gets a new one. No image data exists
+/// either way.
+priv fn sticker_from_input(mut w: World, call: aiogram.client.Request, sticker: aiogram.types.InputSticker) -> aiogram.types.Sticker {
+    let passed: Option<str> = match sticker.sticker {
+        .Str(text) => if uploaded_file(call, text) is .Some(_) { .None } else { .Some(text.clone()) },
+        .File(_) => .None,
+    }
+    let file_id = match move passed { .Some(id) => move id, .None => next_sticker_file_id(mut w) }
+    aiogram.types.Sticker {
+        file_unique_id: unique_file_id(file_id), file_id: move file_id, r#type: "regular", width: 512, height: 512, is_animated: false, is_video: false,
+        emoji: sticker.emoji_list.get_cloned(0),
+    }
+}
+priv fn next_sticker_file_id(mut w: World) -> str { "sticker-${w.next_query_id()}" }
+
+priv fn handle_create_sticker_set(mut w: World, call: aiogram.client.Request, m: aiogram.methods.CreateNewStickerSet) -> bool fails { ApiRejection } {
+    for set in w.sticker_sets { if set.name == m.name { fail rejections.STICKER_SET_OCCUPIED.reject() } }
+    let sticker_type = match m.sticker_type { .Some(t) if t.len() > 0 => t.clone(), _ => "regular" }
+    let stickers: Vec<aiogram.types.Sticker> = []
+    for s in m.stickers { stickers.push(sticker_from_input(mut w, call, s)) }
+    w.sticker_sets.push(StickerSetState { name: m.name.clone(), title: m.title.clone(), sticker_type: move sticker_type, stickers: move stickers })
+    true
+}
+priv fn handle_get_sticker_set(w: World, m: aiogram.methods.GetStickerSet) -> aiogram.types.StickerSet fails { WorldLookupError } { w.sticker_set(m.name)?.as_sticker_set() }
+priv fn handle_add_sticker_to_set(mut w: World, call: aiogram.client.Request, m: aiogram.methods.AddStickerToSet) -> bool fails { WorldLookupError } {
+    let s = w.sticker_set_at(m.name)?
+    let sticker = sticker_from_input(mut w, call, m.sticker)
+    w.sticker_sets[s].stickers.push(move sticker)
+    true
+}
+/// The method names no set, so the sticker has to identify one.
+priv fn handle_delete_sticker_from_set(mut w: World, m: aiogram.methods.DeleteStickerFromSet) -> bool fails { ApiRejection, WorldLookupError } {
+    let s = w.sticker_set_containing(m.sticker)?
+    let i = w.sticker_sets[s].index_of(m.sticker)?
+    drop_at(mut w.sticker_sets[s].stickers, i)
+    true
+}
+/// Deletes, then adds at the same place, which is how the Bot API describes it.
+priv fn handle_replace_sticker_in_set(mut w: World, call: aiogram.client.Request, m: aiogram.methods.ReplaceStickerInSet) -> bool fails { ApiRejection, WorldLookupError } {
+    let s = w.sticker_set_at(m.name)?
+    let i = w.sticker_sets[s].index_of(m.old_sticker)?
+    let sticker = sticker_from_input(mut w, call, m.sticker)
+    w.sticker_sets[s].stickers[i] = move sticker
+    true
+}
+priv fn handle_set_sticker_set_title(mut w: World, m: aiogram.methods.SetStickerSetTitle) -> bool fails { WorldLookupError } {
+    w.sticker_sets[w.sticker_set_at(m.name)?].title = m.title.clone()
+    true
+}
+priv fn handle_delete_sticker_set(mut w: World, m: aiogram.methods.DeleteStickerSet) -> bool fails { WorldLookupError } {
+    let s = w.sticker_set_at(m.name)?
+    drop_at(mut w.sticker_sets, s)
+    true
+}
+/// A stable id the set methods can name, with no content behind it: a bot uploads a sticker to put
+/// it in a set and never downloads it back.
+priv fn handle_upload_sticker_file(mut w: World) -> std.json.Value fails { SynthesisError } {
+    let file_id = next_sticker_file_id(mut w)
+    let file = pairs_of(w.synthesize_with({ ctx => try synthesize("File", mut ctx, "file") })?)
+    name_file(mut file, file_id)
+    object_of(file)
+}
+/// One sticker per requested id, which it echoes, so a lookup can be followed.
+priv fn handle_get_custom_emoji_stickers(m: aiogram.methods.GetCustomEmojiStickers) -> Vec<aiogram.types.Sticker> {
+    [aiogram.types.Sticker {
+        file_id: id.clone(), file_unique_id: unique_file_id(id), r#type: "custom_emoji", width: 100, height: 100, is_animated: false, is_video: false, custom_emoji_id: .Some(id.clone()),
+    } for id in m.custom_emoji_ids]
+}
+
+/// Answers a query the world issued; one it never did, or already answered, is refused.
+priv fn handle_answer(mut w: World, kind: QueryKind, call: aiogram.client.Request, field: str) -> bool fails { ApiRejection } {
+    w.answer_query(kind, call_field(call, field).as_str() ?? "")?
+    true
+}

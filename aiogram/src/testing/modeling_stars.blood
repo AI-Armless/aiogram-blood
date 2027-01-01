@@ -1,0 +1,160 @@
+/// Stars, gifts and business accounts.
+namespace aiogram.testing
+
+/// The gifts `getAvailableGifts` offers and what they cost. They are invented and the same on every
+/// run, so a test can pick one by its id.
+pub const GIFT_CATALOGUE: [(str, i64); 3] = [("gift-star", 15), ("gift-heart", 50), ("gift-cake", 100)]
+
+priv fn catalogue_gift(id: str, star_count: i64) -> aiogram.types.Gift {
+    let file_id = "$id-sticker"
+    aiogram.types.Gift {
+        id: id.clone(), star_count,
+        sticker: aiogram.types.Sticker { file_unique_id: unique_file_id(file_id), file_id: move file_id, r#type: "regular", width: 100, height: 100, is_animated: false, is_video: false },
+    }
+}
+/// The gifts `getAvailableGifts` offers.
+pub fn gift_catalogue() -> Vec<aiogram.types.Gift> { [catalogue_gift(g.0, g.1) for g in GIFT_CATALOGUE] }
+priv fn gift_cost(gift_id: str) -> i64 fails { WorldLookupError } {
+    for g in GIFT_CATALOGUE { if g.0 == gift_id { return g.1 } }
+    fail WorldLookupError { message: "Gift ${quoted(gift_id)} is not in this environment's gift catalogue. The fake offers ${std.text.join([quoted(g.0) for g in GIFT_CATALOGUE], ", ")}; `getAvailableGifts` returns exactly those, so a handler that picks a gift from it works, and a hard-coded real gift id has to be overridden with `on<SendGift>()`." }
+}
+
+/// A stored gift as a member of the Bot API's owned-gift union.
+priv fn owned_gift_result(mut w: World, gift: OwnedGiftState) -> aiogram.types.OwnedGiftUnion fails { SynthesisError, aiogram.Error } {
+    let send_date = gift.send_date.unix
+    if !gift.is_unique {
+        return .Regular(aiogram.types.OwnedGiftRegular {
+            gift: catalogue_gift(gift.gift_id, gift.star_count), send_date, owned_gift_id: .Some(gift.owned_gift_id.clone()), convert_star_count: .Some(gift.star_count),
+        })
+    }
+    let unique = pairs_of(w.synthesize_with({ ctx => try synthesize("UniqueGift", mut ctx, "gift") })?)
+    set_pair(mut unique, "gift_id", .Str(gift.gift_id.clone()))
+    .Unique(aiogram.types.OwnedGiftUnique { gift: typed<aiogram.types.UniqueGift>(object_of(unique))?, send_date, owned_gift_id: .Some(gift.owned_gift_id.clone()) })
+}
+priv fn owned_gifts_result(mut w: World, owner_id: i64) -> aiogram.types.OwnedGifts fails { SynthesisError, aiogram.Error } {
+    let gifts: Vec<aiogram.types.OwnedGiftUnion> = []
+    for i in w.gifts_of(owner_id) { gifts.push(owned_gift_result(mut w, w.owned_gifts[i].clone())?) }
+    aiogram.types.OwnedGifts { total_count: gifts.len().to_i64(), gifts: move gifts }
+}
+
+/// Debits the ledger. Whether the bot can afford it isn't checked: a negative balance is visible to
+/// a test, a silent refusal isn't.
+priv fn World.spend(mut w: World, amount: i64, charge_id: Option<str> = .None, partner_id: Option<i64> = .None) {
+    let id = w.next_query_id()
+    w.stars.record(id, -amount, w.next_date(), charge_id, partner_id)
+}
+
+priv fn handle_get_star_balance(w: World) -> aiogram.types.StarAmount { aiogram.types.StarAmount { amount: w.stars.balance() } }
+/// Every recorded transaction; `offset` and `limit` aren't modeled.
+priv fn handle_get_star_transactions(w: World) -> aiogram.types.StarTransactions fails { WorldLookupError } {
+    let out: Vec<aiogram.types.StarTransaction> = []
+    for t in w.stars.transactions {
+        let partner: Option<aiogram.types.User> = match t.partner_id { .Some(id) => .Some(w.user(id)?.as_user()), .None => .None }
+        out.push(t.as_star_transaction(partner))
+    }
+    aiogram.types.StarTransactions { transactions: move out }
+}
+priv fn handle_refund_star_payment(mut w: World, m: aiogram.methods.RefundStarPayment) -> bool fails { ApiRejection, WorldLookupError } {
+    let i = w.stars.charge_at(m.telegram_payment_charge_id)?
+    let charge = w.stars.charges[i].clone()
+    // A charge is refunded to the user who paid it.
+    if charge.user_id != m.user_id { fail rejections.CHARGE_NOT_PAID_BY.with([("charge", charge.id.clone()), ("user_id", "${m.user_id}")]) }
+    if charge.is_refunded { fail rejections.CHARGE_REFUNDED.with([("charge", charge.id.clone())]) }
+    w.stars.charges[i].is_refunded = true
+    w.spend(charge.amount, .Some(charge.id.clone()), .Some(charge.user_id))
+    true
+}
+priv fn handle_edit_star_subscription(mut w: World, m: aiogram.methods.EditUserStarSubscription) -> bool fails { WorldLookupError } {
+    let i = w.stars.charge_at(m.telegram_payment_charge_id)?
+    w.stars.charges[i].is_subscription_canceled = m.is_canceled
+    true
+}
+
+// -- gifts
+
+priv fn handle_send_gift(mut w: World, m: aiogram.methods.SendGift) -> bool fails { ApiRejection, WorldLookupError, aiogram.Error } {
+    if m.user_id is .None && m.chat_id is .None { fail rejections.GIFT_NEEDS_RECIPIENT.reject() }
+    let cost = gift_cost(m.gift_id)?
+    let owned_gift_id = w.next_query_id()
+    let owner_id = match m.user_id {
+        .Some(id) => id,
+        .None => match m.chat_id {
+            .Some(.Id(id)) => id,
+            // Python turns the chat into a number and trips over a name.
+            .Some(.Username(name)) => std.num.parse_i64(name) catch { _ => fail raised("ValueError", "invalid literal for int() with base 10: ${quoted(name)}", ["Exception"]) },
+            .None => 0,
+        },
+    }
+    // A gift is shown with the second it was sent in, not the nearest one.
+    let send_date = aiogram.types.DateTime { unix: whole_second(w) }
+    w.owned_gifts.push(OwnedGiftState { owned_gift_id: move owned_gift_id, gift_id: m.gift_id.clone(), owner_id, star_count: cost, send_date })
+    w.spend(cost)
+    true
+}
+priv fn handle_get_user_gifts(mut w: World, m: aiogram.methods.GetUserGifts) -> aiogram.types.OwnedGifts fails { SynthesisError, aiogram.Error } { owned_gifts_result(mut w, m.user_id)? }
+priv fn handle_get_chat_gifts(mut w: World, m: aiogram.methods.GetChatGifts) -> aiogram.types.OwnedGifts fails { WorldLookupError, SynthesisError, aiogram.Error } {
+    let c = w.resolve_chat(m.chat_id)?
+    owned_gifts_result(mut w, w.chats[c].id)?
+}
+priv fn handle_get_business_account_gifts(mut w: World, m: aiogram.methods.GetBusinessAccountGifts) -> aiogram.types.OwnedGifts fails { WorldLookupError, SynthesisError, aiogram.Error } {
+    let owner_id = w.business_connection(m.business_connection_id)?.user_id
+    owned_gifts_result(mut w, owner_id)?
+}
+priv fn handle_convert_gift_to_stars(mut w: World, m: aiogram.methods.ConvertGiftToStars) -> bool fails { WorldLookupError } {
+    let i = w.owned_gift_at(m.owned_gift_id)?
+    let star_count = w.owned_gifts[i].star_count
+    drop_at(mut w.owned_gifts, i)
+    w.spend(-star_count)
+    true
+}
+priv fn handle_upgrade_gift(mut w: World, m: aiogram.methods.UpgradeGift) -> bool fails { WorldLookupError } {
+    w.owned_gifts[w.owned_gift_at(m.owned_gift_id)?].is_unique = true
+    if (m.star_count ?? 0) != 0 { w.spend(m.star_count ?? 0) }
+    true
+}
+priv fn handle_transfer_gift(mut w: World, m: aiogram.methods.TransferGift) -> bool fails { WorldLookupError } {
+    w.owned_gifts[w.owned_gift_at(m.owned_gift_id)?].owner_id = m.new_owner_chat_id
+    if (m.star_count ?? 0) != 0 { w.spend(m.star_count ?? 0) }
+    true
+}
+priv fn handle_gift_premium_subscription(mut w: World, m: aiogram.methods.GiftPremiumSubscription) -> bool {
+    w.spend(m.star_count)
+    true
+}
+
+// -- business accounts
+
+priv fn handle_business_star_balance(w: World, m: aiogram.methods.GetBusinessAccountStarBalance) -> aiogram.types.StarAmount fails { WorldLookupError } {
+    let _ = w.business_connection_at(m.business_connection_id)?
+    handle_get_star_balance(w)
+}
+priv fn handle_transfer_business_stars(mut w: World, m: aiogram.methods.TransferBusinessAccountStars) -> bool fails { WorldLookupError } {
+    let _ = w.business_connection_at(m.business_connection_id)?
+    w.spend(m.star_count)
+    true
+}
+priv fn handle_get_business_connection(w: World, m: aiogram.methods.GetBusinessConnection) -> aiogram.types.BusinessConnection fails { WorldLookupError } {
+    let k = w.business_connection_at(m.business_connection_id)?
+    w.business_connections[k].as_business_connection(w.user(w.business_connections[k].user_id)?.as_user())
+}
+priv fn handle_read_business_message(w: World, m: aiogram.methods.ReadBusinessMessage) -> bool fails { ApiRejection, WorldLookupError } {
+    let _ = w.business_connection_at(m.business_connection_id)?
+    let c = w.resolve_chat(.Id(m.chat_id))?
+    if w.chats[c].message_at(m.message_id) is .None { fail rejections.MESSAGE_TO_READ_NOT_FOUND.reject() }
+    true
+}
+/// Deletes business messages, all of them from one chat.
+///
+/// The method names no chat: the account numbers its business messages from one sequence, so the ids
+/// find their chat. Ids held by more than one chat mix chats, which the Bot API refuses.
+priv fn handle_delete_business_messages(mut w: World, m: aiogram.methods.DeleteBusinessMessages) -> bool fails { ApiRejection, WorldLookupError } {
+    let connection = w.business_connections[w.business_connection_at(m.business_connection_id)?].id.clone()
+    let held: Vec<(u64, Vec<i64>)> = []
+    for c in 0..w.chats.len() {
+        let ids = [x.message_id for x in w.chats[c].messages if m.message_ids.contains(x.message_id) && x.business_connection_id == .Some(connection.clone())]
+        if ids.len() > 0 { held.push((c, move ids)) }
+    }
+    if held.len() > 1 { fail rejections.MIXED_CHATS.reject() }
+    for (c, ids) in held { for id in ids { w.chats[c].delete_message(id)? } }
+    true
+}

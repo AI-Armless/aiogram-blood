@@ -1,0 +1,97 @@
+/// The session that answers a bot from a fake Telegram instead of the network.
+///
+/// ```blood
+/// let environment = Environment.new(blueprint.build()?)
+/// provide { std.sys.Clock.Test, Env.Of(move environment), Conditions.None, Session.Fake, Clock.OfWorld } {
+///     bot.send_message(chat_id: .Some(.Id(alice)), text: "hi")?
+///     Env.with { e => assert e.world.chats[0].messages.len() == 1 }
+/// }
+/// ```
+///
+/// Write the layers in this order: each uses the ones before it.
+///
+/// Every call of a [[aiogram.Bot]] goes through `aiogram.client.Session`, so replacing that one
+/// service leaves shortcuts, request middlewares and error handling as they are in production.
+namespace aiogram.testing
+
+/// The [[Environment]] a test and its bot share.
+///
+/// Inside the closure the environment is locked: it must not call the bot, which a closure of this
+/// type can't.
+pub shareable service Env {
+    fn with(f: (mut Environment) -> ())
+}
+/// Owns the environment and lets one task at a time use it.
+pub layer Env.Of(move environment: Environment): Env {
+    let state: std.sync.Mutex<Environment> = std.sync.Mutex.new(move environment)
+    fn with(f: (mut Environment) -> ()) { state.with { mut e => f(mut e) } }
+}
+/// The tests of your own that overrides name with [[OverrideBuilder.when]], run by name.
+///
+/// It runs while the environment is locked, so it decides from the call alone.
+pub shareable service Conditions {
+    fn passes(name: str, call: aiogram.client.Request) -> bool
+}
+/// No condition of your own: an override that names one never matches.
+pub layer Conditions.None: Conditions {
+    fn passes(_name: str, _call: aiogram.client.Request) -> bool { false }
+}
+
+/// The bytes declared or uploaded for a file.
+priv fn content_of(file_id: str) -> Vec<u8> needs { Env } fails { aiogram.Error } {
+    let found: Option<Vec<u8>> = .None
+    Env.with { e => found = e.world.files.contents.get_cloned(file_id) }
+    match move found {
+        .Some(content) => content,
+        .None => fail raised("NoFileContentError", NoFileContentError.message(NoFileContentError { file_id: file_id.clone() }), ["LookupError", "Exception"]),
+    }
+}
+/// Gives `content` in chunks of at most `chunk_size` until `on_chunk` has had enough.
+priv fn feed(content: [u8], chunk_size: u64, on_chunk: ([u8]) -> bool) {
+    let at: u64 = 0
+    while at < content.len() {
+        let end = std.num.min(at + std.num.max(chunk_size, 1), content.len())
+        if !on_chunk(content[at..end]) { return }
+        at = end
+    }
+}
+
+/// Answers every request from the shared [[Environment]] and serves downloads from its files.
+pub layer Session.Fake: aiogram.client.Session needs { Env, Conditions, std.sys.Clock } {
+    fn send(_bot: aiogram.Bot, request: aiogram.client.Request, _timeout: std.time.Duration) -> aiogram.client.RawResponse fails { aiogram.Error } {
+        let loop_time = std.sys.Clock.now().to_f64() / 1_000_000_000.0
+        let answer: Option<Result<std.json.Value, aiogram.Error>> = .None
+        Env.with { e => answer = .Some(try e.handle_call(request, loop_time, { name, call => Conditions.passes(name, call) })) }
+        match move answer {
+            .Some(.Ok(result)) => result_response(result),
+            .Some(.Err(error)) => fail error.clone(),
+            .None => fail .Misuse { message: "the test environment gave no answer" },
+        }
+    }
+    /// Gives declared or uploaded content, or says plainly that there is none: an empty download
+    /// would look like an empty file.
+    fn stream(url: str, _headers: [(str, str)], _timeout: std.time.Duration, chunk_size: u64, on_chunk: ([u8]) -> bool) fails { aiogram.Error } {
+        // The URL ends with the path, and `getFile` gives the file id as the path.
+        let parts = url.split("/")
+        let file_id = parts[parts.len() - 1].clone()
+        let content = content_of(file_id)?
+        feed(content, chunk_size, on_chunk)
+    }
+}
+
+/// The program's clock, with the world's time as the wall clock.
+///
+/// A date given to a method as a delay from now, such as `until_date: .Some(.In(std.time.seconds(60)))`, becomes
+/// a date before the session sees it. With this layer it is counted from the world's clock, which
+/// stands still until a test moves it, so it is reached by moving the clock by as much.
+pub layer Clock.OfWorld: std.sys.Clock needs { Env, std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp {
+        // Whole seconds, in which the Bot API counts.
+        let ns: i64 = 0
+        Env.with { e => ns = e.world.now.ns }
+        std.time.Timestamp { ns: ns - std.i64.rem_floor(ns, 1_000_000_000) }
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
