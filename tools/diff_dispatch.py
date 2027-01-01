@@ -11,7 +11,6 @@ the result must be equal.
 import asyncio, collections, copy, json, logging, os, random, re, subprocess, sys, warnings
 from contextlib import asynccontextmanager
 from typing import Any
-from pydantic import ValidationError
 from aiogram import Bot, Dispatcher, Router
 from aiogram.dispatcher.event.bases import REJECTED, UNHANDLED, CancelHandler, SkipHandler
 from aiogram.dispatcher.middlewares.user_context import UserContextMiddleware
@@ -65,7 +64,6 @@ def seen(event_type, event, data):
     router = data["event_router"].name if "event_router" in data else ""
     state = key_text(data["state"].key) if data.get("state") else "None"
     error = f"{type(event.exception).__name__}: {event.exception}" if isinstance(event, ErrorEvent) else "None"
-    if isinstance(event, ErrorEvent) and isinstance(event.exception, ValidationError): error = "invalid"
     user = {k: v for k, v in data.items() if k not in BUILTIN}
     return f"{event_type} [{sorted_json(user)}] router={router} handler={handler} state={state} raw={data.get('raw_state')} ctx={context_text(data.get('event_context'))} error={error}"
 
@@ -263,7 +261,7 @@ class Maker:
             return {"kind": kind, "of": [self.filter(depth + 1, error) for _ in range(1 if kind == "not" else R.randrange(1, 4))]}
         if x > .93:  # what the dispatcher puts into the data
             path, values = R.choice([("dispatcher.name", ["r0", "r1"]), ("event_router.name", ["r0", "r1", "r2"]), ("state.key.user_id", [5, 1087968824, None]), ("state.key.chat_id", [5, -100]), ("raw_state", ["A:x", None]),
-                                     ("bot.id", [42, 43]), ("dispatcher.workflow_data.k1", [1]), ("bots", [None]), ("event_context.chat_id", [5, -100]), ("handler.flags.f", [1, 2, 3])])
+                                     ("bot.id", [42, 43]), ("dispatcher.workflow_data.k1", [1]), ("bots", [None]), ("event_context.chat_id", [5, -100]), ("handler.flags.f", [1, 2, 3]), ("handler.flags", [{}, {"f": 1}, {"f": 2}])])
             return {"kind": "data", "name": path, "value": R.choice(values)}
         if error and x > .6: return {"kind": "error", "name": R.choice(list(CLASSES))}
         name = self.name("f"); do = R.choices(["pass", "fail", "raise", "has", "raw_state"], [6 * self.calm, 2, .25, 1.5, .5])[0]
@@ -325,11 +323,15 @@ def small_update():
 
 
 def broken_update():
-    u = small_update(); how = R.randrange(4)
+    u = small_update(); how = R.randrange(7)
     if how == 0: u["message"] = {"message_id": "x"}
     elif how == 1: u["message"] = 5; u["update_id"] = R.choice([7, "7x", None, True, 1.5])
     elif how == 2: del u["update_id"]; u["message"] = message()
-    else: u["message"] = {**message(), "chat": {"id": 1}}
+    elif how == 3: u["message"] = {**message(), "chat": {"id": 1}}
+    elif how == 4: u["callback_query"] = {"id": 1, "from": {"id": "x", "is_bot": "maybe"}, "message": R.choice([5, {"date": 0}, {"date": 1}])}
+    elif how == 5:  # what pydantic converts
+        u = {"update_id": R.choice([str(u["update_id"]), float(u["update_id"]), u["update_id"]]), "message": {**message(), "message_id": "1", "date": R.choice([1.5, "2", "2020-01-01T00:00:00Z"])}}
+    else: u["message"] = {**message(), "photo": [{"file_id": "a"}, 5], "forward_origin": R.choice([{"type": "x"}, {}, 5, {"type": "user"}]), "entities": {}}
     return u
 
 
@@ -380,9 +382,7 @@ def make_case():
 def tidy(line):
     line = re.sub(r"Duration \d+ ms", "Duration 0 ms", line)
     line = re.sub(r"(Unknown update type|Skipped update): .*", r"\1", line, flags=re.S)
-    line = re.sub(r": \d+ validation errors, first: .*", ": validation", line, flags=re.S)
     line = re.sub(r"(Error handler failed for skipped update[^\n]*)\n.*", r"\1", line, flags=re.S)
-    line = re.sub(r"error=Failed to deserialize object.*", "error=invalid", line, flags=re.S)
     return line.replace("result raise None", "result raise ")
 
 

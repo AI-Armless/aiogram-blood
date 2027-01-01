@@ -167,9 +167,17 @@ test "an update that can't be read is skipped and reported" {
         let all = std.sim.Log.drain()
         assert all.len() == 3
         assert all[0].target == "aiogram.webhook" && all[0].level == .Error
-        assert all[0].msg == "Update id=42 is skipped because it can't be validated by bot id=42: 1 validation errors, first: missing at file_id"
+        assert all[0].msg == "Update id=42 is skipped because it can't be validated by bot id=42: 4 validation errors, first: missing at ('message', 'photo', 0, 'file_id')"
         assert all[1].msg == "Skipped update: $BROKEN"
         assert all[2].msg == "error.1(extra test) in root"
+    }
+}
+
+test "an update is read with the conversions of pydantic" {
+    provide { World, Storage.Same(.None), aiogram.engine_tests.App.Named(one_handler("text.1")) } {
+        let update = r#"{"update_id":"42","message":{"message_id":"1","date":1.0,"chat":{"id":42,"type":"private"},"text":"hi"}}"#
+        assert aiogram.Dispatcher.new().feed_raw_update(bot()?, update) is .Value(.Str(s)) && s == "hi"
+        assert records().starts_with("info aiogram.event: Update id=42 is handled")
     }
 }
 

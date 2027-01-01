@@ -186,7 +186,7 @@ priv fn data_of(ctx: aiogram.Context) -> Py {
     ], 6)))
     if ctx.state is .Some(s) { all.push(("state", state_of(s))) }
     if ctx.state is .Some(_) || ctx.raw_state is .Some(_) { all.push(("raw_state", Constant.constant(ctx.raw_state.clone()))) }
-    if ctx.handler is .Some(h) { all.push(("handler", instance("HandlerObject", [("flags", flags_value(h.flags))]))) }
+    if ctx.handler is .Some(h) { all.push(("handler", instance("HandlerObject", [("flags", dict_of(h.flags))]))) }
     for k in ctx.data.keys_view() {
         if ctx.data.get_view(k) is .Some(v) { all.push((k.clone(), load(v, DYNAMIC))) }
     }

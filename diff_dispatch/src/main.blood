@@ -147,7 +147,7 @@ layer App.Tree(move c: Case): aiogram.App needs { std.Log, std.sys.Clock } {
         note("filter $name ${seen(ctx)}")
         let a = act_of(c, name)
         match a.r#do {
-            "raise" => { let _ = produce(a.out, name, ctx)?; true },
+            "raise" => { if produce(a.out, name, ctx)? is .Skip { fail aiogram.skip("") }; true },
             "fail" => { change(a, mut ctx); false },
             "has" => ctx.data.contains(a.key),
             "raw_state" => ctx.raw_state is .Some(s) && s == a.key,

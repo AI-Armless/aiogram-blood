@@ -1,0 +1,50 @@
+/// The expected texts are those of pydantic 2.14. Random objects are compared by tools/diff_invalid.py.
+namespace aiogram.types.validate_tests
+
+priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+priv fn refusal(class: str, text: str) -> str {
+    match try aiogram.types.validate(class, json(text)) {
+        .Ok(v) => std.json.encode(v),
+        .Err(e) => std.text.join(["${i.kind} ${i.loc_text()}" for i in e.issues], "; "),
+    }
+}
+
+test "numbers, flags and dates are converted" {
+    assert refusal("User", r#"{"id":"1_0","is_bot":"Yes","first_name":"A"}"#) == r#"{"id":10,"is_bot":true,"first_name":"A"}"#
+    assert refusal("User", r#"{"id":2.0,"is_bot":0,"first_name":"A","new":[1]}"#) == r#"{"id":2,"is_bot":false,"first_name":"A","new":[1]}"#
+    let place: aiogram.types.Location = aiogram.types.model_validate("Location", json(r#"{"latitude":"5.5","longitude":true}"#))?
+    assert place.latitude == 5.5 && place.longitude == 1.0
+    for c in [("2", "2"), ("1.5", "1.5"), ("\"-5\"", "-5"), ("20000000001", "20000000.001"), ("\"2020-01-01T03:00:00+03:00\"", "1577836800"), ("\"2020-01-01\"", "1577836800"), ("\"2020-01-01 00:00\"", "1577836800")] {
+        assert refusal("PassportFile", "{\"file_id\":\"a\",\"file_unique_id\":\"b\",\"file_size\":1,\"file_date\":${c.0}}").contains("\"file_date\":${c.1}}")
+    }
+}
+
+test "errors are named and placed as pydantic does" {
+    let m = r#""message_id":1,"date":1,"chat":{"id":1,"type":"private"}"#
+    for c in [
+        (r#"{"update_id":"x"}"#, "int_parsing ('update_id',)"), ("[]", "model_type ()"), ("{\"update_id\":1,\"message\":{\"message_id\":1.5}}", "int_from_float ('message', 'message_id'); missing ('message', 'date'); missing ('message', 'chat')"),
+        ("{\"update_id\":1,\"message\":{$m,\"photo\":[5,6]}}", "model_type ('message', 'photo', 0)"), ("{\"update_id\":1,\"message\":{$m,\"forward_origin\":{\"type\":\"zz\"}}}", "union_tag_invalid ('message', 'forward_origin')"),
+        ("{\"update_id\":1,\"message\":{$m,\"forward_origin\":{\"type\":\"user\",\"date\":1}}}", "missing ('message', 'forward_origin', 'user', 'sender_user')"),
+        ("{\"update_id\":1,\"message\":{$m,\"from\":{\"id\":1,\"is_bot\":5,\"first_name\":null}}}", "bool_parsing ('message', 'from', 'is_bot'); string_type ('message', 'from', 'first_name')"),
+    ] { assert refusal("Update", c.0) == c.1 }
+}
+
+test "the text of the error" {
+    let e = try aiogram.types.validate("Chat", json(r#"{"id":"1","title":"a long title with more than fifty bytes in it"}"#))
+    assert e is .Err(x) && x.to_text() == "1 validation error for Chat\ntype\n  Field required [type=missing, input_value={'id': '1', 'title': 'a l...than fifty bytes in it'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.14/v/missing"
+}
+
+test "model_validate checks constants and reads by Python's names too" {
+    let owner = r#"{"status":"creator","user":{"id":1,"is_bot":false,"first_name":"A"},"is_anonymous":false}"#
+    assert aiogram.types.model_validate<aiogram.types.ChatMemberOwner>("ChatMemberOwner", json(owner))?.user.id == 1
+    let other = try aiogram.types.model_validate<aiogram.types.ChatMemberOwner>("ChatMemberOwner", json(owner.replace("creator", "left")))
+    assert other is .Err(e) && e.is_a("ValueError") && e.to_text().contains("Input should be <ChatMemberStatus.CREATOR: 'creator'> [type=literal_error")
+    assert aiogram.types.model_validate<aiogram.types.ChatMemberUnion>("ChatMemberUnion", json(owner))? is .Owner(_)
+    let m: aiogram.types.Message = aiogram.types.model_validate("Message", json(r#"{"message_id":1,"date":"5","chat":{"id":1,"type":"x"},"from_user":{"id":7,"is_bot":false,"first_name":"A"}}"#))?
+    assert aiogram.types.peek(m.from_user) is .Some(u) && u.id == 7 && m.date.unix == 5
+}
+
+test "the strict decoder takes fractions of a second and no milliseconds" {
+    assert std.json.decode<aiogram.types.DateTime>("1.5")?.unix == 2 && std.json.decode<aiogram.types.DateTime>("-3")?.unix == -3
+    assert (try std.json.decode<aiogram.types.DateTime>("20000000001")) is .Err(_) && std.json.decode<aiogram.types.DateTimeUnion>("20000000001")? is .Unix(20000000001)
+}

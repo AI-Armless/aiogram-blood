@@ -1,0 +1,534 @@
+/// Python's `Model.model_validate(data)`: reads JSON the way pydantic does, with its conversions (`"5"`, `2.0`
+/// and `true` are integers) and its errors.
+///
+/// The decoders of the types are strict and stop at the first mistake, because they read every update. Only what
+/// they refuse comes here: updates and answers of Telegram. Call [[model_validate]] for data of your own.
+namespace aiogram.types
+
+/// A place in the data: a name in an object or an index in a list.
+@derive(Eq)
+pub enum Step { Name(str), Index(u64) }
+
+/// One thing pydantic refuses.
+pub struct Issue {
+    /// Its name in pydantic, such as `missing` or `int_parsing`.
+    pub kind: str,
+    pub loc: Vec<Step>,
+    pub message: str,
+    /// What was there instead.
+    pub input: std.json.Value,
+}
+
+/// `pydantic.ValidationError`.
+pub struct ValidationError {
+    /// The model that was asked for.
+    pub title: str,
+    pub issues: Vec<Issue>,
+}
+
+/// `str(error)`.
+pub fn ValidationError.to_text(e: ValidationError) -> str {
+    let out = "${e.issues.len()} validation error${if e.issues.len() == 1 { "" } else { "s" }} for ${e.title}"
+    for i in e.issues {
+        if !i.loc.is_empty() {
+            let steps: Vec<str> = [match s { .Name(n) => n.clone(), .Index(k) => "$k" } for s in i.loc]
+            out.push("\n${std.text.join(steps, ".")}")
+        }
+        out.push("\n  ${i.message} [type=${i.kind}, input_value=${shortened(aiogram.utils.pyrepr.json(i.input))}, input_type=${type_name(i.input)}]")
+        out.push("\n    For further information visit https://errors.pydantic.dev/$PYDANTIC/v/${i.kind}")
+    }
+    move out
+}
+impl std.Show for ValidationError { fn show(x: Self, mut s: str) { s.push(x.to_text()) } }
+/// For a text that isn't JSON at all, or a value no conversion makes fit.
+pub fn ValidationError.of_json(title: str, bad: std.json.Bad, text: str) -> ValidationError {
+    let message = "Invalid JSON: ${bad.format_in(text)}"
+    ValidationError { title: title.clone(), issues: [Issue { kind: "json_invalid", loc: [], message: move message, input: .Str(text.clone()) }] }
+}
+/// As an error of the library, of the class `ValidationError`.
+pub fn ValidationError.into_error(move e: ValidationError) -> aiogram.Error { .Raised { class: "ValidationError", message: e.to_text() } }
+
+/// `repr(loc)`: `('message', 'photo', 0)`.
+pub fn Issue.loc_text(i: Issue) -> str {
+    let steps: Vec<str> = [match s { .Name(n) => aiogram.utils.pyrepr.text(n), .Index(k) => "$k" } for s in i.loc]
+    "(${std.text.join(steps, ", ")}${if steps.len() == 1 { "," } else { "" }})"
+}
+/// Up to 50 bytes of a text: its beginning and its end.
+priv fn shortened(s: str) -> str {
+    if s.len() <= 50 { return s.clone() }
+    let from = s.len() - 24
+    while !s.is_char_boundary(from) { from += 1 }
+    "${s[..s.floor_char_boundary(25)]}...${s[from..]}"
+}
+priv fn type_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "NoneType", .Bool(_) => "bool", .Str(_) => "str", .List(_) => "list", .Object { .. } => "dict",
+        .Number(n) => if is_integer(n.text) { "int" } else { "float" },
+    }
+}
+priv fn as_i64(text: str) -> Option<i64> { try std.num.parse_i64(text) }
+priv fn is_integer(text: str) -> bool { !text.contains(".") && !text.contains("e") && !text.contains("E") }
+
+/// The data as a `T`. `class` names the model, such as `ChatMemberOwner`, or a union.
+///
+/// Dates are in UTC when they say nothing else. Fails with a `ValidationError`, also for integers that don't fit
+/// 64 bits, infinite numbers and durations, which Python accepts.
+pub fn model_validate<T: std.Json>(class: str, data: std.json.Value) -> T fails { aiogram.Error } {
+    let checked = validate(class, data) catch { e => fail e.into_error() }
+    std.json.decode<T>(std.json.encode(checked)) catch { bad => fail aiogram.raised("ValidationError", bad.format()) }
+}
+
+/// A `T` from text and the JSON it was read from. What the strict decoder refuses gets pydantic's conversions.
+pub fn read_json<T: std.Json>(class: str, text: str) -> (T, std.json.Value) fails { ValidationError } {
+    let raw = std.json.Value.parse(text) catch { bad => fail ValidationError.of_json(class, bad, text) }
+    let first: Option<T> = try std.json.decode<T>(text)
+    if move first is .Some(x) { return (move x, move raw) }
+    let checked = validate(class, raw)?
+    let second = std.json.decode<T>(std.json.encode(checked)) catch { bad => fail ValidationError.of_json(class, bad, text) }
+    (move second, move checked)
+}
+
+/// The data with every conversion made, so that the strict decoder of `class` takes it.
+pub fn validate(class: str, data: std.json.Value) -> std.json.Value fails { ValidationError } {
+    let c = Checker.new()
+    let kind: str = match c.row("U", class) { .Some(_) => "U$class", .None => "O$class" }
+    let out = c.check(kind, data)
+    c.finish(class, move out)?
+}
+/// An answer of the Bot API to `method`, as a whole. The texts are those of `model_validate_json`.
+pub fn validate_response(method: str, data: std.json.Value) -> std.json.Value fails { ValidationError } {
+    let c = Checker.new()
+    c.json = true
+    let (kind, title): (str, str) = match c.row("M", method) { .Some(r) => (r[0].clone(), r[1].clone()), .None => ("a", "Response") }
+    let fields: Vec<str> = ["ok,ok,!,b", "result,result,?,$kind", "description,description,?,s", "error_code,error_code,?,i", "parameters,parameters,?,OResponseParameters"]
+    let out = c.model(title, fields, data)
+    c.finish(title, move out)?
+}
+
+priv struct Checker {
+    /// Where the rows of the table are.
+    rows: Map<str, (u64, u64)>,
+    path: Vec<Step>,
+    issues: Vec<Issue>,
+    /// How many values were converted.
+    converted: u64,
+    /// pydantic has other words for objects and lists when it reads JSON itself.
+    json: bool,
+}
+priv fn Checker.new() -> Checker {
+    let rows: Map<str, (u64, u64)> = Map.new()
+    let at: u64 = 1
+    while at < MODELS.len() {
+        let end = MODELS.find_from("\n", at) ?? MODELS.len()
+        let name = MODELS.find_from("|", at + 2) ?? end
+        rows.insert(MODELS[at..name].clone(), (name + 1, end))
+        at = end + 1
+    }
+    Checker { rows: move rows, path: [], issues: [], converted: 0, json: false }
+}
+/// The parts of a row after its name.
+priv fn Checker.row(c: Checker, table: str, name: str) -> Option<Vec<str>> {
+    match c.rows.get_cloned("$table|$name") { .Some((from, to)) => .Some(MODELS[from..to].split("|")), .None => .None }
+}
+priv fn Checker.finish(move c: Checker, title: str, move out: std.json.Value) -> std.json.Value fails { ValidationError } {
+    if !c.issues.is_empty() { fail ValidationError { title: title.clone(), issues: move c.issues } }
+    move out
+}
+priv fn Checker.refuse(mut c: Checker, kind: str, message: str, v: std.json.Value) -> std.json.Value {
+    c.issues.push(Issue { kind: kind.clone(), loc: c.path.clone(), message: message.clone(), input: v.clone() })
+    .Null
+}
+priv fn Checker.check_at(mut c: Checker, move step: Step, kind: str, v: std.json.Value) -> std.json.Value {
+    c.path.push(move step)
+    let out = c.check(kind, v)
+    c.path.truncate(c.path.len() - 1)
+    move out
+}
+
+priv fn Checker.check(mut c: Checker, kind: str, v: std.json.Value) -> std.json.Value {
+    let of: str = kind[1..].clone()
+    match kind[..1].clone() {
+        "a" => v.clone(),
+        "b" => c.boolean(v),
+        "i" => c.integer(v),
+        "f" => c.float(v),
+        "s" => if v is .Str(_) { v.clone() } else { c.refuse("string_type", "Input should be a valid string", v) },
+        "d" => c.datetime(v),
+        "t" => c.refuse(if v is .Str(_) | .Number(_) { "time_delta_parsing" } else { "time_delta_type" }, "Input should be a valid timedelta", v),
+        "x" => c.refuse("is_instance_of", "Input should be an instance of InputFile", v),
+        "=" => c.constant(of, v),
+        "L" => c.list(of, v, true),
+        "l" => c.list(of, v, false),
+        "O" => match c.row("T", of) { .Some(r) => c.model(of, r[0].split(";"), v), .None => v.clone() },
+        "U" => match c.row("U", of) { .Some(r) => c.tagged(r[0], r[1].split(";"), v), .None => v.clone() },
+        // `Default` stands for a setting of the bot, which JSON can't hold.
+        "D" => c.one_of(["${label_of(of)},$of,", "is-instance[Default],?,"], v),
+        _ => if c.json {
+            c.refuse("needs_python_object", "Cannot check `isinstance` when validating from json, use a JsonOrPython validator instead", v)
+        } else {
+            c.refuse("is_instance_of", "Input should be an instance of Default", v)
+        },
+    }
+}
+priv fn label_of(kind: str) -> str { match kind { "b" => "bool", "i" => "int", "f" => "float", "s" => "str", _ => kind[1..].clone() } }
+
+priv fn Checker.list(mut c: Checker, of: str, v: std.json.Value, stop: bool) -> std.json.Value {
+    let .List(items) = v else { return c.refuse("list_type", if c.json { "Input should be a valid array" } else { "Input should be a valid list" }, v) }
+    let out: Vec<std.json.Value> = []
+    let before = c.issues.len()
+    for i in 0..items.len() {
+        out.push(c.check_at(.Index(i), of, items[i]))
+        // aiogram tells pydantic to stop at the first bad item of a list in its models.
+        if stop && c.issues.len() > before { break }
+    }
+    .List(move out.items)
+}
+
+/// An object with these fields. Members without a field stay as they are.
+priv fn Checker.model(mut c: Checker, class: str, fields: [str], v: std.json.Value) -> std.json.Value {
+    if !(v is .Object { .. }) { return c.refuse("model_type", if c.json { "Input should be an object" } else { "Input should be a valid dictionary or instance of $class" }, v) }
+    let taken: Vec<str> = []
+    let out = std.json.object()
+    for f in fields {
+        if f.is_empty() { continue }
+        let parts = f.splitn(",", 4)
+        let key = parts[0].clone()
+        let found = last(v, key)
+        // A field can be given by its name in Python too.
+        if found is .None && parts[1] != key {
+            found = last(v, parts[1])
+            if found is .Some(_) { taken.push(parts[1].clone()) }
+        }
+        taken.push(key.clone())
+        match found {
+            .Some(x) => out.push(key, if x.is_null() && parts[2].contains("?") { .Null } else { c.check_at(.Name(key.clone()), parts[3], x) }),
+            .None => if parts[2].contains("!") {
+                c.path.push(.Name(key.clone()))
+                let _ = c.refuse("missing", "Field required", v)
+                c.path.truncate(c.path.len() - 1)
+            },
+        }
+    }
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if taken.contains(keys[i]) { continue }
+            taken.push(keys[i].clone())
+            if last(v, keys[i]) is .Some(x) { out.push(keys[i], x) }
+        }
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+/// The value of a key; of a repeated one the last, as in Python.
+priv fn last(v: std.json.Value, key: str) -> Option<view std.json.Value> from { v } {
+    if v is .Object { keys, values } {
+        let i = keys.len()
+        while i > 0 {
+            i -= 1
+            if keys[i] == key { return .Some(values[i]) }
+        }
+    }
+    .None
+}
+
+/// A member of a union: its label, its kind and the text of its tag.
+priv fn Checker.tagged(mut c: Checker, discriminator: str, members: [str], v: std.json.Value) -> std.json.Value {
+    let tag: Option<str> = match discriminator {
+        "" => return c.one_of(members, v),
+        "#date" => .Some(if last(v, "date") is .Some(d) && (d is .Bool(b) && !b || d.as_f64() == .Some(0.0)) { "InaccessibleMessage" } else { "Message" }),
+        "#rich" => match v { .Str(_) => .Some("str"), .List(_) => .Some("list"), _ => match last(v, "type") { .Some(x) if x.is_null() => .None, _ => tag_of(v, "type") } },
+        _ => {
+            if !(v is .Object { .. }) {
+                if c.json { return c.refuse("dict_type", "Input should be an object", v) }
+                return c.refuse("model_attributes_type", "Input should be a valid dictionary or object to extract fields from", v)
+            }
+            tag_of(v, discriminator)
+        },
+    }
+    let how: str = if discriminator == "#rich" { "_rich_text_union_tag()" } else { "'$discriminator'" }
+    let .Some(name) = tag else { return c.refuse("union_tag_not_found", "Unable to extract tag using discriminator $how", v) }
+    let expected: Vec<str> = []
+    for m in members {
+        let parts = m.splitn(",", 3)
+        // `is .Str` of the tag is known here: another value has a text no tag has.
+        if parts[0] == name { return c.check_at(.Name(name.clone()), parts[1], v) }
+        expected.push(if parts[2].is_empty() { "'${parts[0]}'" } else { parts[2].clone() })
+    }
+    c.refuse("union_tag_invalid", "Input tag '$name' found using $how does not match any of the expected tags: ${std.text.join(expected, ", ")}", v)
+}
+priv fn tag_of(v: std.json.Value, key: str) -> Option<str> {
+    match last(v, key) { .Some(.Str(s)) => .Some(s.clone()), .Some(x) => .Some(aiogram.utils.pyrepr.json(x)), .None => .None }
+}
+
+/// pydantic's "smart" union: the member that needs no conversions, then the one that knows the most keys.
+priv fn Checker.one_of(mut c: Checker, members: [str], v: std.json.Value) -> std.json.Value {
+    let before = std.mem.replace(mut c.issues, [])
+    let converted = c.converted
+    let refused: Vec<Issue> = []
+    let best: Option<std.json.Value> = .None
+    let best_rank: (u64, u64) = (std.u64.MAX, 0)
+    for m in members {
+        let parts = m.splitn(",", 3)
+        c.converted = 0
+        let out = c.check_at(.Name(parts[0].clone()), parts[1], v)
+        let found = std.mem.replace(mut c.issues, [])
+        if !found.is_empty() {
+            refused.append_move(move found)
+            continue
+        }
+        let known = c.known_keys(parts[1])
+        let count = known.count({ k => last(v, k) is .Some(_) })
+        if best is .None || c.converted < best_rank.0 || (c.converted == best_rank.0 && count > best_rank.1) {
+            // The decoder chooses by the keys as well, so those of other members go.
+            best = .Some(if known.is_empty() { move out } else { only(out, known) })
+            best_rank = (c.converted, count)
+        }
+    }
+    c.issues = move before
+    c.converted = converted
+    match move best {
+        .Some(out) => {
+            c.converted += best_rank.0
+            move out
+        },
+        .None => {
+            c.issues.append_move(move refused)
+            .Null
+        },
+    }
+}
+/// The keys of a model; nothing for other kinds.
+priv fn Checker.known_keys(c: Checker, kind: str) -> Vec<str> {
+    if !kind.starts_with("O") { return [] }
+    match c.row("T", kind[1..]) { .Some(r) => [f.split(",")[0].clone() for f in r[0].split(";")], .None => [] }
+}
+priv fn only(v: std.json.Value, keys: [str]) -> std.json.Value {
+    let out = std.json.object()
+    for k in keys { if last(v, k) is .Some(x) { out.push(k, x) } }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// `=kind:value:text`.
+priv fn Checker.constant(mut c: Checker, of: str, v: std.json.Value) -> std.json.Value {
+    let parts = of.splitn(":", 3)
+    let same = match v {
+        .Str(s) => parts[0] == "s" && s == parts[1],
+        .Bool(b) => parts[0] == "b" && "$b" == parts[1] || parts[0] == "i" && parts[1] == (if b { "1" } else { "0" }),
+        .Number(_) => parts[0] != "s" && v.as_f64() == (match parts[1] { "true" => .Some(1.0), "false" => .Some(0.0), n => try std.num.parse_f64(n) }),
+        _ => false,
+    }
+    if !same { return c.refuse("literal_error", "Input should be ${parts[2]}", v) }
+    match parts[0] { "s" => v.clone(), _ => std.json.Value.parse(parts[1]) ?? .Null }
+}
+
+priv fn Checker.boolean(mut c: Checker, v: std.json.Value) -> std.json.Value {
+    let found: Option<bool> = match v {
+        .Bool(_) => return v.clone(),
+        .Number(n) => {
+            let x = v.as_f64() ?? 0.5
+            if std.f64.trunc(x) != x || (!is_integer(n.text) && std.f64.abs(x) >= 9223372036854775808.0) { return c.refuse("bool_type", "Input should be a valid boolean", v) }
+            if x == 0.0 { .Some(false) } else if x == 1.0 { .Some(true) } else { .None }
+        },
+        .Str(s) => match std.text.ascii_lower_str(s) {
+            "1" | "on" | "t" | "true" | "y" | "yes" => .Some(true),
+            "0" | "off" | "f" | "false" | "n" | "no" => .Some(false),
+            _ => .None,
+        },
+        _ => return c.refuse("bool_type", "Input should be a valid boolean", v),
+    }
+    c.converted += 1
+    match found { .Some(b) => .Bool(b), .None => c.refuse("bool_parsing", "Input should be a valid boolean, unable to interpret input", v) }
+}
+
+priv const TOO_BIG: str = "Unable to parse input string as an integer, exceeded maximum size"
+priv fn Checker.integer(mut c: Checker, v: std.json.Value) -> std.json.Value {
+    match v {
+        .Number(n) => {
+            if is_integer(n.text) { return if as_i64(n.text) is .Some(_) { v.clone() } else { c.refuse("int_parsing_size", TOO_BIG, v) } }
+            let x = v.as_f64() ?? 0.0
+            if std.f64.trunc(x) != x { return c.refuse("int_from_float", "Input should be a valid integer, got a number with a fractional part", v) }
+            if x >= 9223372036854775808.0 || x < -9223372036854775808.0 { return c.refuse("int_parsing_size", TOO_BIG, v) }
+            c.converted += 1
+            std.json.Value.from_i64(x.to_i64())
+        },
+        .Bool(b) => {
+            c.converted += 1
+            std.json.Value.from_i64(if b { 1 } else { 0 })
+        },
+        .Str(s) => {
+            let .Some(digits) = integer_text(aiogram.magic.trim(s)) else { return c.refuse("int_parsing", "Input should be a valid integer, unable to parse string as an integer", v) }
+            let .Some(n) = as_i64(digits) else { return c.refuse("int_parsing_size", TOO_BIG, v) }
+            c.converted += 1
+            std.json.Value.from_i64(n)
+        },
+        _ => c.refuse("int_type", "Input should be a valid integer", v),
+    }
+}
+/// Digits with a sign, single `_` between digits, and a fraction of zeros, without all that but the sign.
+priv fn integer_text(s: str) -> Option<str> {
+    let from: u64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+    let point = s.find(".") ?? s.len()
+    if point < s.len() && (point + 1 == s.len() || std.text.skip_bytes(s, point + 1, { b => b == '0' }) != s.len()) { return .None }
+    let out = if s.starts_with("-") { "-" } else { "" }
+    for i in from..point {
+        if s.byte(i) == '_' {
+            if i == from || s.byte(i - 1) == '_' || i + 1 == point { return .None }
+        } else if std.text.is_ascii_digit(s.byte(i)) {
+            out.push_byte(s.byte(i))
+        } else {
+            return .None
+        }
+    }
+    if from >= point { .None } else { .Some(move out) }
+}
+
+priv fn Checker.float(mut c: Checker, v: std.json.Value) -> std.json.Value {
+    match v {
+        .Number(_) => v.clone(),
+        .Bool(b) => {
+            c.converted += 1
+            std.json.Value.from_f64(if b { 1.0 } else { 0.0 })
+        },
+        .Str(s) => {
+            let bare = aiogram.magic.trim(s)
+            // Python's own `float` knows the digits of other scripts, pydantic doesn't.
+            let found: Option<f64> = if std.text.skip_bytes(bare, 0, { b => b < 128 }) == bare.len() { aiogram.magic.to_float(bare) } else { .None }
+            let .Some(x) = found else { return c.refuse("float_parsing", "Input should be a valid number, unable to parse string as a number", v) }
+            if !std.f64.is_finite(x) { return c.refuse("finite_number", "Input should be a finite number", v) }
+            c.converted += 1
+            std.json.Value.from_f64(x)
+        },
+        _ => c.refuse("float_type", "Input should be a valid number", v),
+    }
+}
+
+// Dates -----------------------------------------------------------------------------------------
+
+/// Microseconds since 1970 of a date. Numbers are seconds, or milliseconds when they are too large for that.
+priv fn Checker.datetime(mut c: Checker, v: std.json.Value) -> std.json.Value {
+    let found: Result<i64, str> = match v {
+        .Number(n) => if is_integer(n.text) {
+            // More digits than that are out of range in any unit.
+            match as_i64(n.text) { .Some(x) => moment(x, 0), .None => .Err(if n.text.starts_with("-") { TOO_EARLY.clone() } else { TOO_LATE.clone() }) }
+        } else {
+            moment_of(v.as_f64() ?? 0.0)
+        },
+        .Str(s) => match text_moment(s) {
+            .Some(us) => .Ok(us),
+            .None => return c.refuse("datetime_from_date_parsing", "Input should be a valid datetime or date, ${number_error(s) ?? date_error(s)}", v),
+        },
+        _ => return c.refuse("datetime_type", "Input should be a valid datetime", v),
+    }
+    match found {
+        .Ok(us) => {
+            c.converted += 1
+            if us % 1_000_000 == 0 { std.json.Value.from_i64(us / 1_000_000) } else { std.json.Value.from_f64(us.to_f64() / 1_000_000.0) }
+        },
+        .Err(why) => c.refuse("datetime_parsing", "Input should be a valid datetime, $why", v),
+    }
+}
+priv const TOO_LATE: str = "dates after 9999 are not supported as unix timestamps"
+priv const TOO_EARLY: str = "dates before 0000 are not supported as unix timestamps"
+priv fn in_range(seconds: i64, us: i64) -> Result<i64, str> {
+    if seconds > 253_402_300_799 { return .Err(TOO_LATE.clone()) }
+    if seconds < -62_135_596_800 { return .Err(TOO_EARLY.clone()) }
+    .Ok(seconds * 1_000_000 + us)
+}
+/// `n` seconds or milliseconds and `us` microseconds.
+priv fn moment(n: i64, us: i64) -> Result<i64, str> {
+    if n <= LAST_SECOND && n >= 0 - LAST_SECOND { return in_range(n, us) }
+    in_range(std.i64.div_floor(n, 1000), std.i64.rem_floor(n, 1000) * 1000 + us / 1000)
+}
+priv fn moment_of(x: f64) -> Result<i64, str> {
+    if x > 1e18 { return .Err(TOO_LATE.clone()) }
+    if x < -1e18 { return .Err(TOO_EARLY.clone()) }
+    let whole = std.f64.floor(x)
+    moment(whole.to_i64(), std.f64.round((x - whole) * 1_000_000.0).to_i64())
+}
+/// Why a number written as text isn't a date; `.None` for other texts.
+priv fn number_error(s: str) -> Option<str> {
+    match number_moment(s) { .Some(.Err(why)) => .Some(why.clone()), _ => .None }
+}
+/// A number: digits with a sign and a fraction.
+priv fn number_moment(s: str) -> Option<Result<i64, str>> {
+    let from: u64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+    let whole = std.text.skip_bytes(s, from, { b => std.text.is_ascii_digit(b) })
+    let end = if whole < s.len() && s.byte(whole) == '.' { std.text.skip_bytes(s, whole + 1, { b => std.text.is_ascii_digit(b) }) } else { whole }
+    if end != s.len() || end - from < 1 || s[from..] == "." { return .None }
+    let n = if whole == from { 0 } else { as_i64(s[from..whole])? }
+    let us: i64 = 0
+    for i in 0u64..6 { us = us * 10 + (if whole + 1 + i < end { (s.byte(whole + 1 + i) - '0').to_i64() } else { 0 }) }
+    .Some(if !s.starts_with("-") { moment(n, us) } else if us == 0 { moment(0 - n, 0) } else { moment(0 - n - 1, 1_000_000 - us) })
+}
+priv fn text_moment(s: str) -> Option<i64> {
+    if number_moment(s) is .Some(r) { return r.ok() }
+    let .Some(days) = calendar_day(s) else { return .None }
+    if s.len() == 10 { return .Some(days * 86_400_000_000) }
+    // `T`, `HH:MM`, seconds, a fraction of which six digits count, and the offset.
+    if s.len() < 16 || !(s.byte(10) is 'T' | 't' | ' ' | '_') || s.byte(13) != ':' { return .None }
+    let hour = two_digits(s, 11)?
+    let minute = two_digits(s, 14)?
+    let at: u64 = 16
+    let second: i64 = 0
+    let us: i64 = 0
+    if at < s.len() && s.byte(at) == ':' {
+        second = two_digits(s, 17)?
+        at = 19
+        if at < s.len() && s.byte(at) is '.' | ',' {
+            let stop = std.text.skip_bytes(s, at + 1, { b => std.text.is_ascii_digit(b) })
+            if stop == at + 1 { return .None }
+            for i in 0u64..6 { us = us * 10 + (if at + 1 + i < stop { (s.byte(at + 1 + i) - '0').to_i64() } else { 0 }) }
+            at = stop
+        }
+    }
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    let offset: i64 = 0
+    if at < s.len() {
+        match s.byte(at) {
+            'Z' | 'z' => at += 1,
+            '+' | '-' => {
+                let hours = two_digits(s, at + 1)?
+                let next = at + 3
+                if next < s.len() && s.byte(next) == ':' { next += 1 }
+                let minutes = two_digits(s, next)?
+                if hours > 23 || minutes > 59 { return .None }
+                offset = (hours * 60 + minutes) * (if s.byte(at) == '-' { -60 } else { 60 })
+                at = next + 2
+            },
+            _ => return .None,
+        }
+        if at != s.len() { return .None }
+    }
+    .Some((days * 86_400 + hour * 3600 + minute * 60 + second - offset) * 1_000_000 + us)
+}
+priv fn two_digits(s: str, at: u64) -> Option<i64> {
+    if at + 2 > s.len() || !std.text.is_ascii_digit(s.byte(at)) || !std.text.is_ascii_digit(s.byte(at + 1)) { return .None }
+    .Some((s.byte(at) - '0').to_i64() * 10 + (s.byte(at + 1) - '0').to_i64())
+}
+/// Days since 1970 of the `YYYY-MM-DD` a text starts with.
+priv fn calendar_day(s: str) -> Option<i64> {
+    if date_error(s) is "input is too short" | "unexpected extra characters at the end of the input" | "" {} else { return .None }
+    if s.len() < 10 { return .None }
+    let year = two_digits(s, 0)? * 100 + two_digits(s, 2)?
+    if year == 0 { return .None }
+    .Some(std.time.days_from_civil(std.time.Date { year: year.to_i32(), month: std.time.Month(two_digits(s, 5)?.to_u8()), day: std.time.Day(two_digits(s, 8)?.to_u8()) }))
+}
+/// What is wrong with a date, as pydantic says it.
+priv fn date_error(s: str) -> str {
+    if s.len() < 10 { return "input is too short" }
+    for i in 0u64..10 {
+        if i == 4 || i == 7 {
+            if s.byte(i) != '-' { return "invalid date separator, expected `-`" }
+        } else if !std.text.is_ascii_digit(s.byte(i)) {
+            return "invalid character in ${if i < 4 { "year" } else if i < 7 { "month" } else { "day" }}"
+        }
+    }
+    let year = two_digits(s, 0) ?? 0
+    let low = two_digits(s, 2) ?? 0
+    let month = two_digits(s, 5) ?? 0
+    let day = two_digits(s, 8) ?? 0
+    if month < 1 || month > 12 { return "month value is outside expected range of 1-12" }
+    let leap = low % 4 == 0 && (low != 0 || year % 4 == 0)
+    let days: i64 = match month { 4 | 6 | 9 | 11 => 30, 2 => if leap { 29 } else { 28 }, _ => 31 }
+    if day < 1 || day > days { return "day value is outside expected range" }
+    if s.len() > 10 { "unexpected extra characters at the end of the input" } else { "" }
+}

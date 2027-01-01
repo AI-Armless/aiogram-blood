@@ -4,7 +4,7 @@ usage: diff_text.py [cases per op] [seed] [op ...]
 DIFF_TEXT names the host binary (target/diff_text). PYLIB is a directory with `cryptography`, which the
 signature check needs; without it that op is skipped, and said so. BREAK=1 spoils one answer per op.
 """
-import base64, hashlib, hmac, json, os, random, re, subprocess, sys, tempfile, urllib.parse
+import base64, datetime, hashlib, hmac, json, os, random, re, subprocess, sys, tempfile, urllib.parse
 if os.environ.get("PYLIB"): sys.path.insert(0, os.environ["PYLIB"])
 H = os.path.dirname(os.path.abspath(__file__))
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 200
@@ -62,10 +62,13 @@ def plain(o):
     if isinstance(o, (list, tuple)): return [plain(v) for v in o]
     return o
 def dump(m): return None if m is None else plain(m.model_dump(by_alias=True, warnings=False))
+class Invalid(Exception):
+    """A ValidationError whose text is compared."""
 class OnlyClass(Exception):
     """An exception whose text isn't compared."""
     def __init__(self, e): self.name = type(e).__name__
 def err(e):
+    if isinstance(e, Invalid): return f"!ValidationError: {e}"
     if isinstance(e, ValidationError): e = OnlyClass(e)
     return "!?" + e.name if isinstance(e, OnlyClass) else f"!{type(e).__name__}: {e}"
 def shown(f):
@@ -210,7 +213,7 @@ def init_fields():
     u = {"id": R.choice([42, "42", 42.0, True, None, 4.5, "4_2"]) if R.random() < .3 else 42, "first_name": text(3) or "x"}
     for k, v in (("is_premium", [True, "true", 1, 0, "No", "x", 2, None]), ("last_name", ["Ы", 5, None]), ("zzz", [1, [1], {"a": None}]), ("allows_write_to_pm", [True, "on"])):
         if R.random() < .3: u[k] = R.choice(v)
-    f = {"auth_date": R.choice(["1650385342", "0", "-5", "1650385342.5", "-1.5", "20000000001", "-20000000001", "x", "", "2022-04-19T12:00:00Z", "2022-04-19T12:00:00.5+03:00", "+7", "99999999999999999"]) if R.random() < .4 else "1650385342"}
+    f = {"auth_date": R.choice(["1650385342", "0", "-5", "1650385342.5", "-1.5", "20000000001", "-20000000001", "x", "", "2022-04-19T12:00:00Z", "2022-04-19T12:00:00.5+03:00", "+7", "99999999999999999", "2022-04-19T12:00", "2022-04-19", "2022-04-19 12:00:01.25", "2022-04-31", ".5"]) if R.random() < .4 else "1650385342"}
     if R.random() < .8: f["user"] = json.dumps(u, ensure_ascii=R.random() < .5)
     for k, v in (("query_id", ["AAx", "[1]", "{"]), ("chat_type", ["sender"]), ("start_param", ["a+b c", "😀"]), ("can_send_after", ["5", "5.0", " 6 ", "1_0", "x", "5.5", "-3", "+4", "1."]), ("signature", ["zz"]), ("receiver", ['{"id":1,"first_name":"r"}', "[1]"]),
                  ("chat", ['{"id":-1,"type":"group","title":"t","username":"u"}', '{"id":-1}']), ("foo", ["bar", "[1,2]", '{"a":"b"}', "[bad]"])):
@@ -233,10 +236,11 @@ def gen_initdata():
     s = quoted({**init_fields(), **({"hash": "abc"} if R.random() < .95 else {})})
     def run():
         try: d = web_app.parse_webapp_init_data(s)
+        except ValidationError as e: raise Invalid(str(e))
         except ValueError as e: raise OnlyClass(e)
         c = d.chat
         return [d.query_id, person_out(d.user), person_out(d.receiver), None if c is None else [[c.id, c.type], c.title, [c.username, c.photo_url], c.model_extra or {}], d.chat_type, d.chat_instance, d.start_param,
-                d.can_send_after, int(d.auth_date.timestamp() // 1), d.hash, d.model_extra or {}]
+                d.can_send_after, int((d.auth_date if d.auth_date.tzinfo else d.auth_date.replace(tzinfo=datetime.timezone.utc)).timestamp() // 1), d.hash, d.model_extra or {}]
     return s, run
 def gen_signature():
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
