@@ -140,9 +140,11 @@ pub fn BotTestEnvironment.all_routes(_env: BotTestEnvironment) -> Vec<RouteRecor
 }
 
 priv fn assertion(message: str) -> aiogram.Error needs { Env } { explained(raised("AssertionError", message, ["Exception"])) }
-/// Asserts that a handler whose name contains `name` took one of the updates of the last trigger, and
-/// returns its record. The failure says where the updates did go.
-pub fn BotTestEnvironment.assert_handled_by(env: BotTestEnvironment, name: str) -> RouteRecord needs { Env } fails { aiogram.Error } {
+/// Asserts that a handler whose name contains `name` took one of the updates of the last trigger. The
+/// failure says where the updates did go.
+pub fn BotTestEnvironment.assert_handled_by(env: BotTestEnvironment, name: str) needs { Env } fails { aiogram.Error } { let _ = env.handled_by(name)? }
+/// The same, with the record of the newest such update.
+pub fn BotTestEnvironment.handled_by(env: BotTestEnvironment, name: str) -> RouteRecord needs { Env } fails { aiogram.Error } {
     let records = env.routes()
     if records.is_empty() {
         fail assertion("Expected the last trigger to be handled by ${quoted(name)}, but no update has been routed through this environment yet — or an update-level outer middleware registered before the environment was created returned without calling the next one, so nothing was recorded.")
@@ -154,21 +156,21 @@ pub fn BotTestEnvironment.assert_handled_by(env: BotTestEnvironment, name: str) 
     }
     fail assertion("Expected the last trigger to be handled by ${quoted(name)}, but its ${records.len()} update(s) went here:\n${described(records)}")
 }
-/// Says that the last trigger was meant to go unhandled or to fail, and returns the updates that did, so
-/// the test can look at them. [[BotTestEnvironment.assert_updates_handled]] then leaves it out.
-pub fn BotTestEnvironment.assert_unhandled(env: BotTestEnvironment) -> Vec<RouteRecord> needs { Env } fails { aiogram.Error } {
-    let trigger = env.reported()
-    if trigger.routes.is_empty() { fail assertion("Expected the last trigger to go unhandled, but no update has been routed through this environment yet.") }
-    let unhandled = trigger.unhandled()
-    if unhandled.is_empty() {
-        fail assertion("Expected the last trigger to go unhandled, but its ${trigger.routes.len()} update(s) were handled:\n${described(trigger.routes)}")
+/// Says that the last trigger was meant to go unhandled or to fail, so that
+/// [[BotTestEnvironment.assert_updates_handled]] leaves it out. Fails when it was handled.
+pub fn BotTestEnvironment.assert_unhandled(env: BotTestEnvironment) needs { Env } fails { aiogram.Error } {
+    let routes = env.routes()
+    if routes.is_empty() { fail assertion("Expected the last trigger to go unhandled, but no update has been routed through this environment yet.") }
+    if env.unhandled().is_empty() {
+        fail assertion("Expected the last trigger to go unhandled, but its ${routes.len()} update(s) were handled:\n${described(routes)}")
     }
     Env.with { e =>
         let at = if env.scope is .Some(_) { env.scope } else { e.routes.last }
         if at is .Some(t) { e.routes.triggers[t].expected_unhandled = true }
     }
-    move unhandled
 }
+/// The updates of the last trigger that went unhandled or failed, as [[TriggerRecord.unhandled]] has it.
+pub fn BotTestEnvironment.unhandled(env: BotTestEnvironment) -> Vec<RouteRecord> needs { Env } { env.reported().unhandled() }
 /// Asserts that no trigger of this environment went unhandled or failed, but for those the test passed
 /// to [[BotTestEnvironment.assert_unhandled]]. Call it at the end of a test.
 pub fn BotTestEnvironment.assert_updates_handled(_env: BotTestEnvironment) needs { Env } fails { aiogram.Error } {

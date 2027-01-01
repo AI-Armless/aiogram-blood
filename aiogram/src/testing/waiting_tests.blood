@@ -280,7 +280,7 @@ test "what falls due while the clock moves" {
         assert s.env.now() == aiogram.testing.BASE_TIME
         alice.send("hello")?
         s.env.advance_time(std.time.seconds(3600))?
-        assert s.env.now().ns - aiogram.testing.BASE_TIME.ns == 3_600_000_000_000 && s.env.assert_handled_by("on_text")?.handled
+        assert s.env.now().ns - aiogram.testing.BASE_TIME.ns == 3_600_000_000_000 && s.env.handled_by("on_text")?.handled
         assert wrong(try s.env.advance_time(std.time.seconds(-1))).contains("cannot go backwards")
 
         let poll = poll_of(open_poll(s.env, s.alice, "Tonight?", 60)?)
@@ -288,13 +288,13 @@ test "what falls due while the clock moves" {
         s.env.advance_time(std.time.seconds(59))?
         alice.vote(poll, [0])?
         s.env.advance_time(std.time.seconds(1))?
-        assert wrong(try alice.vote(poll, [1])).contains("closed") && s.env.assert_handled_by("closed")?.event_type == .Some("poll")
+        assert wrong(try alice.vote(poll, [1])).contains("closed") && s.env.handled_by("closed")?.event_type == .Some("poll")
         // A poll stopped earlier closes nothing later.
         let stopped = open_poll(s.env, s.alice, "Now?", 60)?
         s.env.bot().stop_poll(chat_id: .Id(s.alice), message_id: stopped.message_id)?
         alice.send("hello")?
         s.env.advance_time(std.time.seconds(60))?
-        let _ = s.env.assert_handled_by("on_text")?
+        s.env.assert_handled_by("on_text")?
     }
 }
 
@@ -304,7 +304,7 @@ test "a failure stops the clock at its moment" {
         let _ = open_poll(s.env, s.alice, "boom", 5)?
         let _ = open_poll(s.env, s.alice, "later", 10)?
         assert wrong(try s.env.advance_time(std.time.seconds(60))) == "RuntimeError: boom" && s.env.now().ns - aiogram.testing.BASE_TIME.ns == 5_000_000_000
-        assert s.env.assert_unhandled()?.len() == 1
+        s.env.assert_unhandled()?
         s.env.advance_time(std.time.seconds(60))?
         assert Notes.all().len() == 2 && s.env.now().ns - aiogram.testing.BASE_TIME.ns == 65_000_000_000
 

@@ -1,3 +1,107 @@
+/// Tests of a bot without the network: a fake Telegram that remembers what is in it.
+///
+/// Chats, members, messages, topics, polls and keyboards are kept, every call of the bot changes them as
+/// the Bot API would, and the people of a test act on them: they write, press the buttons the bot sent,
+/// join, vote and pay. The program under test is the one you run, its [[aiogram.App]] layer as it is.
+/// Everything happens in memory.
+///
+/// ```blood
+/// /// A bot as its author writes it: nothing here knows that it is tested.
+/// layer App.Counter: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage, std.sys.Clock } {
+///     fn routes(mut dp: aiogram.Router) {
+///         dp.message.register("start", [aiogram.filters.command_start()])
+///         dp.callback_query.register("more")
+///     }
+///     fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+///         match name {
+///             "start" => {
+///                 let hello = ctx.message()?.answer("Hello!")
+///                 hello.reply_markup = .Some(aiogram.types.Ref.new(.InlineKeyboardMarkup(aiogram.types.InlineKeyboardMarkup {
+///                     inline_keyboard: [[aiogram.types.InlineKeyboardButton { text: "More", callback_data: .Some("more") }]],
+///                 })))
+///                 let _ = hello.emit(ctx.bot)?
+///             },
+///             _ => {
+///                 let count = (ctx.fsm()?.get_value<i64>("count")? ?? 0) + 1
+///                 ctx.fsm()?.put("count", count)?
+///                 let answer = ctx.callback_query()?.answer()
+///                 answer.text = .Some("$count")
+///                 answer.emit(ctx.bot)?
+///             },
+///         }
+///         .Done
+///     }
+/// }
+///
+/// test "a bot greets, and counts the presses" {
+///     provide { std.sys.Clock.Test, aiogram.testing.FakeTelegram, App.Counter } {
+///         let blueprint = aiogram.testing.Blueprint.new()
+///         let alice = blueprint.add_user("Alice")?
+///         let env = aiogram.testing.build_environment(mut blueprint)?
+///
+///         env.user(alice).send("/start")?
+///         assert env.last_text(alice)? == "Hello!"
+///
+///         env.user(alice).click("more")?
+///         env.user(alice).click("more")?
+///         assert env.calls().last<aiogram.methods.AnswerCallbackQuery>()?.text == .Some("2")
+///         assert env.state(alice)?.get_value<i64>("count")? == .Some(2)
+///         env.assert_handled_by("more")?
+///     }
+/// }
+/// ```
+///
+/// # The layers
+///
+/// Give a test a clock, [[FakeTelegram]] and your `App`. A program whose handlers sleep or that runs tasks
+/// of its own goes into simulated time with `provide { aiogram.testing.FakeTelegram.Simulated, App.MyBot }`.
+/// What else your program needs you provide as in `main`, or with layers made for tests.
+///
+/// # The world
+///
+/// A [[Blueprint]] declares who and what there is: users, chats with their members and ranks, topics,
+/// polls, business connections, gifts. [[build_environment]] makes an environment of it, a new one for
+/// each test, and has the settings: rights that aren't checked, flood limits, where the clock starts.
+/// `env.add_user(..)?`, `env.add_supergroup(..)?` and so on add to a running world.
+///
+/// The methods name users and chats by their ids. What they return, `env.chat(id)?`, `env.member(chat, user)?`,
+/// `env.topic(chat, thread)?` or `env.last_message(chat)?`, is a copy: read it again after something
+/// happened. `env.world { w => .. }` reaches everything, for a look and for a change the bot isn't told of.
+///
+/// # Acting
+///
+/// `env.user(alice)` acts in the private chat with the bot, and `env.user(alice).in_(team, topic: ..)`
+/// somewhere else, see [[UserActor]]. Each method changes the world, makes the update and runs it through
+/// the dispatcher, filters, middlewares and states included; `send`, `click`, `join`, `vote`, `pay` and
+/// `react` are some of them. It returns a [[Delivery]]. `deliver: false` leaves the bot in the dark, and
+/// `data:` gives handlers what a middleware of yours would. `env.feed(update)?` takes an update you made.
+///
+/// An action that couldn't happen, a button nobody sent or a topic nobody may close, is a mistake of the
+/// test. It fails with an `aiogram.Error.Raised` whose text says what there is instead. `blood test` shows
+/// only the type of an error that leaves a test, so the text is written to stderr as well.
+///
+/// # What Telegram answers
+///
+/// The bot's calls are checked as Telegram checks them, its rights in the chat above all, and refused with
+/// the same errors; [[rejections.rejection_of]] names the refusal without its text. `env.calls()` has every call.
+/// To answer one yourself, declare it: `env.declare(on<SendMessage>().field("chat_id", alice)?.raises(.Forbidden))`, see [[on]].
+/// `env.while_blocked(alice) { .. }?` makes a user who blocked the bot. What isn't modeled answers with
+/// made-up values of the right type.
+///
+/// # Why a handler didn't run
+///
+/// `env.last_route()` tells which handler of which router took the last action, or what it failed with, and
+/// `env.assert_handled_by("start")?` asserts it. `env.assert_updates_handled()?` at the end of a test
+/// finds everything that went by unnoticed, see [[BotTestEnvironment.assert_unhandled]].
+///
+/// # Time and tasks
+///
+/// The world's clock stands still. `env.advance_time(std.time.seconds(60))?` moves it, and on the way closes
+/// polls and ends bans. The program's own clock is the one you provided. For what the program does by
+/// itself there is `env.wait_for_message(.Chat(team), "the dawn") { m => .. }?` and [[BotTestEnvironment.wait_for]],
+/// and [[BackgroundTasks]] for the tasks a test forks.
+///
+/// States are read and arranged with `env.state(alice)?`, by the same key the dispatcher uses.
 namespace aiogram.testing
 
 /// A test's hold on its fake Telegram and on the program under test, from [[build_environment]].

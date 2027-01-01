@@ -133,8 +133,11 @@ priv fn test_act(env: aiogram.testing.BotTestEnvironment, a: Act) -> std.json.Va
         "add_channel" => value(env.add_channel(named, members: move members, id: id, bot_status: arg<str>(a, "status"))?),
         "chat" => value(env.chat(a.chat ?? 0)?.id),
         "topic" => value(env.topic(a.chat ?? 0, a.topic)?.name),
-        "assert_handled_by" => value(shown(env.assert_handled_by(named)?)),
-        "assert_unhandled" => value([shown(r) for r in env.assert_unhandled()?]),
+        "assert_handled_by" => value(shown(env.handled_by(named)?)),
+        "assert_unhandled" => {
+            env.assert_unhandled()?
+            value([shown(r) for r in env.unhandled()])
+        },
         "assert_updates_handled" => {
             env.assert_updates_handled()?
             .Bool(true)

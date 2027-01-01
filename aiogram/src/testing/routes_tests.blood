@@ -66,7 +66,7 @@ test "a record names where an update went" {
         alice.send("/start")?
         let route = last(s.env)
         assert route.handled && route.handler == .Some("on_start") && route.router == .Some("greetings") && route.event_type == .Some("message") && route.exception is .None
-        assert s.env.assert_handled_by("on_st")?.update_id == route.update_id
+        assert s.env.handled_by("on_st")?.update_id == route.update_id
         let elsewhere = wrong(try s.env.assert_handled_by("log_everything"))
         assert elsewhere.starts_with("AssertionError: Expected the last trigger to be handled by 'log_everything', but its 1 update(s) went here:\n") && elsewhere.contains("on_start")
         s.env.assert_updates_handled()?
@@ -139,7 +139,7 @@ test "what one action causes belongs together" {
         // The failure of the other one is what last_route tells, as an error handler hides it.
         member.join(data: told("service", "welcome pack failed"))?
         assert last(s.env).event_type == .Some("message") && last(s.env).describe().contains("welcome pack failed")
-        assert s.env.assert_handled_by("on_service")?.exception is .Some(_)
+        assert s.env.handled_by("on_service")?.exception is .Some(_)
 
         // Nobody handles either.
         let data: Map<str, std.json.Value> = Map.new()
@@ -224,14 +224,15 @@ test "every update is meant to be handled, or the test says otherwise" {
         let bob = fresh.env.user(fresh.alice)
         bob.send("hello")?
         bob.send("again")?
-        assert fresh.env.assert_unhandled()?.len() == 1
+        fresh.env.assert_unhandled()?
         assert lacks(wrong(try fresh.env.assert_updates_handled()), "1 update(s)") == ""
 
         // A failure counts, one that was taken too; expecting it gives it to the test.
         let failing = stage()?
         failing.env.user(failing.alice).send("/crash", data: told("class", "RuntimeError"))?
         assert wrong(try failing.env.assert_updates_handled()).contains("raised:  RuntimeError")
-        let records = failing.env.assert_unhandled()?
+        failing.env.assert_unhandled()?
+        let records = failing.env.unhandled()
         assert records.len() == 1 && records[0].exception is .Some(_)
         failing.env.assert_updates_handled()?
 
@@ -252,7 +253,7 @@ test "every update is meant to be handled, or the test says otherwise" {
         let inside = stage()?
         inside.env.trigger() { block =>
             block.user(inside.alice).send("hello")?
-            assert block.assert_unhandled()?.len() == 1
+            block.assert_unhandled()?
             block.user(inside.alice).send("again")?
         }?
         inside.env.assert_updates_handled()?

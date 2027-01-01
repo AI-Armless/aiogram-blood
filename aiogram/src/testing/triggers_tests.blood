@@ -71,7 +71,7 @@ test "an actor causes every kind of update, and the route log sees each" {
             let delivery = cause(event_type, env, ann, channel, connection)?
             assert delivery.update()?.event_type() == .Some(event_type.clone()) && delivery.is_handled()
             // The recorder stands on every observer, so it knows the handler of each kind.
-            let route = env.assert_handled_by(event_type)?
+            let route = env.handled_by(event_type)?
             assert route.event_type == .Some(event_type.clone()) && route.router == .Some("dispatcher")
         }
     }
