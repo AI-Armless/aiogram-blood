@@ -1,0 +1,159 @@
+/// Adding to a running world, declaring answers, and reading states.
+namespace aiogram.testing
+
+// -- additions
+//
+// A blueprint declares a world before it exists, and these add to it while it runs. They use the
+// blueprint's own builders, so what they make is shaped as a declared user or chat is.
+
+/// An empty blueprint of the same bot that knows which ids the world has taken.
+priv fn scratch(w: World) -> Blueprint {
+    let b = Blueprint.new()
+    b.bot = w.bot_user.clone()
+    for u in w.users { let _ = b.taken_user_ids.insert(u.id) }
+    for c in w.chats { let _ = b.taken_chat_ids.insert(c.id) }
+    move b
+}
+priv fn declared<T>(move r: Result<T, DeclarationError>) -> T fails { aiogram.Error } {
+    match move r { .Ok(x) => x, .Err(e) => fail raised("ValueError", e.message, ["Exception"]) }
+}
+/// Checks that everyone named is in this world.
+priv fn check_members(w: World, members: [(i64, str)]) fails { aiogram.Error } {
+    for m in members {
+        if m.0 != w.bot_user.id && w.find_user_at(m.0) is .None { fail setup_gap("User ${m.0} is not in this world, so it cannot be a member; add one with `env.add_user(...)`") }
+    }
+}
+/// Puts the chat a scratch blueprint declared into the world.
+priv fn admit(mut w: World, b: Blueprint) -> i64 {
+    let chat = chat_state(b.chats[b.chats.len() - 1])
+    let id = chat.id
+    let _ = w.add_chat(move chat)
+    id
+}
+
+/// Adds a user to the running world, as [[Blueprint.add_user]] declares one, and returns their id: the
+/// next free one unless given.
+pub fn BotTestEnvironment.add_user(_env: BotTestEnvironment, first_name: str = "User", options: UserOptions = UserOptions {}) -> i64 needs { Env } fails { aiogram.Error } {
+    let made: Option<Result<i64, aiogram.Error>> = .None
+    Env.with { e => made = .Some(try new_user(mut e.world, first_name, options)) }
+    ready(move made)?
+}
+priv fn new_user(mut w: World, first_name: str, options: UserOptions) -> i64 fails { aiogram.Error } {
+    let b = scratch(w)
+    let id = declared(try b.add_user(first_name, options))?
+    w.add_user(b.users[0].clone())
+    id
+}
+/// Opens the private chat of a user. It is rarely needed: a user's first message, or
+/// `env.chat(user)?`, opens it. Fails when it is open already.
+pub fn BotTestEnvironment.add_private_chat(_env: BotTestEnvironment, user_id: i64) -> i64 needs { Env } fails { aiogram.Error } {
+    let made: Option<Result<i64, aiogram.Error>> = .None
+    Env.with { e => made = .Some(try new_private_chat(mut e.world, user_id)) }
+    ready(move made)?
+}
+priv fn new_private_chat(mut w: World, user_id: i64) -> i64 fails { aiogram.Error } {
+    check_members(w, [(user_id, "")])?
+    if w.find_chat(user_id) is .Some(_) { fail raised("ValueError", "The private chat with user $user_id is open already; `env.chat($user_id)` returns it", ["Exception"]) }
+    let b = scratch(w)
+    if w.find_user_at(user_id) is .Some(u) { b.users = [w.users[u].clone()] }
+    declared(try b.add_private_chat(user_id))?
+    admit(mut w, b)
+}
+/// Adds a basic group, as [[Blueprint.add_group]] declares one, and returns its id. Its members are
+/// users of this world, declared or added.
+pub fn BotTestEnvironment.add_group(_env: BotTestEnvironment, title: str = "Group", options: GroupOptions = GroupOptions {}) -> i64 needs { Env } fails { aiogram.Error } {
+    let made: Option<Result<i64, aiogram.Error>> = .None
+    Env.with { e => made = .Some(try new_group(mut e.world, title, options)) }
+    ready(move made)?
+}
+priv fn new_group(mut w: World, title: str, options: GroupOptions) -> i64 fails { aiogram.Error } {
+    check_members(w, options.members)?
+    let b = scratch(w)
+    declared(try b.add_group(title, options))?
+    admit(mut w, b)
+}
+/// Adds a supergroup, as [[Blueprint.add_supergroup]] declares one, and returns its id.
+pub fn BotTestEnvironment.add_supergroup(_env: BotTestEnvironment, title: str = "Supergroup", options: SupergroupOptions = SupergroupOptions {}) -> i64 needs { Env } fails { aiogram.Error } {
+    let made: Option<Result<i64, aiogram.Error>> = .None
+    Env.with { e => made = .Some(try new_supergroup(mut e.world, title, options)) }
+    ready(move made)?
+}
+priv fn new_supergroup(mut w: World, title: str, options: SupergroupOptions) -> i64 fails { aiogram.Error } {
+    check_members(w, options.members)?
+    let b = scratch(w)
+    declared(try b.add_supergroup(title, options))?
+    admit(mut w, b)
+}
+/// Adds a channel, as [[Blueprint.add_channel]] declares one, and returns its id.
+pub fn BotTestEnvironment.add_channel(_env: BotTestEnvironment, title: str = "Channel", options: ChannelOptions = ChannelOptions {}) -> i64 needs { Env } fails { aiogram.Error } {
+    let made: Option<Result<i64, aiogram.Error>> = .None
+    Env.with { e => made = .Some(try new_channel(mut e.world, title, options)) }
+    ready(move made)?
+}
+priv fn new_channel(mut w: World, title: str, options: ChannelOptions) -> i64 fails { aiogram.Error } {
+    check_members(w, options.members)?
+    let b = scratch(w)
+    declared(try b.add_channel(title, options))?
+    admit(mut w, b)
+}
+
+// -- declared answers
+
+/// Puts a declared answer in force, see [[on]]:
+/// `env.declare(on<SendMessage>().field("chat_id", alice)?.raises(.Forbidden))`.
+pub fn BotTestEnvironment.declare(_env: BotTestEnvironment, move answer: OverrideBuilder) -> OverrideHandle needs { Env } {
+    let handle = OverrideHandle {}
+    Env.with { e => handle = e.overrides.declare(answer.clone()) }
+    move handle
+}
+/// Withdraws what a handle declared and nothing else.
+pub fn BotTestEnvironment.cancel(_env: BotTestEnvironment, handle: OverrideHandle) needs { Env } { Env.with { e => e.overrides.cancel(handle) } }
+/// Makes every call addressed at one chat fail the way a user who blocked the bot makes it fail, until
+/// the handle is cancelled; see [[blocked_methods]]. The calls are recorded all the same, so a test can
+/// see that the bot tried. [[BotTestEnvironment.while_blocked]] cancels it by itself.
+pub fn BotTestEnvironment.blocked(_env: BotTestEnvironment, chat_id: i64, message: Option<str> = .None) -> OverrideHandle needs { Env } {
+    let handle = OverrideHandle {}
+    Env.with { e => handle = e.overrides.block_chat(chat_id, message, e.perturb_rejection_descriptions) }
+    move handle
+}
+/// Runs `act` while a chat is [[BotTestEnvironment.blocked]].
+pub fn BotTestEnvironment.while_blocked<R>(env: BotTestEnvironment, chat_id: i64, act: () -> R fails E) -> R needs { Env } fails E {
+    let block = env.blocked(chat_id)
+    defer env.cancel(block)
+    act()?
+}
+/// Asserts that every answer declared on this environment answered a call. One that never did is the
+/// usual reason a bot behaved as if it weren't there: an id that is a digit off, a condition that is
+/// never true. Blocks don't count.
+pub fn BotTestEnvironment.assert_overrides_consumed(_env: BotTestEnvironment) needs { Env } fails { aiogram.Error } {
+    let report = unfired_answers()
+    if report.len() > 0 { fail assertion(report) }
+}
+priv fn unfired_answers() -> str needs { Env } {
+    let report = ""
+    Env.with { e => report = e.overrides.describe_unfired() }
+    move report
+}
+
+// -- states
+
+/// What else than the user names a state.
+pub struct StateOptions {
+    /// By default the user's private chat.
+    pub chat: Option<i64> = .None,
+    pub topic: Option<i64> = .None,
+    pub business_connection: Option<str> = .None,
+}
+/// The FSM context of a user, found the way the dispatcher under test finds it:
+/// `env.state(alice, chat: .Some(team))?.get_state()?`.
+///
+/// A topic and a business connection are a part of the key for some strategies, so leaving them out
+/// gives the context of another key than the dispatcher used.
+pub fn BotTestEnvironment.state(env: BotTestEnvironment, user_id: i64, options: StateOptions = StateOptions {}) -> aiogram.fsm.FSMContext needs { Env } fails { aiogram.Error } {
+    let chat_id = options.chat ?? user_id
+    let thread_id: Option<i64> = match options.topic { .Some(id) => env.topic(chat_id, .Some(id))?.message_thread_id, .None => .None }
+    let connection: Option<str> = match options.business_connection { .Some(id) => .Some(env.business_connection(id)?.id), .None => .None }
+    if env.fsm.disabled { fail explained(raised("RuntimeError", "FSM is disabled on this dispatcher", ["Exception"])) }
+    let key = env.fsm.resolve_key(env.base.id(), .Some(chat_id), .Some(user_id), thread_id, connection)
+    match move key { .Some(k) => aiogram.fsm.FSMContext { key: k }, .None => fail explained(raised("RuntimeError", "FSM is disabled on this dispatcher", ["Exception"])) }
+}

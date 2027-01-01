@@ -1,0 +1,282 @@
+/// What users do: every method of a [[UserActor]] changes the world as Telegram would and tells the bot.
+///
+/// This file has what the methods share; they are in `actors_messages.blood`, `actors_chats.blood` and
+/// `actors_events.blood`.
+namespace aiogram.testing
+
+/// A user who does things, in their private chat with the bot or where [[UserActor.in_]] puts them.
+///
+/// Every method builds a valid `aiogram.types.Update` and runs it through the dispatcher under test, so
+/// filters, middlewares and states work as in production. It returns a [[Delivery]], and fails with what
+/// a handler failed with if no error handler took it. What the test itself does wrong, such as pressing a
+/// button that isn't there, fails with a `WorldLookupError` and changes nothing it doesn't have to.
+///
+/// An actor is a plain value: it can be kept, and it names the user and the chat rather than holding them.
+pub struct UserActor {
+    /// The environment the actor acts in.
+    pub env: BotTestEnvironment,
+    pub user_id: i64,
+    /// The chat the actor is bound to; an unbound one acts in the user's private chat.
+    pub chat_id: Option<i64> = .None,
+    /// The topic the actor is bound to, as `.Some(.None)` the General one.
+    pub topic: Option<Option<i64>> = .None,
+    /// The business connection the actor writes through.
+    pub business: Option<str> = .None,
+    /// Whether the actor posts as its supergroup, as an anonymous administrator does.
+    pub anonymous: bool = false,
+    /// What is wrong with the binding, for the first method to say.
+    priv problem: Option<str> = .None,
+}
+
+/// What every method of an actor takes.
+pub struct TriggerOptions {
+    /// `false` keeps the update from the bot: the world changes as usual and the method returns
+    /// a [[Delivery]] that says so. It reproduces an update Telegram never delivered.
+    pub deliver: bool = true,
+    /// Entries of `ctx.data` for the handlers.
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
+
+/// What became of what an actor did.
+pub struct Delivery {
+    /// The JSON of the update that tells the bot about it, see [[Delivery.update]].
+    pub raw: std.json.Value,
+    /// The dispatcher's answer, `.None` when the update was withheld.
+    pub outcome: Option<aiogram.Outcome> = .None,
+    /// Why the update didn't reach the bot (Python's `Withheld`): the test passed `deliver: false`, or
+    /// Telegram wouldn't deliver it. The world holds what caused it all the same.
+    pub withheld: Option<str> = .None,
+}
+/// The update that tells the bot about it.
+// Kept as JSON: Blood 0.0.30 takes a `Result` with an `Update` in a struct for a linear value, and then it
+// can't be looked at twice.
+pub fn Delivery.update(d: Delivery) -> aiogram.types.Update fails { aiogram.Error } { typed<aiogram.types.Update>(d.raw)? }
+/// Whether something handled the update.
+pub fn Delivery.is_handled(d: Delivery) -> bool { match d.outcome { .Some(outcome) => outcome.is_handled(), .None => false } }
+
+/// An actor for a user of the world: `env.user(alice).send("/start")?`.
+pub fn BotTestEnvironment.user(env: BotTestEnvironment, user_id: i64) -> UserActor needs { Env } {
+    let problem: Option<str> = .None
+    Env.with { e => problem = if e.world.find_user(user_id) is .Some(_) { .None } else { .Some("User $user_id is not declared in the blueprint") } }
+    UserActor { env: env.clone(), user_id, problem: move problem }
+}
+/// The first user of the blueprint in the first chat of the blueprint, as Python's `bot_user` fixture.
+pub fn BotTestEnvironment.bot_user(env: BotTestEnvironment) -> UserActor needs { Env } {
+    let user_id: i64 = 0
+    let chat_id: Option<i64> = .None
+    Env.with { e =>
+        if e.world.users.len() > 0 { user_id = e.world.users[0].id }
+        if e.world.chats.len() > 0 { chat_id = .Some(e.world.chats[0].id) }
+    }
+    match chat_id { .Some(id) => env.user(user_id).in_(id), .None => env.user(user_id) }
+}
+/// The first chat of the blueprint, as Python's `bot_chat` fixture.
+pub fn BotTestEnvironment.bot_chat(env: BotTestEnvironment) -> ChatState needs { Env } fails { aiogram.Error } {
+    let first: Option<i64> = .None
+    Env.with { e => { if e.world.chats.len() > 0 { first = .Some(e.world.chats[0].id) } } }
+    match first { .Some(id) => env.chat(id)?, .None => fail explained(setup_gap("The blueprint declares no chat")) }
+}
+
+pub struct BindOptions {
+    /// The thread of a topic.
+    pub topic: Option<i64> = .None,
+    /// The forum's General topic, which has no thread.
+    pub general_topic: bool = false,
+    /// A business connection, which makes the actor's messages business messages.
+    pub business: Option<str> = .None,
+    /// Posts as the supergroup: every message and service message is from `GroupAnonymousBot` with the
+    /// group as `sender_chat`, and a message is signed with the administrator's custom title. The user
+    /// must be the owner or an administrator with `is_anonymous`. Rights, and the topics the actor opens,
+    /// are still the user's own.
+    pub anonymous: bool = false,
+}
+/// The same user in a chat, and perhaps in one of its topics or behind a business connection:
+/// `env.user(alice).in_(forum, topic: .Some(thread)).send("hi")?`.
+///
+/// A mistake, such as a chat the blueprint doesn't declare, is told by the first method used. The user's
+/// own private chat is opened if need be.
+pub fn UserActor.in_(a: UserActor, chat_id: i64, options: BindOptions = BindOptions {}) -> UserActor needs { Env } {
+    let bound = UserActor {
+        env: a.env.clone(), user_id: a.user_id, chat_id: .Some(chat_id), business: options.business.clone(), anonymous: options.anonymous,
+        topic: if options.general_topic { .Some(.None) } else if options.topic is .Some(_) { .Some(options.topic) } else { .None },
+        problem: a.problem.clone(),
+    }
+    if bound.problem is .Some(_) { return move bound }
+    let problem: Option<str> = .None
+    Env.with { e => problem = match (try check_binding(mut e, bound)) { .Ok(_) => .None, .Err(x) => .Some(x.to_text()) } }
+    bound.problem = move problem
+    move bound
+}
+priv fn check_binding(mut e: Environment, a: UserActor) fails { aiogram.Error } {
+    let c = if a.chat_id == .Some(a.user_id) { found(try e.world.ensure_private_chat(a.user_id))? } else { found(try e.world.chat_at(a.chat_id ?? 0))? }
+    if a.anonymous { require_anonymous(mut e, a, c)? }
+    if a.topic is .Some(.Some(id)) { let _ = found(try e.world.chats[c].topic_at(.Some(id)))? }
+    if a.business is .Some(id) { let _ = found(try e.world.business_connection_at(id))? }
+}
+
+/// The FSM context of this actor's messages, by the key the dispatcher under test uses for them.
+///
+/// An anonymous administrator's messages are from `GroupAnonymousBot`, so the state is that user's and
+/// shared by all anonymous administrators of the chat. A click or a payment comes from the user
+/// themselves; `env.state(user, chat: ..)` reads that one.
+pub fn UserActor.state(a: UserActor) -> aiogram.fsm.FSMContext needs { Env } fails { aiogram.Error } {
+    let chat = a.chat()?
+    a.env.state(if a.anonymous { GROUP_ANONYMOUS_BOT_ID } else { a.user_id }, chat: .Some(chat.id), topic: a.topic ?? .None, business_connection: a.business.clone())?
+}
+/// A copy of the chat this actor acts in, which is opened if it is the user's private one.
+pub fn UserActor.chat(a: UserActor) -> ChatState needs { Env } fails { aiogram.Error } {
+    let made: Option<Result<ChatState, aiogram.Error>> = .None
+    Env.with { e => made = .Some(try acting_chat(mut e, a)) }
+    ready(move made)?
+}
+priv fn acting_chat(mut e: Environment, a: UserActor) -> ChatState fails { aiogram.Error } {
+    let c = start(mut e, a)?
+    e.world.chats[c].clone()
+}
+
+// -- what the methods share
+
+/// Checks the binding once, before anything changes, and returns the place of the actor's chat.
+///
+/// A demotion ends an anonymous binding, so every method asks again; asking later would reject the
+/// actor's own demotion halfway.
+priv fn start(mut e: Environment, a: UserActor) -> u64 fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    bound_chat(mut e, a)?
+}
+/// The same for a method that may refuse before the chat is needed, and so before it is opened.
+priv fn check_actor(mut e: Environment, a: UserActor) fails { aiogram.Error } {
+    if a.problem is .Some(message) { fail setup_gap(message) }
+    if a.anonymous {
+        let c = bound_chat(mut e, a)?
+        require_anonymous(mut e, a, c)?
+    }
+}
+priv fn bound_chat(mut e: Environment, a: UserActor) -> u64 fails { aiogram.Error } {
+    match a.chat_id { .Some(id) => found(try e.world.chat_at(id))?, .None => found(try e.world.ensure_private_chat(a.user_id))? }
+}
+/// The actor's user as it is now.
+priv fn acting_user(e: Environment, a: UserActor) -> UserState fails { aiogram.Error } {
+    if a.user_id == e.world.bot_user.id { return e.world.bot_user.clone() }
+    match e.world.find_user_at(a.user_id) { .Some(u) => e.world.users[u].clone(), .None => fail setup_gap("User ${a.user_id} is not declared in the blueprint") }
+}
+priv fn kept<T>(move x: T) -> Option<aiogram.types.Ref<T>> { .Some(aiogram.types.Ref.new(move x)) }
+/// An update with the next number, which `fill` gives its event.
+priv fn new_update(mut w: World, fill: (mut aiogram.types.Update) -> ()) -> aiogram.types.Update {
+    let update = aiogram.types.Update { update_id: w.next_update_id() }
+    fill(mut update)
+    move update
+}
+
+/// Feeds an update the world is ready for, unless it is withheld.
+///
+/// A withheld one still counts as a trigger, with no routes: the readers report it rather than the
+/// trigger before it.
+priv fn deliver(a: UserActor, update: aiogram.types.Update, options: TriggerOptions) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let reason: Option<str> = .Some("withheld by the test with deliver: false")
+    if options.deliver {
+        let made: Option<Result<Option<str>, aiogram.Error>> = .None
+        Env.with { e => made = .Some(try withheld_by_telegram(mut e, a, update)) }
+        reason = ready(move made)?
+    }
+    match move reason {
+        .None => Delivery { raw: to_value(update), outcome: .Some(a.env.feed(update, options.data)?) },
+        .Some(why) => {
+            if a.env.scope is .None { end_trigger(begin_trigger()) }
+            Delivery { raw: to_value(update), withheld: .Some(why) }
+        },
+    }
+}
+
+/// Refuses what only a person does: the Bot API gives a bot no buttons to press, no inline mode, no
+/// poll to vote in and no way to pay.
+priv fn refuse_bot(e: Environment, a: UserActor, action: str) fails { aiogram.Error } {
+    if acting_user(e, a)?.is_bot { fail setup_gap("Bot ${a.user_id} cannot $action: only a person can") }
+}
+/// Whether the actor is a bot that posts as itself.
+priv fn is_other_bot(e: Environment, a: UserActor) -> bool fails { aiogram.Error } { acting_user(e, a)?.is_bot && !a.anonymous && a.user_id != e.world.bot_user.id }
+
+/// Who the actor's messages are from.
+priv fn sender_of(e: Environment, a: UserActor) -> aiogram.types.User fails { aiogram.Error } { if a.anonymous { group_anonymous_bot() } else { acting_user(e, a)?.as_user() } }
+
+/// The membership that lets the user post as their supergroup.
+priv fn require_anonymous(mut e: Environment, a: UserActor, c: u64) fails { aiogram.Error } {
+    let id = e.world.chats[c].id
+    if e.world.chats[c].r#type != "supergroup" { fail setup_gap("Only a supergroup has anonymous administrators, and chat $id is a ${e.world.chats[c].r#type}") }
+    let m = e.world.member_at(c, a.user_id)
+    let hidden = match e.world.chats[c].members[m].rights { .Some(rights) => rights.is_anonymous, .None => false }
+    if !is_administrator(e.world.chats[c].members[m].status) || !hidden {
+        fail setup_gap("User ${a.user_id} is not an anonymous administrator of chat $id, so they cannot post as it; declare them with `blueprint.set_member(chat, user, rights: .Some(ChatAdministratorRights { is_anonymous: true, ..administrator_rights() }))` or `promote([\"is_anonymous\"], subject: .Some(user))`")
+    }
+}
+
+/// Why Telegram wouldn't deliver another bot's message, if it wouldn't.
+///
+/// A service message is delivered unless the environment withholds it. A message in a group follows
+/// Bot-to-Bot Communication Mode, and anything else is delivered.
+priv fn withheld_by_telegram(mut e: Environment, a: UserActor, update: aiogram.types.Update) -> Option<str> fails { aiogram.Error } {
+    let posted = if update.message is .Some(_) { aiogram.types.peek(update.message) } else { aiogram.types.peek(update.edited_message) }
+    let .Some(message) = posted else { return .None }
+    if !is_other_bot(e, a)? { return .None }
+    if is_announcement(message) {
+        if e.deliver_service_messages_from_bots { return .None }
+        return .Some("a service message bot ${a.user_id} caused, and the environment withholds those (deliver_service_messages_from_bots: false)")
+    }
+    if !(message.chat.r#type is "group" | "supergroup") || reaches_bot(mut e, a, message)? { return .None }
+    .Some("a message from bot ${a.user_id}, which Telegram delivers to the bot only with Bot-to-Bot Communication Mode on one side and a mention or reply, or on the bot's side and the bot an administrator or out of privacy mode")
+}
+/// Whether a message is a service message rather than something somebody posted.
+priv fn is_announcement(m: aiogram.types.Message) -> bool {
+    !(m.content_type() is "text" | "animation" | "audio" | "document" | "live_photo" | "paid_media" | "photo" | "sticker" | "story" | "video" | "video_note"
+        | "voice" | "checklist" | "contact" | "dice" | "game" | "poll" | "venue" | "location" | "invoice" | "giveaway" | "rich_message" | "unknown")
+}
+/// Whether another bot's message in a group reaches the bot, by core.telegram.org/bots/features: with the
+/// mode on for either of them, a command that names the bot or a direct reply does; with it on for the
+/// bot, everything does while it is an administrator or has Group Privacy off.
+priv fn reaches_bot(mut e: Environment, a: UserActor, message: aiogram.types.Message) -> bool fails { aiogram.Error } {
+    let on = e.world.bot_user.bot_to_bot_mode
+    if (on || acting_user(e, a)?.bot_to_bot_mode) && addresses_bot(e.world, message)? { return true }
+    if !on { return false }
+    let c = bound_chat(mut e, a)?
+    let m = e.world.member_at(c, e.world.bot_user.id)
+    is_administrator(e.world.chats[c].members[m].status) || !e.world.bot_group_privacy
+}
+/// Whether a message names the bot in a command or replies to it. A topic's root, to which everything in
+/// the topic replies, doesn't count: Telegram speaks of replying directly.
+priv fn addresses_bot(w: World, m: aiogram.types.Message) -> bool fails { aiogram.Error } {
+    let suffix = lower("@${w.bot_user.username ?? "None"}")
+    for part in [(m.text.clone(), m.entities.clone()), (m.caption.clone(), m.caption_entities.clone())] {
+        let .Some(text) = part.0 else { continue }
+        let .Some(entities) = part.1 else { continue }
+        for entity in entities { if entity.r#type == "bot_command" && lower(entity.extract_from(text)?).ends_with(suffix) { return true } }
+    }
+    let .Some(reply) = aiogram.types.peek(m.reply_to_message) else { return false }
+    let to_bot = match aiogram.types.peek(reply.from_user) { .Some(user) => user.id == w.bot_user.id, .None => false }
+    to_bot && !(m.is_topic_message == .Some(true) && m.message_thread_id == .Some(reply.message_id))
+}
+/// Refuses another bot's private message Telegram wouldn't allow: two bots talk in private only with the
+/// mode on for both. In a business chat the toolkit asks it of the writing bot alone, which no source
+/// states.
+priv fn require_private_bot_to_bot(e: Environment, a: UserActor) fails { aiogram.Error } {
+    let writer = acting_user(e, a)?.bot_to_bot_mode
+    if a.business is .Some(_) {
+        if writer { return }
+        fail setup_gap("Bot ${a.user_id} cannot write into a business chat: the toolkit lets a bot do that only with Bot-to-Bot Communication Mode on; declare `add_user(.., is_bot: true, bot_to_bot_mode: true)`")
+    }
+    if writer && e.world.bot_user.bot_to_bot_mode { return }
+    fail setup_gap("Bot ${a.user_id} cannot write to the bot in private: Telegram allows it only when both turn on Bot-to-Bot Communication Mode; declare `add_user(.., is_bot: true, bot_to_bot_mode: true)` and `Blueprint.new(bot_to_bot_mode: true)`")
+}
+
+/// Builds an event from this actor's binding. What a test doesn't care about comes from the synthesizer
+/// that also makes the results of calls, so its fields need no work here.
+priv fn synthesized<T: std.Json>(mut e: Environment, a: UserActor, type_name: str) -> T fails { aiogram.Error } {
+    let c = bound_chat(mut e, a)?
+    let chat = e.world.chats[c].as_chat()
+    let user = acting_user(e, a)?.as_user()
+    let made = e.world.synthesize_with({ ctx =>
+        ctx.chat = .Some(chat.clone())
+        ctx.user = .Some(user.clone())
+        try synthesize(type_name, mut ctx, type_name)
+    }) catch { x => fail raised("SynthesisError", x.message, ["RuntimeError", "Exception"]) }
+    typed<T>(made)?
+}

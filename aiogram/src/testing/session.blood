@@ -18,12 +18,24 @@ namespace aiogram.testing
 /// type can't.
 pub shareable service Env {
     fn with(f: (mut Environment) -> ())
+    /// Says why a step of the test is about to fail: `blood test` shows only the type of an error that
+    /// leaves a test.
+    fn explain(_problem: str) {}
 }
 /// Owns the environment and lets one task at a time use it.
 pub layer Env.Of(move environment: Environment): Env {
     let state: std.sync.Mutex<Environment> = std.sync.Mutex.new(move environment)
     fn with(f: (mut Environment) -> ()) { state.with { mut e => f(mut e) } }
 }
+/// Starts with an empty world, which [[build_environment]] replaces. Explanations go to stderr, and
+/// `blood test` shows them when the test fails.
+pub layer Env.Fresh: Env needs { std.sys.Stdio } {
+    let state: std.sync.Mutex<Environment> = std.sync.Mutex.new(nobody())
+    fn with(f: (mut Environment) -> ()) { state.with { mut e => f(mut e) } }
+    fn explain(problem: str) { std.sys.Stdio.eprintln(problem) }
+}
+/// An environment nobody declared anything in.
+priv fn nobody() -> Environment { Environment.new(World { bot_user: Blueprint.new().bot }) }
 /// The tests of your own that overrides name with [[OverrideBuilder.when]], run by name.
 ///
 /// It runs while the environment is locked, so it decides from the call alone.

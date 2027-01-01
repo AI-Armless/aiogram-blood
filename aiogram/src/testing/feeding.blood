@@ -1,0 +1,229 @@
+/// Feeding updates to the program under test, asking where they went, and moving time.
+namespace aiogram.testing
+
+// -- feeding
+
+/// Runs an update through the dispatcher under test, as Telegram would deliver it.
+///
+/// A message the update carries is in its chat afterwards, even one the test made by hand: Telegram
+/// tells a bot about messages that are there. Returns what became of the update, and fails with what
+/// a handler failed with when no error handler took it. `data` are entries of `ctx.data`.
+pub fn BotTestEnvironment.feed(env: BotTestEnvironment, update: aiogram.types.Update, data: Map<str, std.json.Value> = Map.new()) -> aiogram.Outcome
+    needs { Env, UnderTest } fails { aiogram.Error }
+{
+    let made: Option<Result<(), aiogram.Error>> = .None
+    Env.with { e => made = .Some(try register_carried(mut e, update)) }
+    ready(move made)?
+    let trigger = env.scope ?? begin_trigger()
+    let entries = data.clone()
+    entries.insert(ROUTE_KEY.clone(), std.json.Value.from_i64(trigger.to_i64()))
+    let outcome = UnderTest.feed(env.bot(), update, entries)
+    if env.scope is .None { end_trigger(trigger) }
+    if raised_by(outcome) is .Some(problem) {
+        let records: Vec<RouteRecord> = []
+        Env.with { e => records = e.routes.triggers[trigger].routes.clone() }
+        fail if records.is_empty() { explained(problem) } else {
+            Env.explain("A handler failed and no error handler took it:\n${records[records.len() - 1].describe()}")
+            problem.clone()
+        }
+    }
+    move outcome
+}
+priv fn begin_trigger() -> u64 needs { Env } {
+    let trigger: u64 = 0
+    Env.with { e => trigger = open_trigger(mut e.routes) }
+    trigger
+}
+priv fn end_trigger(trigger: u64) needs { Env } { Env.with { e => close_trigger(mut e.routes, trigger) } }
+
+/// The message an update carries, and whether it is a new version of one the chat has.
+priv fn carried_message(u: aiogram.types.Update) -> Option<(aiogram.types.Message, bool)> {
+    let fields = [
+        (aiogram.types.peek(u.message), false), (aiogram.types.peek(u.edited_message), true),
+        (aiogram.types.peek(u.channel_post), false), (aiogram.types.peek(u.edited_channel_post), true),
+        (aiogram.types.peek(u.business_message), false), (aiogram.types.peek(u.edited_business_message), true),
+        (aiogram.types.peek(u.guest_message), false),
+    ]
+    for f in fields { if f.0 is .Some(m) { return .Some((m.to_owned(), f.1)) } }
+    .None
+}
+/// Lets the chat know about a message that came from outside it.
+///
+/// An actor stores its message before it feeds the update, so there is usually nothing to do. An update
+/// made by hand, or for another environment, carries a message no chat here has seen: without it the
+/// bot's answer would get the same message id. An id that belongs to a different message is refused
+/// rather than letting a handler work on a message this world never holds.
+priv fn register_carried(mut e: Environment, update: aiogram.types.Update) fails { aiogram.Error } {
+    let .Some((message, edited)) = carried_message(update) else { return }
+    // Not a chat this world knows: nothing to keep it in.
+    let .Some(c) = e.world.find_chat(message.chat.id) else { return }
+    let chat_id = e.world.chats[c].id
+    if message.ephemeral_message_id is .Some(id) {
+        if message.from_user is .None {
+            fail setup_gap("Ephemeral message $id fed into chat $chat_id names no sender, so it cannot be registered: an incoming ephemeral message is kept under its from_user")
+        }
+        // One counter numbers the bot's ephemeral messages and the users'.
+        match e.world.chats[c].find_any_ephemeral(id) {
+            .None => e.world.chats[c].add_ephemeral_command(message.clone()) catch { x => fail raised("ValueError", x.message, ["Exception"]) },
+            .Some(known) => {
+                if known != message {
+                    fail setup_gap("Chat $chat_id already holds a different ephemeral message under ephemeral id $id, so the incoming one cannot be registered:\n  already there: ${describe_message(known)}\n  incoming:      ${describe_message(message)}")
+                }
+            },
+        }
+        return
+    }
+    let id = message.message_id
+    match e.world.chats[c].message_at(id) {
+        .None => { let _ = e.world.chats[c].add_message(message.clone()) },
+        .Some(i) => {
+            if edited { e.world.chats[c].messages[i] = message.clone() } else if e.world.chats[c].messages[i] != message {
+                fail setup_gap("Chat $chat_id already holds a different message under id $id, so the incoming one cannot be registered:\n  already there: ${describe_message(e.world.chats[c].messages[i])}\n  incoming:      ${describe_message(message)}\nA handler that reacts to the incoming update would be working on a message this world never stores, and a wait_for_message waiting for it would wait forever. Feed updates whose message ids the destination environment has not already used, or let the toolkit allocate the id instead of carrying one minted by another environment.")
+            }
+        },
+    }
+    // Even a known message may have been numbered elsewhere.
+    e.world.chats[c].last_message_id = std.num.max(e.world.chats[c].last_message_id, id)
+    if message.business_connection_id is .Some(name) {
+        for k in mut e.world.business_connections { if k.id == name { k.last_message_id = std.num.max(k.last_message_id, id) } }
+    }
+}
+
+// -- where updates went
+
+/// Groups every update fed inside into one trigger: one thing the test did.
+///
+/// [[BotTestEnvironment.last_route]] and the assertions answer for one trigger, because one thing a
+/// test does can be more than one update: a user who joins a group causes `chat_member` and the group's
+/// own `new_chat_members` message, and a bot that handles the first and ignores the second did handle the
+/// join. A single [[BotTestEnvironment.feed]] and every method of an actor is a trigger by itself.
+///
+/// ```blood
+/// env.trigger() { both =>
+///     both.user(alice).send("/deal")?
+///     both.user(bob).send("/deal")?
+///     both.assert_handled_by("deal")?
+/// }?
+/// ```
+///
+/// The trigger belongs to the handle the closure gets, not to the environment: what another task feeds
+/// meanwhile with its own handle stays out of it, and a trigger opened inside joins the outer one.
+pub fn BotTestEnvironment.trigger<R>(env: BotTestEnvironment, act: (BotTestEnvironment) -> R fails E) -> R needs { Env } fails E {
+    if env.scope is .Some(_) { return act(env)? }
+    let trigger = begin_trigger()
+    defer end_trigger(trigger)
+    act(BotTestEnvironment { scope: .Some(trigger), ..env.clone() })?
+}
+
+/// The routes of one trigger in the order the updates were done with: of the one this handle belongs
+/// to, else of the one that ended last. With several at once that is the one that was done last.
+pub fn BotTestEnvironment.routes(env: BotTestEnvironment) -> Vec<RouteRecord> needs { Env } { env.reported().routes }
+priv fn BotTestEnvironment.reported(env: BotTestEnvironment) -> TriggerRecord needs { Env } {
+    let out = TriggerRecord {}
+    Env.with { e =>
+        let trigger = if env.scope is .Some(_) { env.scope } else { e.routes.last }
+        if trigger is .Some(t) { out = e.routes.triggers[t].clone() }
+    }
+    move out
+}
+/// Where the last trigger went, `.None` before anything was fed.
+///
+/// Of several updates it is the newest one that failed, because a failure an error handler took is what
+/// hides otherwise; else the newest one that was handled; else the newest. It is also `.None` when an
+/// outer middleware of the dispatcher itself stopped the update before the toolkit saw it.
+pub fn BotTestEnvironment.last_route(env: BotTestEnvironment) -> Option<RouteRecord> needs { Env } { telling_route(env.routes()) }
+/// The routes of the whole test, trigger by trigger in the order those began.
+pub fn BotTestEnvironment.all_routes(_env: BotTestEnvironment) -> Vec<RouteRecord> needs { Env } {
+    let out: Vec<RouteRecord> = []
+    Env.with { e => { for t in e.routes.triggers { for r in t.routes { out.push(r.clone()) } } } }
+    move out
+}
+
+priv fn assertion(message: str) -> aiogram.Error needs { Env } { explained(raised("AssertionError", message, ["Exception"])) }
+/// Asserts that a handler whose name contains `name` took one of the updates of the last trigger, and
+/// returns its record. The failure says where the updates did go.
+pub fn BotTestEnvironment.assert_handled_by(env: BotTestEnvironment, name: str) -> RouteRecord needs { Env } fails { aiogram.Error } {
+    let records = env.routes()
+    if records.is_empty() {
+        fail assertion("Expected the last trigger to be handled by ${quoted(name)}, but no update has been routed through this environment yet — or an update-level outer middleware registered before the environment was created returned without calling the next one, so nothing was recorded.")
+    }
+    let i = records.len()
+    while i > 0 {
+        i -= 1
+        if records[i].handler is .Some(handler) && handler.contains(name) { return records[i].clone() }
+    }
+    fail assertion("Expected the last trigger to be handled by ${quoted(name)}, but its ${records.len()} update(s) went here:\n${described(records)}")
+}
+/// Says that the last trigger was meant to go unhandled or to fail, and returns the updates that did, so
+/// the test can look at them. [[BotTestEnvironment.assert_updates_handled]] then leaves it out.
+pub fn BotTestEnvironment.assert_unhandled(env: BotTestEnvironment) -> Vec<RouteRecord> needs { Env } fails { aiogram.Error } {
+    let trigger = env.reported()
+    if trigger.routes.is_empty() { fail assertion("Expected the last trigger to go unhandled, but no update has been routed through this environment yet.") }
+    let unhandled = trigger.unhandled()
+    if unhandled.is_empty() {
+        fail assertion("Expected the last trigger to go unhandled, but its ${trigger.routes.len()} update(s) were handled:\n${described(trigger.routes)}")
+    }
+    Env.with { e =>
+        let at = if env.scope is .Some(_) { env.scope } else { e.routes.last }
+        if at is .Some(t) { e.routes.triggers[t].expected_unhandled = true }
+    }
+    move unhandled
+}
+/// Asserts that no trigger of this environment went unhandled or failed, but for those the test passed
+/// to [[BotTestEnvironment.assert_unhandled]]. Call it at the end of a test.
+pub fn BotTestEnvironment.assert_updates_handled(_env: BotTestEnvironment) needs { Env } fails { aiogram.Error } {
+    let flagged: Vec<RouteRecord> = []
+    Env.with { e => { for t in e.routes.triggers { if !t.expected_unhandled { for r in t.unhandled() { flagged.push(r.clone()) } } } } }
+    if flagged.is_empty() { return }
+    fail assertion("${flagged.len()} update(s) fed to this environment went unhandled or raised:\n${described(flagged)}\nCall `env.assert_unhandled()` after a trigger the bot is meant to ignore, or one meant to fail.")
+}
+
+// -- time
+
+/// The world's clock. It stands still until a test moves it.
+pub fn BotTestEnvironment.now(_env: BotTestEnvironment) -> std.time.Timestamp needs { Env } {
+    let now = BASE_TIME
+    Env.with { e => now = e.world.now }
+    now
+}
+/// Moves the world's clock forward: `env.advance_time(std.time.seconds(60))?`.
+///
+/// What the passing time causes happens on the way, each thing at its own moment: a poll whose schedule
+/// ends closes, and the bot is told. Updates fed here are one trigger; when there is none, the routes of
+/// the trigger before stay in place. If a handler fails, the clock stays at that moment and what comes
+/// after it stays due. Time never goes backwards, and one advance can't begin inside another.
+///
+/// Only the world's clock moves. A program that waits with `std.sys.Clock.sleep` waits for the clock the
+/// test provides, such as `std.sys.Clock.Test`.
+pub fn BotTestEnvironment.advance_time(env: BotTestEnvironment, by: std.time.Duration) needs { Env, UnderTest } fails { aiogram.Error } {
+    if by.ns < 0 { fail explained(raised("ValueError", "The clock cannot go backwards (advance_time(${by.to_seconds_f64()}))", ["Exception"])) }
+    let target = BASE_TIME
+    let busy = false
+    Env.with { e =>
+        busy = e.advancing
+        e.advancing = true
+        target = std.time.Timestamp { ns: e.world.now.ns + by.ns }
+    }
+    if busy { fail explained(raised("RuntimeError", "advance_time() is already running; a handler or a concurrent task cannot move the clock in the middle of an advance", ["Exception"])) }
+    defer Env.with { e => e.advancing = false }
+    let trigger = env.scope
+    loop {
+        let update = updating() { e => try next_event(mut e, target) }?
+        if update.update_id == 0 { break }
+        if trigger is .None { trigger = .Some(begin_trigger()) }
+        let _ = BotTestEnvironment { scope: trigger, ..env.clone() }.feed(update) catch { e => {
+            if env.scope is .None && trigger is .Some(t) { end_trigger(t) }
+            fail e
+        } }
+    }
+    if env.scope is .None && trigger is .Some(t) { end_trigger(t) }
+}
+/// The update of the next thing that falls due until `target`, with the clock at its moment. Without one
+/// its number is 0.
+priv fn next_event(mut e: Environment, target: std.time.Timestamp) -> aiogram.types.Update fails { aiogram.Error } {
+    let event = e.advance_to(target) catch {
+        WorldLookupError { message } => fail setup_gap(message),
+        ApiRejection { description, .. } => fail raised("ApiRejection", description, ["Exception"]),
+    }
+    match move event { .Some(update) => update, .None => aiogram.types.Update { update_id: 0 } }
+}

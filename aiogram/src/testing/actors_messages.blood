@@ -1,0 +1,441 @@
+/// Writing, editing, pressing buttons and following links.
+namespace aiogram.testing
+
+pub struct SendOptions {
+    /// The message this replies to, by its id or as it is. A message that replies to something itself is
+    /// carried without that, since the Bot API never nests replies.
+    pub reply_to: Option<MessageRef> = .None,
+    /// Sends an ephemeral message, such as a command only the sender and the bot see. It has `message_id`
+    /// 0 and an `ephemeral_message_id`, stays out of the shared history and is read back with
+    /// `chat.ephemeral_commands(user)`. Telegram has them in groups and supergroups only.
+    pub ephemeral: bool = false,
+    /// Sends an ephemeral message under an id of your own.
+    pub ephemeral_message_id: Option<i64> = .None,
+    pub deliver: bool = true,
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
+pub enum MessageRef { Id(i64), Message(aiogram.types.Message) }
+priv fn SendOptions.trigger(o: SendOptions) -> TriggerOptions { TriggerOptions { deliver: o.deliver, data: o.data.clone() } }
+
+/// Sends a text: `env.user(alice).send("/start")?`.
+///
+/// The message is in the chat before the handlers run; `env.last_message(chat)?` right after is the bot's
+/// answer, if it gave one. Commands in the text get their entities, as a client marks them. In a channel
+/// it is a channel post, and through a business connection a business message.
+pub fn UserActor.send(a: UserActor, text: str, options: SendOptions = SendOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    a.send_with(.Some(text.clone()), options) { _ => }?
+}
+/// Sends a message of any kind: `fill` sets its fields, after everything else is set.
+///
+/// ```blood
+/// env.user(alice).send_with(.None) { m => m.photo = .Some([photo]) }?
+/// ```
+///
+/// A `message_id` that `fill` sets is kept; otherwise the chat gives the next one. To send a command
+/// without its entity set `m.entities = .Some([])`.
+pub fn UserActor.send_with(a: UserActor, text: Option<str>, options: SendOptions = SendOptions {}, fill: (mut aiogram.types.Message) -> ()) -> Delivery
+    needs { Env, UnderTest } fails { aiogram.Error }
+{
+    let update = updating() { e => try sent_update(mut e, a, text, options, fill) }?
+    deliver(a, update, options.trigger())?
+}
+/// Replies to a message: `env.user(bob).reply(question, "42")?`.
+pub fn UserActor.reply(a: UserActor, message: aiogram.types.Message, text: str, options: SendOptions = SendOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    a.send(text, SendOptions { reply_to: .Some(.Message(message.clone())), ..options.clone() })?
+}
+
+priv fn sent_update(mut e: Environment, a: UserActor, text: Option<str>, o: SendOptions, fill: (mut aiogram.types.Message) -> ()) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    if o.ephemeral || o.ephemeral_message_id is .Some(_) { return ephemeral_update(mut e, a, text, o, fill)? }
+    let reply = replied_message(mut e, a, o.reply_to)?
+    let message = posted_message(mut e, a, NewMessage { text: text.clone(), reply: move reply }, fill)?
+    let c = bound_chat(mut e, a)?
+    if message.ephemeral_message_id is .Some(_) { fail raised("ValueError", "An ephemeral message is sent with `ephemeral_message_id:`, not by setting the field", ["Exception"]) }
+    let _ = e.world.chats[c].add_message(message.clone())
+    let channel = e.world.chats[c].r#type == "channel"
+    new_update(mut e.world) { u =>
+        if a.business is .Some(_) { u.business_message = kept(message.clone()) } else if channel { u.channel_post = kept(message.clone()) } else { u.message = kept(message.clone()) }
+    }
+}
+priv fn ephemeral_update(mut e: Environment, a: UserActor, text: Option<str>, o: SendOptions, fill: (mut aiogram.types.Message) -> ()) -> aiogram.types.Update fails { aiogram.Error } {
+    let c = bound_chat(mut e, a)?
+    let id = e.world.chats[c].id
+    if !(e.world.chats[c].r#type is "group" | "supergroup") {
+        fail setup_gap("Ephemeral messages exist in groups and supergroups only, and chat $id is a ${e.world.chats[c].r#type}; bind the actor with `.in_(group)`")
+    }
+    if a.business is .Some(_) { fail setup_gap("A business connection does not carry ephemeral messages") }
+    // The reply is checked first, so a refused one uses up no id.
+    let reply = replied_message(mut e, a, o.reply_to)?
+    if o.ephemeral_message_id is .Some(wanted) && e.world.chats[c].find_any_ephemeral(wanted) is .Some(_) {
+        fail setup_gap("Chat $id already holds an ephemeral message under ephemeral id $wanted; leave ephemeral_message_id out to have one allocated")
+    }
+    let ephemeral_id = match o.ephemeral_message_id { .Some(wanted) => wanted, .None => e.world.chats[c].allocate_ephemeral_message_id() }
+    let message = posted_message(mut e, a, NewMessage { text: text.clone(), reply: move reply, message_id: .Some(0), ephemeral_message_id: .Some(ephemeral_id) }, fill)?
+    e.world.chats[c].add_ephemeral_command(message.clone()) catch { x => fail raised("ValueError", x.message, ["Exception"]) }
+    new_update(mut e.world) { u => u.message = kept(message.clone()) }
+}
+
+/// What is known of a message before its fields are filled in.
+priv struct NewMessage {
+    text: Option<str> = .None,
+    reply: Option<aiogram.types.Message> = .None,
+    /// Its id, when the chat doesn't give the next one.
+    message_id: Option<i64> = .None,
+    ephemeral_message_id: Option<i64> = .None,
+}
+/// The message this actor posts. It isn't stored yet.
+priv fn posted_message(mut e: Environment, a: UserActor, m: NewMessage, fill: (mut aiogram.types.Message) -> ()) -> aiogram.types.Message fails { aiogram.Error } {
+    let c = bound_chat(mut e, a)?
+    if e.world.chats[c].r#type == "private" && is_other_bot(e, a)? { require_private_bot_to_bot(e, a)? }
+    // Which id the message gets is known once its fields are filled in.
+    let unnumbered = std.i64.MIN
+    let message = aiogram.types.Message {
+        message_id: m.message_id ?? unnumbered, date: e.world.next_date(), chat: e.world.chats[c].as_chat(), text: m.text.clone(),
+        ephemeral_message_id: m.ephemeral_message_id,
+    }
+    posted_by(mut message, e.world.chats[c], sender_of(e, a)?)
+    if e.world.chats[c].r#type == "channel" { message.author_signature = .Some(acting_user(e, a)?.first_name) }
+    let gone: Option<aiogram.Error> = .None
+    if a.topic is .Some(thread) {
+        match (try e.world.chats[c].topic_at(thread)) {
+            .Ok(t) => {
+                // With topics off a client posts into the one flat chat.
+                if thread is .Some(_) && e.world.chats[c].is_forum {
+                    message.message_thread_id = thread
+                    message.is_topic_message = .Some(true)
+                    if e.world.chats[c].root_reply(e.world.chats[c].topics[t], false) is .Some(root) { message.reply_to_message = kept(root.clone()) }
+                }
+            },
+            // A topic deleted since the actor was bound is no place to post.
+            .Err(x) => { gone = .Some(setup_gap(x.message)) },
+        }
+    }
+    if a.business is .Some(id) { message.business_connection_id = .Some(id.clone()) }
+    if m.reply is .Some(reply) { message.reply_to_message = kept(reply.clone()) }
+    fill(mut message)
+    if message.message_id == unnumbered { message.message_id = number_message(mut e, a, c)? }
+    if move gone is .Some(problem) { fail problem }
+    if message.entities is .None { message.entities = marked_commands(message.text) }
+    if message.caption_entities is .None { message.caption_entities = marked_commands(message.caption) }
+    // A service message has no author in Telegram's schema.
+    if a.anonymous && message.author_signature is .None && !is_announcement(message) {
+        let member = e.world.member_at(c, a.user_id)
+        message.author_signature = e.world.chats[c].members[member].custom_title.clone()
+    }
+    move message
+}
+priv fn number_message(mut e: Environment, a: UserActor, c: u64) -> i64 fails { aiogram.Error } {
+    match a.business {
+        .Some(id) => {
+            let k = found(try e.world.business_connection_at(id))?
+            e.world.chats[c].allocate_business_message_id(mut e.world.business_connections[k])
+        },
+        .None => e.world.chats[c].allocate_message_id(),
+    }
+}
+priv fn marked_commands(text: Option<str>) -> Option<Vec<aiogram.types.MessageEntity>> {
+    let .Some(words) = text else { return .None }
+    let commands = bot_command_entities(words)
+    if commands.is_empty() { .None } else { .Some(move commands) }
+}
+
+/// The message an actor replies to, without its own reply.
+priv fn replied_message(mut e: Environment, a: UserActor, to: Option<MessageRef>) -> Option<aiogram.types.Message> fails { aiogram.Error } {
+    let message = match to {
+        .None => return .None,
+        .Some(.Message(m)) => m.clone(),
+        .Some(.Id(id)) => own_message(mut e, a, id)?,
+    }
+    refuse_ephemeral(message, "replied to")?
+    message.reply_to_message = .None
+    .Some(move message)
+}
+/// A stored message of the actor's chat.
+priv fn own_message(mut e: Environment, a: UserActor, message_id: i64) -> aiogram.types.Message fails { aiogram.Error } {
+    let c = bound_chat(mut e, a)?
+    match e.world.chats[c].message_at(message_id) { .Some(i) => e.world.chats[c].messages[i].clone(), .None => fail setup_gap("Message $message_id does not exist in chat ${e.world.chats[c].id}") }
+}
+/// The Bot API doesn't say what a user's edit of an ephemeral message or a reply to one does.
+priv fn refuse_ephemeral(m: aiogram.types.Message, action: str) fails { aiogram.Error } {
+    if m.ephemeral_message_id is .Some(id) { fail setup_gap("Ephemeral message $id cannot be $action by a user actor: the Bot API does not describe what that does") }
+}
+
+/// Edits a message this user sent earlier: `env.user(alice).edit(message, "new text")?`.
+///
+/// A user can edit only their own messages, and nobody a forward. An actor in a channel can edit the
+/// channel's posts, which are the channel's whoever published them.
+pub fn UserActor.edit(a: UserActor, message: aiogram.types.Message, text: str, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    a.edit_with(message, .Some(text.clone()), options) { _ => }?
+}
+/// Edits any fields of a message: what `fill` leaves alone stays as it was. The edit is dated by the
+/// world's clock unless `fill` dates it.
+pub fn UserActor.edit_with(
+    a: UserActor, message: aiogram.types.Message, text: Option<str> = .None, options: TriggerOptions = TriggerOptions {}, fill: (mut aiogram.types.Message) -> (),
+) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try edited_update(mut e, a, message, text, fill) }?
+    deliver(a, update, options)?
+}
+priv fn edited_update(mut e: Environment, a: UserActor, message: aiogram.types.Message, text: Option<str>, fill: (mut aiogram.types.Message) -> ()) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    refuse_ephemeral(message, "edited")?
+    let c = require_in_chat(mut e, a, message)?
+    let stored = own_message(mut e, a, message.message_id)?
+    require_own(e.world.chats[c], a, stored)?
+    if stored.forward_origin is .Some(_) { fail setup_gap("Message ${stored.message_id} in chat ${e.world.chats[c].id} is a forward, and a forward cannot be edited") }
+    stored.edit_date = .Some(whole_second(e.world))
+    if text is .Some(new) {
+        stored.text = .Some(new.clone())
+        // The commands of the new text replace those of the old.
+        stored.entities = marked_commands(text)
+    }
+    fill(mut stored)
+    let i = allowed(try e.world.chats[c].require_message(message.message_id))?
+    e.world.chats[c].messages[i] = stored.clone()
+    let channel = e.world.chats[c].r#type == "channel"
+    new_update(mut e.world) { u =>
+        if a.business is .Some(_) { u.edited_business_message = kept(stored.clone()) } else if channel { u.edited_channel_post = kept(stored.clone()) } else { u.edited_message = kept(stored.clone()) }
+    }
+}
+/// Refuses a message of another chat than the actor's, and returns the place of theirs.
+priv fn require_in_chat(mut e: Environment, a: UserActor, m: aiogram.types.Message) -> u64 fails { aiogram.Error } {
+    let c = bound_chat(mut e, a)?
+    if m.chat.id == e.world.chats[c].id { return c }
+    fail setup_gap("Message ${m.message_id} is in chat ${m.chat.id}, but this actor is bound to chat ${e.world.chats[c].id}; bind it with `.in_(...)`")
+}
+/// Refuses a message the actor didn't send.
+priv fn require_own(chat: ChatState, a: UserActor, m: aiogram.types.Message) fails { aiogram.Error } {
+    let sender: Option<i64> = match aiogram.types.peek(m.from_user) { .Some(user) => .Some(user.id), .None => .None }
+    if sender == .Some(a.user_id) { return }
+    let sender_chat: Option<i64> = match aiogram.types.peek(m.sender_chat) { .Some(c) => .Some(c.id), .None => .None }
+    let as_chat = sender_chat == .Some(chat.id)
+    // A channel post is the channel's, and a message posted as the group an anonymous actor's.
+    if as_chat && ((chat.r#type == "channel" && sender is .None) || a.anonymous) { return }
+    let author = match (sender, sender_chat) { (.Some(id), _) => "user $id", (.None, .Some(id)) => "chat $id", _ => "no one" }
+    fail setup_gap("Message ${m.message_id} in chat ${chat.id} was sent by $author, not by user ${a.user_id}, and a user can edit only their own messages")
+}
+
+/// A message from someone who isn't a member, as a guest sees the bot.
+///
+/// It carries a `guest_query_id`, which the bot answers with `answerGuestQuery`; the answer is recorded,
+/// not modeled.
+pub fn UserActor.guest_message(a: UserActor, text: str, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    a.guest_message_with(.Some(text.clone()), options) { _ => }?
+}
+/// [[UserActor.guest_message]] with the fields `fill` sets.
+pub fn UserActor.guest_message_with(a: UserActor, text: Option<str>, options: TriggerOptions = TriggerOptions {}, fill: (mut aiogram.types.Message) -> ()) -> Delivery
+    needs { Env, UnderTest } fails { aiogram.Error }
+{
+    let update = updating() { e => try guest_update(mut e, a, text, fill) }?
+    deliver(a, update, options)?
+}
+priv fn guest_update(mut e: Environment, a: UserActor, text: Option<str>, fill: (mut aiogram.types.Message) -> ()) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    let query_id = e.world.next_query_id()
+    let message = posted_message(mut e, a, NewMessage { text: text.clone() }) { m =>
+        m.guest_query_id = .Some(query_id.clone())
+        fill(mut m)
+    }?
+    let c = bound_chat(mut e, a)?
+    let _ = e.world.chats[c].add_message(message.clone())
+    new_update(mut e.world) { u => u.guest_message = kept(message.clone()) }
+}
+
+// -- buttons
+
+pub struct ClickOptions {
+    /// The message whose button to press; by default the newest one that has it.
+    ///
+    /// It is looked up again in the actor's chat, and the button must be on the version stored there, so
+    /// a copy the bot edited since can't press a button that is gone.
+    pub message: Option<aiogram.types.Message> = .None,
+    pub deliver: bool = true,
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
+priv fn ClickOptions.trigger(o: ClickOptions) -> TriggerOptions { TriggerOptions { deliver: o.deliver, data: o.data.clone() } }
+
+/// Presses the button with this `callback_data` on a message the bot really sent:
+/// `env.user(alice).click("vote:1")?`.
+///
+/// Buttons of an inline keyboard and of rich content are looked for. When there is none, the failure says
+/// where else one is: in another chat, or on an ephemeral message for somebody else.
+pub fn UserActor.click(a: UserActor, callback_data: str, options: ClickOptions = ClickOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try clicked_update(mut e, a, .Some(callback_data.clone()), options.message) }?
+    deliver(a, update, options.trigger())?
+}
+/// Presses a button taken from a message, see [[buttons_of]].
+pub fn UserActor.click_button(a: UserActor, button: Button, options: ClickOptions = ClickOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try clicked_update(mut e, a, button.callback_data(), options.message) }?
+    deliver(a, update, options.trigger())?
+}
+priv fn clicked_update(mut e: Environment, a: UserActor, target: Option<str>, on: Option<aiogram.types.Message>) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    refuse_bot(e, a, "press buttons")?
+    let .Some(data) = target else { fail setup_gap("The button carries no callback_data and cannot be clicked") }
+    let source = match on {
+        .Some(message) => {
+            require_visible(a, message, "press callback_data=${quoted(data)}", .Some(data.clone()))?
+            stored_button_message(mut e, a, message, data)?
+        },
+        .None => find_button_message(mut e, a, data)?,
+    }
+    let c = bound_chat(mut e, a)?
+    let query = aiogram.types.CallbackQuery {
+        id: e.world.next_query_id(.Some(.Callback)), from_user: acting_user(e, a)?.as_user(), chat_instance: "${e.world.chats[c].id}",
+        message: kept(aiogram.types.MaybeInaccessibleMessageUnion.Message(source.clone())), data: .Some(data.clone()),
+    }
+    if source.ephemeral_message_id is .Some(_) { let _ = e.world.ephemeral_callbacks.insert(query.id.clone()) }
+    new_update(mut e.world) { u => u.callback_query = kept(query.clone()) }
+}
+priv fn has_button(m: aiogram.types.Message, data: str) -> bool {
+    for b in buttons_of(m) { if b.callback_data() == .Some(data.clone()) { return true } }
+    false
+}
+/// How an error names a message: by the id that finds it.
+priv fn label_of(m: aiogram.types.Message) -> str { match m.ephemeral_message_id { .Some(id) => "Ephemeral message $id", .None => "Message ${m.message_id}" } }
+/// Refuses acting on an ephemeral message that is for somebody else.
+priv fn require_visible(a: UserActor, m: aiogram.types.Message, action: str, callback_data: Option<str> = .None) fails { aiogram.Error } {
+    let .Some(id) = m.ephemeral_message_id else { return }
+    let receiver = aiogram.types.peek(m.receiver_user)
+    if receiver is .Some(user) && user.id == a.user_id { return }
+    let hint = ""
+    if receiver is .Some(user) && callback_data is .Some(_) { hint = "; it is addressed to user ${user.id} (${quoted(user.first_name)}) — click as that user" }
+    fail setup_gap("Ephemeral message $id is not addressed to user ${a.user_id}, so they cannot $action on it$hint")
+}
+/// The version of a message the chat at `c` holds now: Telegram acts on that and not on a copy a test kept.
+priv fn stored_version(e: Environment, a: UserActor, m: aiogram.types.Message, c: u64) -> aiogram.types.Message fails { aiogram.Error } {
+    let stored: Option<aiogram.types.Message> = match m.ephemeral_message_id {
+        .Some(id) => e.world.chats[c].find_ephemeral_message(a.user_id, id),
+        .None => match e.world.chats[c].message_at(m.message_id) { .Some(i) => .Some(e.world.chats[c].messages[i].clone()), .None => .None },
+    }
+    stored ?? fail setup_gap("${label_of(m)} does not exist in chat ${e.world.chats[c].id}")
+}
+priv fn stored_button_message(mut e: Environment, a: UserActor, m: aiogram.types.Message, data: str) -> aiogram.types.Message fails { aiogram.Error } {
+    let c = require_in_chat(mut e, a, m)?
+    let stored = stored_version(e, a, m, c)?
+    if has_button(stored, data) { return move stored }
+    let edited = if has_button(m, data) { "; the copy passed does, but the message was edited since" } else { "" }
+    fail setup_gap("${label_of(m)} in chat ${e.world.chats[c].id} carries no button with callback_data=${quoted(data)}$edited")
+}
+/// The messages the actor can press buttons on, the newest first. Their own ephemeral messages come
+/// before the shared history, against which they can't be ordered by id.
+priv fn visible_messages(chat: ChatState, user_id: i64) -> Vec<aiogram.types.Message> {
+    let out = chat.ephemeral_messages(user_id)
+    out.reverse()
+    let i = chat.messages.len()
+    while i > 0 {
+        i -= 1
+        out.push(chat.messages[i].clone())
+    }
+    move out
+}
+priv fn find_button_message(mut e: Environment, a: UserActor, data: str) -> aiogram.types.Message fails { aiogram.Error } {
+    let c = bound_chat(mut e, a)?
+    for m in visible_messages(e.world.chats[c], a.user_id) { if has_button(m, data) { return m.clone() } }
+    fail setup_gap("No message in chat ${e.world.chats[c].id} carries a button with callback_data=${quoted(data)}${misdirected(e.world, a, c, data)?}")
+}
+/// Says where else the button is. A forgotten `in_(...)` and a typo in the data look the same otherwise.
+priv fn misdirected(w: World, a: UserActor, c: u64, data: str) -> str fails { aiogram.Error } {
+    for entry in w.chats[c].sent_ephemeral.entries() {
+        if entry.0 == a.user_id { continue }
+        for m in entry.1 {
+            if has_button(m, data) {
+                let name = found(try w.user(entry.0))?.first_name.clone()
+                return "; a button with this callback_data is on an ephemeral message addressed to user ${entry.0} (${quoted(name)}) — click as that user"
+            }
+        }
+    }
+    for i in 0..w.chats.len() {
+        if i == c { continue }
+        for m in w.chats[i].messages {
+            if has_button(m, data) {
+                let title = named(w.chats[i].title) ?? named(w.chats[i].username) ?? named(w.chats[i].first_name) ?? "${w.chats[i].id}"
+                return "; a button with this callback_data exists in chat ${w.chats[i].id} (${quoted(title)}) — bind the actor with `.in_(...)`"
+            }
+        }
+    }
+    ""
+}
+/// A name that isn't empty.
+priv fn named(name: Option<str>) -> Option<str> { match name { .Some(s) if s.len() > 0 => .Some(s.clone()), _ => .None } }
+
+// -- deep links
+
+pub struct DeepLinkOptions {
+    /// The URL of the button to follow; by default the newest `start` link to the bot.
+    pub url: Option<str> = .None,
+    /// The button to follow, see [[buttons_of]].
+    pub button: Option<Button> = .None,
+    /// The message that has the button; by default any in the actor's chat.
+    pub message: Option<aiogram.types.Message> = .None,
+    /// `false` sends the payload as the button has it, even if the Bot API doesn't allow it in a link:
+    /// bots do get payloads with `=`, dots or more than 64 characters.
+    pub validate_payload: bool = true,
+    pub deliver: bool = true,
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
+/// Follows a `t.me` button of a message the bot really sent.
+///
+/// A client opens the private chat and sends `/start <payload>`, so that is what this does. Every other
+/// kind of Telegram link is refused with what a client would do with it.
+pub fn UserActor.follow_deep_link(a: UserActor, options: DeepLinkOptions = DeepLinkOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let made: Option<Result<str, aiogram.Error>> = .None
+    Env.with { e => made = .Some(try followed_link(mut e, a, options)) }
+    let text = ready(move made)?
+    let alone = UserActor { env: a.env.clone(), user_id: a.user_id }
+    alone.send(text, deliver: options.deliver, data: options.data.clone())?
+}
+/// The text a client sends for the link.
+priv fn followed_link(mut e: Environment, a: UserActor, o: DeepLinkOptions) -> str fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    refuse_bot(e, a, "follow deep links")?
+    let bot = e.world.bot_user.username ?? ""
+    let wanted: Option<str> = match o.button {
+        .Some(button) => .Some(button.url() ?? fail setup_gap("The button carries no url and cannot be followed as a deep link")),
+        .None => o.url.clone(),
+    }
+    let on = o.message.clone()
+    if o.message is .Some(message) {
+        require_visible(a, message, "follow its deep-link buttons")?
+        // The link opens the private chat whichever chat showed it, so the message is looked up in its
+        // own. One made by hand for a chat the world lacks is taken as it is.
+        if e.world.find_chat(message.chat.id) is .Some(c) { on = .Some(stored_version(e, a, message, c)?) }
+    }
+    let scope: Vec<aiogram.types.Message> = match on { .Some(m) => [m.clone()], .None => visible_messages(e.world.chats[bound_chat(mut e, a)?], a.user_id) }
+    let place = match on { .Some(m) => label_of(m), .None => "No message in chat ${e.world.chats[bound_chat(mut e, a)?].id}" }
+    let (url, link) = match wanted {
+        .None => find_deep_link(scope, on is .Some(_), place, bot)?,
+        .Some(given) => {
+            let shown = false
+            for m in scope { for b in buttons_of(m) { if b.url() == .Some(given.clone()) { shown = true } } }
+            if !shown {
+                fail setup_gap(match on { .Some(m) => "Message ${m.message_id} does not carry a button with url=${quoted(given)}", .None => "$place carries a button with url=${quoted(given)}" })
+            }
+            let .Some(parsed) = parse_deep_link(given) else { fail setup_gap("${quoted(given)} is not a Telegram deep-link url (expected a t.me link or a tg://resolve link)") }
+            (given.clone(), move parsed)
+        },
+    }
+    let .Some(addressed) = link.bot() else { fail setup_gap(link_rejection(link, url)) }
+    if lower(addressed) != lower(bot) { fail setup_gap("${quoted(url)} deep-links to @$addressed, not to this bot (@$bot)") }
+    if !link.is_followable() { fail setup_gap(link_rejection(link, url)) }
+    if o.validate_payload { check_start_payload(url, link.payload)? }
+    if link.payload.is_empty() { "/start" } else { "/start ${link.payload}" }
+}
+/// The newest `start` link to the bot. Buttons about the bot of another kind aren't taken for it, but when
+/// there is nothing else the failure says why each was passed over.
+priv fn find_deep_link(scope: [aiogram.types.Message], one: bool, place: str, bot: str) -> (str, DeepLink) fails { aiogram.Error } {
+    let passed: Vec<str> = []
+    for m in scope {
+        for b in buttons_of(m) {
+            let .Some(url) = b.url() else { continue }
+            let .Some(link) = parse_deep_link(url) else { continue }
+            if lower(link.bot() ?? continue) != lower(bot) { continue }
+            if link.is_followable() { return (url, link) }
+            passed.push(link_rejection(link, url))
+        }
+    }
+    if passed.len() > 0 {
+        let what = if one { "carries no followable (`start`)" } else { "carries a followable (`start`)" }
+        fail setup_gap("$place $what deep-link button to @$bot, only unfollowable ones: ${std.text.join(passed, "; ")}")
+    }
+    fail setup_gap("$place ${if one { "carries no" } else { "carries a" }} deep-link button to @$bot")
+}

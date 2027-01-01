@@ -1,0 +1,338 @@
+/// Queries, payments, polls, reactions and everything else users cause that isn't a message.
+namespace aiogram.testing
+
+// -- inline mode
+
+pub struct InlineOptions {
+    pub offset: str = "",
+    pub deliver: bool = true,
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
+/// Sends an inline query from the actor's chat. Its `chat_type` is `sender` from the user's own private
+/// chat, where an unbound actor is, and the chat's type otherwise.
+pub fn UserActor.inline_query(a: UserActor, query: str = "", options: InlineOptions = InlineOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    a.inline_query_with(query, options) { _ => }?
+}
+/// [[UserActor.inline_query]] with the fields `fill` sets, such as `location`.
+pub fn UserActor.inline_query_with(a: UserActor, query: str = "", options: InlineOptions = InlineOptions {}, fill: (mut aiogram.types.InlineQuery) -> ()) -> Delivery
+    needs { Env, UnderTest } fails { aiogram.Error }
+{
+    let update = updating() { e => try inline_update(mut e, a, query, options.offset, fill) }?
+    deliver(a, update, TriggerOptions { deliver: options.deliver, data: options.data.clone() })?
+}
+priv fn inline_update(mut e: Environment, a: UserActor, query: str, offset: str, fill: (mut aiogram.types.InlineQuery) -> ()) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    refuse_bot(e, a, "use inline mode")?
+    let elsewhere = a.chat_id is .Some(id) && id != a.user_id
+    let chat_type = if elsewhere { e.world.chats[bound_chat(mut e, a)?].r#type.clone() } else { "sender" }
+    let event = aiogram.types.InlineQuery { id: e.world.next_query_id(.Some(.Inline)), from_user: acting_user(e, a)?.as_user(), query: query.clone(), offset: offset.clone(), chat_type: .Some(move chat_type) }
+    fill(mut event)
+    new_update(mut e.world) { u => u.inline_query = kept(event.clone()) }
+}
+/// Picks an inline result, which the bot learns only with inline feedback on.
+pub fn UserActor.chosen_inline_result(a: UserActor, result_id: str, query: str = "", options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try chosen_update(mut e, a, result_id, query) }?
+    deliver(a, update, options)?
+}
+priv fn chosen_update(mut e: Environment, a: UserActor, result_id: str, query: str) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    refuse_bot(e, a, "use inline mode")?
+    let event: aiogram.types.ChosenInlineResult = synthesized(mut e, a, "ChosenInlineResult")?
+    event.result_id = result_id.clone()
+    event.query = query.clone()
+    new_update(mut e.world) { u => u.chosen_inline_result = kept(event.clone()) }
+}
+
+// -- payments
+
+/// Sends the shipping address of an order. Answer it with `answerShippingQuery`.
+pub fn UserActor.shipping_query(a: UserActor, invoice_payload: str = "payload", options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try shipping_update(mut e, a, invoice_payload) }?
+    deliver(a, update, options)?
+}
+priv fn shipping_update(mut e: Environment, a: UserActor, payload: str) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    refuse_bot(e, a, "ask for shipping")?
+    let id = e.world.next_query_id(.Some(.Shipping))
+    let event: aiogram.types.ShippingQuery = synthesized(mut e, a, "ShippingQuery")?
+    event.id = move id
+    event.invoice_payload = payload.clone()
+    new_update(mut e.world) { u => u.shipping_query = kept(event.clone()) }
+}
+
+pub struct CheckoutOptions {
+    pub currency: str = "XTR",
+    pub total_amount: i64 = 1,
+    pub deliver: bool = true,
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
+/// Confirms a checkout, which the bot has ten seconds to accept with `answerPreCheckoutQuery`.
+pub fn UserActor.pre_checkout_query(a: UserActor, invoice_payload: str = "payload", options: CheckoutOptions = CheckoutOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try checkout_update(mut e, a, invoice_payload, options) }?
+    deliver(a, update, TriggerOptions { deliver: options.deliver, data: options.data.clone() })?
+}
+priv fn checkout_update(mut e: Environment, a: UserActor, payload: str, o: CheckoutOptions) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    refuse_bot(e, a, "confirm a checkout")?
+    let id = e.world.next_query_id(.Some(.PreCheckout))
+    let event: aiogram.types.PreCheckoutQuery = synthesized(mut e, a, "PreCheckoutQuery")?
+    event.id = move id
+    event.invoice_payload = payload.clone()
+    event.currency = o.currency.clone()
+    event.total_amount = o.total_amount
+    new_update(mut e.world) { u => u.pre_checkout_query = kept(event.clone()) }
+}
+
+pub struct PayOptions {
+    pub currency: str = "XTR",
+    pub total_amount: i64 = 1,
+    /// A subscription payment says when the subscription ends, a period from now, and whether it is the
+    /// user's first for this payload.
+    pub is_subscription: bool = false,
+    pub deliver: bool = true,
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
+/// Completes a payment: the `successful_payment` message is in the chat and fed.
+///
+/// The charge is recorded, so a handler can refund the id it gets, and a payment in stars credits the
+/// bot's balance.
+pub fn UserActor.pay(a: UserActor, invoice_payload: str = "payload", options: PayOptions = PayOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try payment_update(mut e, a, invoice_payload, options) }?
+    deliver(a, update, TriggerOptions { deliver: options.deliver, data: options.data.clone() })?
+}
+priv fn payment_update(mut e: Environment, a: UserActor, payload: str, o: PayOptions) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    refuse_bot(e, a, "pay")?
+    let renewal = false
+    for c in e.world.stars.charges { if o.is_subscription && c.is_subscription && c.user_id == a.user_id && c.invoice_payload == .Some(payload.clone()) { renewal = true } }
+    let charge_id = "charge-${e.world.next_query_id()}"
+    e.world.stars.charges.push(ChargeState { id: charge_id.clone(), user_id: a.user_id, amount: o.total_amount, is_subscription: o.is_subscription, invoice_payload: .Some(payload.clone()) })
+    let date = e.world.next_date()
+    if o.currency == "XTR" {
+        let id = e.world.next_query_id()
+        e.world.stars.record(id, o.total_amount, date, .Some(charge_id.clone()), .Some(a.user_id))
+    }
+    let payment: aiogram.types.SuccessfulPayment = synthesized(mut e, a, "SuccessfulPayment")?
+    payment.invoice_payload = payload.clone()
+    payment.currency = o.currency.clone()
+    payment.total_amount = o.total_amount
+    payment.telegram_payment_charge_id = move charge_id
+    if o.is_subscription {
+        payment.is_recurring = .Some(true)
+        payment.is_first_recurring = if renewal { .None } else { .Some(true) }
+        payment.subscription_expiration_date = .Some(whole_second(e.world) + SUBSCRIPTION_PERIOD)
+    }
+    service_update(mut e, a) { m => m.successful_payment = kept(payment.clone()) }?
+}
+/// Buys paid media.
+pub fn UserActor.purchase_paid_media(a: UserActor, payload: str = "payload", options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try purchase_update(mut e, a, payload) }?
+    deliver(a, update, options)?
+}
+priv fn purchase_update(mut e: Environment, a: UserActor, payload: str) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    refuse_bot(e, a, "buy paid media")?
+    let event: aiogram.types.PaidMediaPurchased = synthesized(mut e, a, "PaidMediaPurchased")?
+    event.paid_media_payload = payload.clone()
+    new_update(mut e.world) { u => u.purchased_paid_media = kept(event.clone()) }
+}
+/// The user's subscription to the bot changes: `canceled` by the user, `active` again after that, or
+/// `failed` when a payment fails.
+pub fn UserActor.update_subscription(a: UserActor, invoice_payload: str = "payload", state: str = "active", options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try subscription_update(mut e, a, invoice_payload, state) }?
+    deliver(a, update, options)?
+}
+priv fn subscription_update(mut e: Environment, a: UserActor, payload: str, state: str) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    refuse_bot(e, a, "subscribe to the bot")?
+    if !(state is "active" | "canceled" | "failed") { fail setup_gap("A subscription state is one of active, canceled, failed, not ${quoted(state)}") }
+    let event: aiogram.types.BotSubscriptionUpdated = synthesized(mut e, a, "BotSubscriptionUpdated")?
+    event.user = acting_user(e, a)?.as_user()
+    event.invoice_payload = payload.clone()
+    event.state = state.clone()
+    new_update(mut e.world) { u => u.subscription = kept(event.clone()) }
+}
+
+// -- widgets, boosts, drafts, managed bots
+
+/// Sends a query from a widget in a message of the actor's chat. Answering it is recorded, not modeled.
+pub fn UserActor.widget_query(a: UserActor, query_data: str = "data", options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try widget_update(mut e, a, query_data) }?
+    deliver(a, update, options)?
+}
+priv fn widget_update(mut e: Environment, a: UserActor, query_data: str) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    refuse_bot(e, a, "query a widget")?
+    let id = e.world.next_query_id()
+    let c = bound_chat(mut e, a)?
+    let event: aiogram.types.WidgetQuery = synthesized(mut e, a, "WidgetQuery")?
+    event.id = move id
+    event.data = query_data.clone()
+    event.chat = kept(e.world.chats[c].as_chat())
+    new_update(mut e.world) { u => u.widget_query = kept(event.clone()) }
+}
+/// Sends a query from a shared widget in a forwarded message.
+pub fn UserActor.shared_widget_query(a: UserActor, widget_id: str = "widget", query_data: str = "data", options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try shared_widget_update(mut e, a, widget_id, query_data) }?
+    deliver(a, update, options)?
+}
+priv fn shared_widget_update(mut e: Environment, a: UserActor, widget_id: str, query_data: str) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    refuse_bot(e, a, "query a widget")?
+    let id = e.world.next_query_id()
+    let event: aiogram.types.SharedWidgetQuery = synthesized(mut e, a, "SharedWidgetQuery")?
+    event.id = move id
+    event.widget_id = widget_id.clone()
+    event.data = query_data.clone()
+    new_update(mut e.world) { u => u.shared_widget_query = kept(event.clone()) }
+}
+/// Boosts the chat.
+pub fn UserActor.boost(a: UserActor, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try boost_update(mut e, a) }?
+    deliver(a, update, options)?
+}
+priv fn boost_update(mut e: Environment, a: UserActor) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    refuse_bot(e, a, "boost a chat")?
+    let event: aiogram.types.ChatBoostUpdated = synthesized(mut e, a, "ChatBoostUpdated")?
+    new_update(mut e.world) { u => u.chat_boost = kept(event.clone()) }
+}
+/// Takes a boost back.
+pub fn UserActor.remove_boost(a: UserActor, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try unboost_update(mut e, a) }?
+    deliver(a, update, options)?
+}
+priv fn unboost_update(mut e: Environment, a: UserActor) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    refuse_bot(e, a, "withdraw a boost")?
+    let event: aiogram.types.ChatBoostRemoved = synthesized(mut e, a, "ChatBoostRemoved")?
+    new_update(mut e.world) { u => u.removed_chat_boost = kept(event.clone()) }
+}
+/// Taps the button that stops the generation of a draft, which Telegram shows on one sent with `can_stop`.
+///
+/// Drafts go to private chats only, so this is about the user's own private chat, or a topic of it. They
+/// aren't tracked: use this where such a draft was sent.
+pub fn UserActor.stop_message_generation(a: UserActor, draft_id: i64 = 1, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try stopped_update(mut e, a, draft_id) }?
+    deliver(a, update, options)?
+}
+priv fn stopped_update(mut e: Environment, a: UserActor, draft_id: i64) -> aiogram.types.Update fails { aiogram.Error } {
+    let c = start(mut e, a)?
+    if e.world.chats[c].id != a.user_id {
+        fail setup_gap("stop_message_generation() happens only in the user's own private chat with the bot: sendMessageDraft targets private chats. Use the unbound actor, or bind it with `.in_(user)`")
+    }
+    let event: aiogram.types.MessageGenerationStopped = synthesized(mut e, a, "MessageGenerationStopped")?
+    event.draft_id = draft_id
+    event.message_thread_id = a.topic ?? .None
+    new_update(mut e.world) { u => u.stopped_message_generation = kept(event.clone()) }
+}
+/// Creates a bot that this one manages.
+pub fn UserActor.manage_bot(a: UserActor, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try managed_update(mut e, a) }?
+    deliver(a, update, options)?
+}
+priv fn managed_update(mut e: Environment, a: UserActor) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    let event: aiogram.types.ManagedBotUpdated = synthesized(mut e, a, "ManagedBotUpdated")?
+    event.user = acting_user(e, a)?.as_user()
+    // A synthesized user is no bot, and the managed one is.
+    event.bot_user.is_bot = true
+    new_update(mut e.world) { u => u.managed_bot = kept(event.clone()) }
+}
+
+// -- polls
+
+/// Votes in a poll by the numbers of its options; without any the vote is taken back.
+///
+/// The vote must be one the poll accepts, or this fails: Telegram never delivers an answer to a closed or
+/// an anonymous poll, so a test that votes in one would prove nothing. An anonymous administrator votes as
+/// the chat.
+pub fn UserActor.vote(a: UserActor, poll_id: str, options: [i64], trigger: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try vote_update(mut e, a, poll_id, options) }?
+    deliver(a, update, trigger)?
+}
+priv fn vote_update(mut e: Environment, a: UserActor, poll_id: str, options: [i64]) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    refuse_bot(e, a, "vote in polls")?
+    let p = found(try e.world.poll_at(poll_id))?
+    let voter = if a.anonymous { e.world.chats[bound_chat(mut e, a)?].id } else { a.user_id }
+    if a.anonymous && e.world.polls[p].chat_id is .Some(home) && home != voter {
+        fail setup_gap("Poll $poll_id belongs to chat $home, so an administrator bound anonymously to chat $voter cannot vote in it as the chat")
+    }
+    if e.world.polls[p].is_closed { fail setup_gap("Poll $poll_id is closed and cannot be voted in") }
+    if e.world.polls[p].is_anonymous {
+        fail setup_gap("Poll $poll_id is anonymous, so Telegram never delivers a poll_answer for it; use `poll_update()` to trigger the aggregate `poll` update")
+    }
+    check_vote(e.world.polls[p], options, voter)?
+    if options.len() > 0 { e.world.polls[p].votes.insert(voter, options.to_vec()) } else { let _ = e.world.polls[p].votes.shift_remove(voter) }
+    let answer = aiogram.types.PollAnswer { poll_id: poll_id.clone(), option_ids: options.to_vec(), option_persistent_ids: ["$o" for o in options] }
+    if a.anonymous { answer.voter_chat = kept(e.world.chats[bound_chat(mut e, a)?].as_chat()) } else { answer.user = kept(acting_user(e, a)?.as_user()) }
+    new_update(mut e.world) { u => u.poll_answer = kept(answer.clone()) }
+}
+/// Refuses a vote Telegram wouldn't accept.
+priv fn check_vote(poll: PollState, options: [i64], voter: i64) fails { aiogram.Error } {
+    let unknown = ["$o" for o in options if o < 0 || o >= poll.options.len().to_i64()]
+    if unknown.len() > 0 { fail setup_gap("Poll ${poll.id} has options 0-${poll.options.len().to_i64() - 1}, so it has no option(s) ${listed(unknown)}") }
+    if options.len() > 1 && !poll.allows_multiple_answers { fail setup_gap("Poll ${poll.id} does not allow multiple answers, so a vote for ${options.len()} options cannot be cast") }
+    if poll.votes.get_view(voter) is .Some(previous) && !poll.allows_revoting && !same_numbers(previous.view_of(), options) {
+        fail setup_gap("Poll ${poll.id} does not allow revoting, so voter $voter cannot change their vote ${listed(["$o" for o in previous])} to ${listed(["$o" for o in options])}")
+    }
+}
+priv fn same_numbers(a: [i64], b: [i64]) -> bool {
+    let x = a.to_vec()
+    let y = b.to_vec()
+    x.sort()
+    y.sort()
+    x == y
+}
+/// Feeds the state of a poll as the bot is told about an anonymous one: counts without names.
+pub fn UserActor.poll_update(a: UserActor, poll_id: str, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try counted_update(mut e, a, poll_id) }?
+    deliver(a, update, options)?
+}
+priv fn counted_update(mut e: Environment, a: UserActor, poll_id: str) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    let poll = e.world.polls[found(try e.world.poll_at(poll_id))?].as_poll()
+    new_update(mut e.world) { u => u.poll = kept(poll.clone()) }
+}
+
+// -- reactions
+
+/// What an actor reacts with.
+pub enum Reaction {
+    /// Takes the reaction back.
+    Nothing,
+    Emoji(str),
+    /// Any reactions, several of them or custom ones.
+    Types(Vec<aiogram.types.ReactionTypeUnion>),
+}
+/// Reacts to a stored message: `env.user(alice).in_(team).react(message_id, .Emoji("👍"))?`.
+///
+/// An anonymous administrator reacts as the chat.
+pub fn UserActor.react(a: UserActor, message_id: i64, reaction: Reaction, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try reaction_update(mut e, a, message_id, reaction) }?
+    deliver(a, update, options)?
+}
+priv fn reaction_update(mut e: Environment, a: UserActor, message_id: i64, reaction: Reaction) -> aiogram.types.Update fails { aiogram.Error } {
+    let c = start(mut e, a)?
+    let _ = own_message(mut e, a, message_id)?
+    let reactor = if a.anonymous { e.world.chats[c].id } else { a.user_id }
+    let new: Vec<aiogram.types.ReactionTypeUnion> = match reaction {
+        .Nothing => [], .Emoji(emoji) => [.Emoji(aiogram.types.ReactionTypeEmoji { emoji: emoji.clone() })], .Types(all) => all.clone(),
+    }
+    let old = e.world.chats[c].reactions_for(message_id).get_cloned(reactor) ?? []
+    e.world.chats[c].set_reaction(message_id, reactor, new)
+    let event = aiogram.types.MessageReactionUpdated { chat: e.world.chats[c].as_chat(), message_id, date: e.world.next_date(), old_reaction: move old, new_reaction: move new }
+    if a.anonymous { event.actor_chat = kept(e.world.chats[c].as_chat()) } else { event.user = kept(acting_user(e, a)?.as_user()) }
+    new_update(mut e.world) { u => u.message_reaction = kept(event.clone()) }
+}
+/// Feeds the number of reactions a message has, as the bot is told about an anonymous audience.
+pub fn UserActor.reaction_count(a: UserActor, message_id: i64, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try reaction_count_update(mut e, a, message_id) }?
+    deliver(a, update, options)?
+}
+priv fn reaction_count_update(mut e: Environment, a: UserActor, message_id: i64) -> aiogram.types.Update fails { aiogram.Error } {
+    let c = start(mut e, a)?
+    let event = aiogram.types.MessageReactionCountUpdated { chat: e.world.chats[c].as_chat(), message_id, date: e.world.next_date(), reactions: e.world.chats[c].reaction_counts(message_id) }
+    new_update(mut e.world) { u => u.message_reaction_count = kept(event.clone()) }
+}
