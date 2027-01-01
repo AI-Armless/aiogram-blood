@@ -100,6 +100,8 @@ pub struct Context {
     pub data: Map<str, std.json.Value> = Map.new(),
     /// Whether the update came from polling, and whether it asked polling to stop.
     pub polling: PollingStop = .NotPolling,
+    /// The answer [[utils.callback_answer.CallbackAnswerMiddleware]] is going to send.
+    pub callback_answer: Option<utils.callback_answer.CallbackAnswer> = .None,
 }
 
 /// What [[Context.stop_polling]] did.
@@ -111,6 +113,16 @@ pub enum PollingStop { NotPolling, Running, Requested }
 pub fn Context.stop_polling(mut c: Context) fails { Error } {
     if c.polling is .NotPolling { fail .Misuse { message: "Polling is not started" } }
     c.polling = .Requested
+}
+
+/// Changes the answer that [[utils.callback_answer.CallbackAnswerMiddleware]] sends, as
+/// `ctx.edit_callback_answer() { mut a => a.set_text(.Some("Saved"))? }?`. Fails with `.Misuse` when
+/// there is no such middleware around, or the query is answered already.
+pub fn Context.edit_callback_answer(mut c: Context, change: (mut utils.callback_answer.CallbackAnswer) -> () from { change } fails E) fails { Error, E } {
+    let taken = std.mem.take(mut c.callback_answer)
+    let .Some(answer) = taken else { fail Error.Misuse { message: "There is no CallbackAnswerMiddleware around this handler" } }
+    defer c.callback_answer = .Some(answer.clone())
+    change(mut answer)?
 }
 
 /// Reads `data[key]`, `.None` when it is missing or isn't a `T`.

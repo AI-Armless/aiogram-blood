@@ -1,0 +1,124 @@
+/// Answers callback queries by itself, so that buttons stop spinning (`aiogram.utils.callback_answer`).
+///
+/// ```blood
+/// fn routes(mut dp: aiogram.Router) {
+///     dp.callback_query.middleware("answer")
+///     dp.callback_query.register("buy")
+/// }
+/// fn around(name: str, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome fails { aiogram.Error } {
+///     aiogram.utils.callback_answer.CallbackAnswerMiddleware { text: .Some("Done") }.run(mut ctx, next)?
+/// }
+/// ```
+/// A handler changes its answer with [[aiogram.Context.edit_callback_answer]], and its flag
+/// `callback_answer` can hold the same settings.
+namespace aiogram.utils.callback_answer
+
+/// The answer of one callback query. It can be changed until it is sent.
+@derive(Eq)
+pub struct CallbackAnswer {
+    priv answered: bool,
+    priv disabled: bool,
+    priv text: Option<str>,
+    priv show_alert: Option<bool>,
+    priv url: Option<str>,
+    priv cache_time: Option<i64>,
+}
+
+/// `answered` says that the query has been answered already.
+pub fn CallbackAnswer.new(
+    answered: bool, disabled: bool = false, text: Option<str> = .None, show_alert: Option<bool> = .None, url: Option<str> = .None,
+    cache_time: Option<i64> = .None,
+) -> CallbackAnswer {
+    CallbackAnswer { answered, disabled, text: text.clone(), show_alert, url: url.clone(), cache_time }
+}
+pub fn CallbackAnswer.answered(a: CallbackAnswer) -> bool { a.answered }
+pub fn CallbackAnswer.disabled(a: CallbackAnswer) -> bool { a.disabled }
+pub fn CallbackAnswer.text(a: CallbackAnswer) -> Option<str> { a.text.clone() }
+pub fn CallbackAnswer.show_alert(a: CallbackAnswer) -> Option<bool> { a.show_alert }
+pub fn CallbackAnswer.url(a: CallbackAnswer) -> Option<str> { a.url.clone() }
+pub fn CallbackAnswer.cache_time(a: CallbackAnswer) -> Option<i64> { a.cache_time }
+
+priv fn still_open(a: CallbackAnswer, what: str) fails { aiogram.Error } {
+    if a.answered { fail .Misuse { message: "Can't change $what after answer" } }
+}
+/// Don't answer.
+pub fn CallbackAnswer.disable(mut a: CallbackAnswer) fails { aiogram.Error } { a.set_disabled(true)? }
+pub fn CallbackAnswer.set_disabled(mut a: CallbackAnswer, value: bool) fails { aiogram.Error } {
+    still_open(a, "disabled state")?
+    a.disabled = value
+}
+pub fn CallbackAnswer.set_text(mut a: CallbackAnswer, value: Option<str>) fails { aiogram.Error } {
+    still_open(a, "text")?
+    a.text = value.clone()
+}
+pub fn CallbackAnswer.set_show_alert(mut a: CallbackAnswer, value: Option<bool>) fails { aiogram.Error } {
+    still_open(a, "show_alert")?
+    a.show_alert = value
+}
+pub fn CallbackAnswer.set_url(mut a: CallbackAnswer, value: Option<str>) fails { aiogram.Error } {
+    still_open(a, "url")?
+    a.url = value.clone()
+}
+pub fn CallbackAnswer.set_cache_time(mut a: CallbackAnswer, value: Option<i64>) fails { aiogram.Error } {
+    still_open(a, "cache_time")?
+    a.cache_time = value
+}
+
+/// Python's `str(answer)`: `CallbackAnswer(answered=False, disabled=False, text='test')`.
+pub fn CallbackAnswer.to_text(a: CallbackAnswer) -> str {
+    let parts: Vec<str> = ["answered=${python_bool(a.answered)}", "disabled=${python_bool(a.disabled)}"]
+    if a.text is .Some(t) { parts.push("text=${aiogram.utils.quoted(t)}") }
+    if a.show_alert is .Some(s) { parts.push("show_alert=${python_bool(s)}") }
+    if a.url is .Some(u) { parts.push("url=${aiogram.utils.quoted(u)}") }
+    if a.cache_time is .Some(c) { parts.push("cache_time=$c") }
+    "CallbackAnswer(${std.text.join(parts, ", ")})"
+}
+priv fn python_bool(b: bool) -> str { if b { "True" } else { "False" } }
+
+/// An inner middleware for callback queries; other events pass through it.
+@derive(Eq)
+pub struct CallbackAnswerMiddleware {
+    /// Answer before the handler runs instead of after it.
+    pub pre: bool = false,
+    pub text: Option<str> = .None,
+    pub show_alert: Option<bool> = .None,
+    pub url: Option<str> = .None,
+    pub cache_time: Option<i64> = .None,
+}
+
+/// Runs `next` and answers the query, before or after it. After a failure of `next` too, and a
+/// failure to answer takes the place of its result.
+pub fn CallbackAnswerMiddleware.run(m: CallbackAnswerMiddleware, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome
+    needs { aiogram.client.Session, std.sys.Clock, std.Log } fails { aiogram.Error }
+{
+    if ctx.event_type != "callback_query" { return next(mut ctx) }
+    let first = m.construct_callback_answer(ctx.flag("callback_answer"))
+    if first.answered && !first.disabled { answer(ctx, first)? }
+    // Another one of these may run around this one.
+    let outer = std.mem.replace(mut ctx.callback_answer, .Some(move first))
+    let result = next(mut ctx)
+    let last = std.mem.replace(mut ctx.callback_answer, move outer)
+    if last is .Some(a) && !a.disabled && !a.answered { answer(ctx, a)? }
+    move result
+}
+
+/// The settings of the middleware with those of the handler's flag over them.
+pub fn CallbackAnswerMiddleware.construct_callback_answer(m: CallbackAnswerMiddleware, flag: Option<std.json.Value>) -> CallbackAnswer {
+    let a = CallbackAnswer.new(m.pre, false, m.text, m.show_alert, m.url, m.cache_time)
+    let .Some(f) = flag else { return move a }
+    if f.get_view("pre") is .Some(v) { a.answered = v.as_bool() == .Some(true) }
+    if f.get_view("disabled") is .Some(v) { a.disabled = v.as_bool() == .Some(true) }
+    if f.get_view("text") is .Some(v) { a.text = v.as_str() }
+    if f.get_view("show_alert") is .Some(v) { a.show_alert = v.as_bool() }
+    if f.get_view("url") is .Some(v) { a.url = v.as_str() }
+    if f.get_view("cache_time") is .Some(v) { a.cache_time = v.as_i64() }
+    move a
+}
+
+priv fn answer(ctx: aiogram.Context, a: CallbackAnswer) needs { aiogram.client.Session, std.sys.Clock, std.Log } fails { aiogram.Error } {
+    let query = ctx.callback_query()?
+    std.Log.log(.Info, aiogram.loggers.MIDDLEWARES, "Answer to callback query id=${query.id}")
+    let _ = aiogram.methods.AnswerCallbackQuery {
+        callback_query_id: query.id.clone(), text: a.text.clone(), show_alert: a.show_alert, url: a.url.clone(), cache_time: a.cache_time,
+    }.emit(ctx.bot)?
+}

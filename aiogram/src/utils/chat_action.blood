@@ -1,0 +1,111 @@
+/// Shows "typing..." and the like while something takes long (`aiogram.utils.chat_action`).
+///
+/// ```blood
+/// aiogram.utils.chat_action.ChatActionSender.upload_photo(.Id(chat_id)).run(ctx.bot) { draw()? }
+/// ```
+namespace aiogram.utils.chat_action
+
+priv const LOGGER: str = "aiogram.utils.chat_action"
+
+/// What to show and where. Telegram shows an action for five seconds or until the next message, so it
+/// is sent again every `interval`.
+pub struct ChatActionSender {
+    pub chat_id: aiogram.types.ChatIdUnion,
+    pub action: str = "typing",
+    /// For supergroups only.
+    pub message_thread_id: Option<i64> = .None,
+    pub business_connection_id: Option<str> = .None,
+    pub interval: std.time.Duration = std.time.seconds(5),
+    /// Wait before the first one, to show nothing for what turns out to be quick.
+    pub initial_sleep: std.time.Duration = std.time.seconds(0),
+}
+
+priv fn of_action(move chat_id: aiogram.types.ChatIdUnion, action: str) -> ChatActionSender { ChatActionSender { chat_id: move chat_id, action: action.clone() } }
+pub fn ChatActionSender.typing(move chat_id: aiogram.types.ChatIdUnion) -> ChatActionSender { of_action(move chat_id, "typing") }
+pub fn ChatActionSender.upload_photo(move chat_id: aiogram.types.ChatIdUnion) -> ChatActionSender { of_action(move chat_id, "upload_photo") }
+pub fn ChatActionSender.record_video(move chat_id: aiogram.types.ChatIdUnion) -> ChatActionSender { of_action(move chat_id, "record_video") }
+pub fn ChatActionSender.upload_video(move chat_id: aiogram.types.ChatIdUnion) -> ChatActionSender { of_action(move chat_id, "upload_video") }
+pub fn ChatActionSender.record_voice(move chat_id: aiogram.types.ChatIdUnion) -> ChatActionSender { of_action(move chat_id, "record_voice") }
+pub fn ChatActionSender.upload_voice(move chat_id: aiogram.types.ChatIdUnion) -> ChatActionSender { of_action(move chat_id, "upload_voice") }
+pub fn ChatActionSender.upload_document(move chat_id: aiogram.types.ChatIdUnion) -> ChatActionSender { of_action(move chat_id, "upload_document") }
+pub fn ChatActionSender.choose_sticker(move chat_id: aiogram.types.ChatIdUnion) -> ChatActionSender { of_action(move chat_id, "choose_sticker") }
+pub fn ChatActionSender.find_location(move chat_id: aiogram.types.ChatIdUnion) -> ChatActionSender { of_action(move chat_id, "find_location") }
+pub fn ChatActionSender.record_video_note(move chat_id: aiogram.types.ChatIdUnion) -> ChatActionSender { of_action(move chat_id, "record_video_note") }
+pub fn ChatActionSender.upload_video_note(move chat_id: aiogram.types.ChatIdUnion) -> ChatActionSender { of_action(move chat_id, "upload_video_note") }
+
+/// Runs `body` while another task sends the action, and stops it as soon as `body` is done. When
+/// sending fails the action just disappears; `body` doesn't notice.
+pub fn ChatActionSender.run<R>(s: ChatActionSender, bot: aiogram.Bot, body: () -> R from { body } fails E) -> R
+    needs { aiogram.client.Session, std.sys.Clock, std.Log, std.tasks.Tasks } fails E
+{
+    let closing = std.sync.WaitFlag.new()
+    scope {
+        let sender = fork { s.keep_sending(bot, closing) }
+        defer {
+            closing.notify_all()
+            std.tasks.Task.join_ok(move sender)
+        }
+        body()?
+    }
+}
+
+priv fn chat_text(chat_id: aiogram.types.ChatIdUnion) -> str { match chat_id { .Id(n) => "$n", .Username(u) => u.clone() } }
+
+priv fn ChatActionSender.keep_sending(s: ChatActionSender, bot: aiogram.Bot, closing: std.sync.WaitFlag)
+    needs { aiogram.client.Session, std.sys.Clock, std.Log, std.tasks.Tasks }
+{
+    let what = "chat action ${aiogram.utils.quoted(s.action)}"
+    let place = "chat_id=${chat_text(s.chat_id)}"
+    std.Log.log(.Debug, LOGGER, "Started $what sender in $place via bot id=${bot.id()}")
+    defer std.Log.log(.Debug, LOGGER, "Finished $what sender in $place via bot id=${bot.id()}")
+    let count: u64 = 0
+    pause(closing, s.initial_sleep)
+    while !closing.is_set() && (try std.tasks.sleep(std.time.nanos(0))).is_ok() {
+        let timer = std.time.Timer.start()
+        std.Log.log(.Debug, LOGGER, "Sent $what to $place via bot ${bot.id()} (already sent actions $count)")
+        let request = aiogram.methods.SendChatAction {
+            chat_id: s.chat_id.clone(), action: s.action.clone(), message_thread_id: s.message_thread_id, business_connection_id: s.business_connection_id.clone(),
+        }
+        let _ = bot.send_chat_action(move request) catch {
+            e => {
+                std.Log.log(.Error, LOGGER, "Can't send $what to $place: ${e.to_text()}")
+                return
+            }
+        }
+        count += 1
+        pause(closing, std.time.Duration { ns: s.interval.ns - timer.elapsed_ns().to_i64() })
+    }
+}
+priv fn pause(closing: std.sync.WaitFlag, d: std.time.Duration) { if d.ns > 0 { let _ = closing.wait_cancel(.Some(d.ns.to_u64())) } }
+
+/// A middleware for messages: shows the action of the handler's flag `chat_action`, or "typing", while
+/// the handler runs. The flag is the action, or an object with `action`, `interval` and
+/// `initial_sleep` in seconds. Other events pass through it. Use it as an inner middleware: an outer
+/// one doesn't know the handler.
+pub fn chat_action_middleware(mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome
+    needs { aiogram.client.Session, std.sys.Clock, std.Log, std.tasks.Tasks }
+{
+    let found = sender_for(ctx)
+    let .Some(sender) = found else { return next(mut ctx) }
+    let bot = ctx.bot.clone()
+    sender.run(bot) { next(mut ctx) }
+}
+
+/// What the middleware shows for this message; `.None` for other events.
+pub fn sender_for(ctx: aiogram.Context) -> Option<ChatActionSender> {
+    let message = ctx.message() catch { _ => return .None }
+    let s = ChatActionSender {
+        chat_id: .Id(message.chat.id),
+        message_thread_id: if message.is_topic_message == .Some(true) { message.message_thread_id } else { .None },
+        business_connection_id: message.business_connection_id.clone(),
+    }
+    let flag = ctx.flag("chat_action") ?? .Null
+    if flag is .Str(action) && action.len() > 0 { s.action = action.clone() }
+    if flag is .Object { .. } {
+        if flag.get_view("action") is .Some(v) && v.as_str() is .Some(action) && action.len() > 0 { s.action = action.clone() }
+        if flag.get_view("interval") is .Some(v) && v.as_f64() is .Some(n) && n != 0.0 { s.interval = seconds(n) }
+        if flag.get_view("initial_sleep") is .Some(v) && v.as_f64() is .Some(n) && n != 0.0 { s.initial_sleep = seconds(n) }
+    }
+    .Some(move s)
+}
+priv fn seconds(n: f64) -> std.time.Duration { std.time.Duration { ns: (n * 1e9).to_i64() } }
