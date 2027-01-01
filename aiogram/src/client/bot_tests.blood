@@ -40,3 +40,16 @@ test "api errors keep their Python class and text" {
         assert r is .Err(.Api(e)) && e.message == "Flood control exceeded on method 'SendMessage' in chat 1. Retry in 3 seconds.\nOriginal description: Too Many Requests: retry after 3"
     }
 }
+
+// The only shortcut tools/diff_shortcuts.py can't reach: it takes nothing but an upload.
+test "Chat.set_photo uploads the file" {
+    provide { std.sys.Clock.Fixed } {
+        let bot = aiogram.Bot.new("42:TEST")?
+        let chat = aiogram.types.Chat { id: -5, r#type: "group" }
+        let r = bot.build_request(chat.set_photo(.Buffered(aiogram.types.BufferedInputFile { data: [1, 2], filename: "p.png" })))?
+        assert r.method == "setChatPhoto"
+        let shown = [ "${f.0}=${aiogram.client.form_value(f.1)}" for f in r.fields ]
+        assert std.text.join(shown, "|") == "chat_id=-5|photo=attach://file0"
+        assert r.files.len() == 1 && r.files[0].name == "file0" && r.files[0].file.filename() == .Some("p.png")
+    }
+}
