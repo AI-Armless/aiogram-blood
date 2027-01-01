@@ -36,25 +36,26 @@ pub fn open_button(text: str, move web_app: aiogram.types.WebAppInfo) -> aiogram
     aiogram.types.InlineKeyboardMarkup { inline_keyboard: [[move button]] }
 }
 
-fn serve(bot: aiogram.Bot) needs {
-    aiogram.App, aiogram.webhook.Routes, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, std.Log, std.tasks.Tasks,
+fn serve() needs {
+    aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, crypto.Crypto, std.Log, std.tasks.Tasks,
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals,
-} fails { aiogram.Error, std.sys.IoError, http.RouteConflict } {
-    let dp = aiogram.Dispatcher.new()
-    // Workflow data: handlers and callbacks get it in their context.
-    dp.put("base_url", std.sys.Env.var("APP_BASE_URL") ?? "")
+} fails { aiogram.Error } {
+    let bot = bots.bot()?
     let handler = aiogram.webhook.RequestHandler.simple("/webhook", bot)
-    // A proxy in front of it does HTTPS, so there is no need for TLS here.
-    provide { tls.Disabled } { aiogram.webhook.serve_app(dp, [handler], addr: http.LOOPBACK, port: 8081)? }
+    let pages = std.sys.Env.var("APP_PAGES") ?? "examples/bots/src/web_app"
+    // A proxy in front of the server does HTTPS, so it needs no TLS of its own.
+    provide { App.Demo, routes.Routes.Demo(bot, pages), tls.Disabled } {
+        let dp = aiogram.Dispatcher.new()
+        // Workflow data: handlers and callbacks find it in their context.
+        dp.put("base_url", std.sys.Env.var("APP_BASE_URL") ?? "")
+        aiogram.webhook.serve_app(dp, [handler], addr: http.LOOPBACK, port: 8081)?
+    }
 }
 
-pub fn main() needs { std.sys.Env } fails { aiogram.Error, std.sys.IoError, http.RouteConflict } {
-    let bot = bots.bot()?
-    let pages = std.sys.Env.var("APP_PAGES") ?? "examples/bots/src/web_app"
+pub fn main() -> u8 needs { std.sys.Env } {
     provide {
         std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live,
-        // Checks signatures.
+        // Checks the signatures of what the page sends.
         crypto.awslc.Sys, crypto.awslc.Live,
-        App.Demo, routes.Routes.Demo(bot, pages),
-    } { serve(bot)? }
+    } { bots.exit_code(try serve()) }
 }

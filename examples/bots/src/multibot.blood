@@ -59,26 +59,25 @@ fn add_bot(ctx: aiogram.Context, base_url: str) -> aiogram.Outcome needs { aiogr
     .Done
 }
 
-fn serve(bot: aiogram.Bot) needs {
+fn serve() needs {
     aiogram.App, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, std.Log, std.tasks.Tasks,
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals,
-} fails { aiogram.Error, std.sys.IoError, http.RouteConflict } {
+} fails { aiogram.Error } {
+    let bot = bots.bot()?
+    let base_url = std.sys.Env.var("BASE_URL") ?? "https://example.com"
     let handlers = [
         aiogram.webhook.RequestHandler.simple(MAIN_BOT_PATH, bot),
         // Makes a bot with these options from the token in the path.
         aiogram.webhook.RequestHandler.token_based(OTHER_BOTS_PATH, bots.bot_options())?,
     ]
-    aiogram.webhook.serve(aiogram.Dispatcher.new(), handlers, addr: WEB_SERVER_HOST, port: WEB_SERVER_PORT)?
+    provide { App.Multibot(bot.id(), base_url) } {
+        aiogram.webhook.serve(aiogram.Dispatcher.new(), handlers, addr: WEB_SERVER_HOST, port: WEB_SERVER_PORT)?
+    }
 }
 
-pub fn main() needs { std.sys.Env } fails { aiogram.Error, std.sys.IoError, http.RouteConflict } {
-    let bot = bots.bot()?
-    let base_url = std.sys.Env.var("BASE_URL") ?? "https://example.com"
-    provide {
-        std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live,
-        bots.form.App.Form,
-    } {
-        // The state of every bot is in one storage: its keys have the id of the bot.
-        provide { App.Multibot(bot.id(), base_url) } { serve(bot)? }
+pub fn main() -> u8 needs { std.sys.Env } {
+    // All bots keep their states in one storage: its keys contain the id of the bot.
+    provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live, bots.form.App.Form } {
+        bots.exit_code(try serve())
     }
 }

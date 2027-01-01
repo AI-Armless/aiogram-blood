@@ -1,7 +1,7 @@
 /// A web server that Telegram sends updates to (`aiogram.webhook.aiohttp_server`).
 ///
 /// ```blood
-/// pub fn main() fails { aiogram.Error, std.sys.IoError, http.RouteConflict } {
+/// pub fn main() fails { aiogram.Error } {
 ///     provide { std.sys.Host, std.tasks.PoolTasks, aiogram.client.Session.Http, aiogram.fsm.Storage.Memory,
 ///               aiogram.fsm.EventIsolation.Disabled, App.Mine } {
 ///         let dp = aiogram.Dispatcher.new()
@@ -148,10 +148,13 @@ priv fn push_part(mut out: std.bytes.Bytes, boundary: str, content_type: str, na
     out.push_bytes(content)
     out.push_str("\r\n")
 }
+priv fn read_path(path: str) -> Vec<u8> needs { std.sys.Fs } fails { aiogram.Error } {
+    std.sys.Fs.read(path) catch { e => fail .File { path: path.clone(), message: "$e" } }
+}
 priv fn read_file(file: aiogram.types.InputFile) -> Vec<u8> needs { aiogram.client.Session, std.sys.Fs } fails { aiogram.Error } {
     match file {
         .Buffered(b) => b.data.clone(),
-        .Fs(f) => std.sys.Fs.read(f.path) catch { e => fail .File { path: f.path.clone(), message: "$e" } },
+        .Fs(f) => read_path(f.path)?,
         .Url(u) => {
             let all: Vec<u8> = []
             aiogram.client.Session.stream(u.url, u.headers, std.time.seconds(u.timeout.to_i64()), u.chunk_size, { chunk =>
@@ -278,13 +281,13 @@ pub struct ServeOptions {
 /// The biggest response: a file of 50 MB, the most that bots may send, and what goes around it.
 priv const MAX_RESPONSE: u64 = 52_500_000
 
-/// Serves until a signal comes. The startup callbacks run before it and the shutdown callbacks after it
+/// Serves until a signal comes. Fails with an `OSError` when the port is taken. The startup callbacks run before it and the shutdown callbacks after it
 /// (`setup_application` and `web.run_app`).
 pub fn serve(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: ServeOptions = ServeOptions {})
     needs {
         aiogram.App, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, std.Log, std.tasks.Tasks,
         std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Random,
-    } fails { aiogram.Error, std.sys.IoError, http.RouteConflict }
+    } fails { aiogram.Error }
 {
     serve_with(dp, handlers, options, { _ => () })?
 }
@@ -294,6 +297,10 @@ pub struct Certificate {
     /// The certificate of the server, then those between it and the authority that signed it.
     pub chain: Vec<u8>,
     pub private_key: Vec<u8>,
+}
+/// Reads the two files (`context.load_cert_chain`).
+pub fn Certificate.load(chain_path: str, key_path: str) -> Certificate needs { std.sys.Fs } fails { aiogram.Error } {
+    Certificate { chain: read_path(chain_path)?, private_key: read_path(key_path)? }
 }
 
 /// [[serve]] together with your own pages, a layer of [[Routes]], and over HTTPS when there is a `certificate`
@@ -305,7 +312,7 @@ pub fn serve_app(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: Se
     needs {
         aiogram.App, Routes, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, std.Log, std.tasks.Tasks, tls.Tls,
         std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Random,
-    } fails { aiogram.Error, std.sys.IoError, http.RouteConflict }
+    } fails { aiogram.Error }
 {
     serve_over(dp, handlers, options, certificate, { _ => () })?
 }
@@ -321,7 +328,7 @@ pub fn serve_with(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: S
     needs {
         aiogram.App, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, std.Log, std.tasks.Tasks,
         std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Random,
-    } fails { aiogram.Error, std.sys.IoError, http.RouteConflict }
+    } fails { aiogram.Error }
 {
     provide { tls.Disabled, Routes.None } { serve_over(dp, handlers, options, .None, on_ready)? }
 }
@@ -330,20 +337,20 @@ priv fn serve_over(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: 
     needs {
         aiogram.App, Routes, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, std.Log, std.tasks.Tasks, tls.Tls,
         std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Random,
-    } fails { aiogram.Error, std.sys.IoError, http.RouteConflict }
+    } fails { aiogram.Error }
 {
     // A bad certificate is reported before anything starts.
     if certificate is .Some(c) { tls.Tls.close_server(open_tls(c)?) }
     let bots: Vec<aiogram.Bot> = options.bots.clone()
     for h in handlers { if h.bots is .One { bot, .. } { bots.push(bot.clone()) } }
     let watched: Vec<std.sys.Signal> = if options.handle_signals { [.Int, .Term] } else { [] }
-    let signals = std.sys.Signals.open(watched)?
-    defer std.sys.Signals.close(move signals)?
+    let signals = std.sys.Signals.open(watched) catch { e => fail os_error(e) }
+    defer close_signals(move signals)
     let pool = http.WorkerPool.new(http.WorkerConfig {
         offload: http.OffloadOptions { max_in_flight: options.workers }, workers: options.workers, max_response_bytes: MAX_RESPONSE,
     }) catch { e => fail aiogram.Error.Misuse { message: "Only ${e.limit} workers are possible here, not ${e.requested}" } }
     defer pool.release()
-    let (server, control) = http.BoundServer.bind(http.ServerConfig { addr: options.addr, port: options.port, config: options.config })?
+    let (server, control) = http.BoundServer.bind(http.ServerConfig { addr: options.addr, port: options.port, config: options.config }) catch { e => fail os_error(e) }
     defer control.release()
     dp.emit_startup(bots, options.data) catch { e => {
         server.close()
@@ -351,7 +358,7 @@ priv fn serve_over(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: 
     } }
     let queue = std.sync.Shared.new(aiogram.WebhookQueue.new())
     defer release_queue(move queue)
-    let served: Result<(), ServeProblem> = scope {
+    let served: Result<(), aiogram.Error> = scope {
         let handling = fork { queue.with { q => dp.handle_webhook_queue(q, options.tasks_shutdown_timeout) } }
         let waiting = fork {
             provide { Updates.Queue(queue.share(), options.timeout), WorkerHandler.Webhook(handlers.to_vec()), WorkerHandler.WithRoutes, http.SseHub.None } { pool.run() }
@@ -366,7 +373,7 @@ priv fn serve_over(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: 
         queue.with { q => q.close() }
         pool.close()
         std.tasks.Task.join_ok(move waiting)
-        let ending: Result<(), ServeProblem> = .Ok(())
+        let ending: Result<(), aiogram.Error> = .Ok(())
         if options.tasks_shutdown_timeout is .Some(_) {
             std.tasks.Task.join_ok(move handling)
             ending = finish(dp, bots, options.data)
@@ -378,41 +385,41 @@ priv fn serve_over(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: 
         }
         if ending is .Err(_) { move ending } else { move result }
     }
-    match move served {
-        .Ok(_) => {},
-        .Err(.Io(e)) => { fail e },
-        .Err(.Route(e)) => { fail e },
-        .Err(.Callback(e)) => { fail e },
-    }
+    served?
 }
-priv enum ServeProblem { Io(std.sys.IoError), Route(http.RouteConflict), Callback(aiogram.Error) }
+/// As `OSError`, which Python fails with when the port is taken and the like.
+priv fn os_error(e: std.sys.IoError) -> aiogram.Error { .Raised { class: "OSError", message: "$e" } }
+priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals, std.Log } {
+    std.sys.Signals.close(move w) catch { e => std.Log.log(.Warn, aiogram.loggers.WEBHOOK, "Can't stop watching signals: $e") }
+}
 
-priv fn finish(dp: aiogram.Dispatcher, bots: [aiogram.Bot], data: Map<str, std.json.Value>) -> Result<(), ServeProblem>
+priv fn finish(dp: aiogram.Dispatcher, bots: [aiogram.Bot], data: Map<str, std.json.Value>) -> Result<(), aiogram.Error>
     needs { aiogram.App, aiogram.fsm.Storage, aiogram.fsm.EventIsolation }
 {
-    try { dp.emit_shutdown(bots, data)?; .Ok(()) } catch { e => .Err(.Callback(e)) }
+    try { dp.emit_shutdown(bots, data)?; .Ok(()) } catch { e => .Err(e) }
 }
-priv fn run_server(move server: http.BoundServer, certificate: Option<Certificate>, signals: std.sys.SignalWatcher, handle_signals: bool) -> Result<(), ServeProblem>
+priv fn run_server(move server: http.BoundServer, certificate: Option<Certificate>, signals: std.sys.SignalWatcher, handle_signals: bool) -> Result<(), aiogram.Error>
     needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, tls.Tls }
 {
     if certificate is .Some(c) {
         let secure = open_tls(c) catch { e => {
             server.close()
-            return .Err(.Callback(e))
+            return .Err(e)
         } }
         return try {
             if handle_signals { server.run_tls_on_signals(move secure, signals)? } else { server.run_tls(move secure)? }
             .Ok(())
         } catch {
-            std.sys.IoError { path, kind } => .Err(.Io(std.sys.IoError { path, kind })),
-            e => .Err(.Route(e)),
+            std.sys.IoError { path, kind } => .Err(os_error(std.sys.IoError { path, kind })),
+            e => .Err(route_error(e)),
         }
     }
     try {
         if handle_signals { server.run_on_signals(signals)? } else { server.run()? }
         .Ok(())
     } catch {
-        std.sys.IoError { path, kind } => .Err(.Io(std.sys.IoError { path, kind })),
-        e => .Err(.Route(e)),
+        std.sys.IoError { path, kind } => .Err(os_error(std.sys.IoError { path, kind })),
+        e => .Err(route_error(e)),
     }
 }
+priv fn route_error(e: http.RouteConflict) -> aiogram.Error { .Raised { class: "RuntimeError", message: "The routes of the server clash: $e" } }

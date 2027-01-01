@@ -147,12 +147,9 @@ fn summarize(ctx: aiogram.Context) needs { aiogram.client.Session, aiogram.fsm.S
 }
 
 pub fn main() -> u8 needs { std.sys.Env } {
-    // There should be only one registry of scenes in a program.
-    let scenes = aiogram.fsm.SceneRegistry.new([quiz_scene()]) catch { e => {
-        provide { std.sys.Host } { std.sys.Stdio.eprintln("$e") }
-        return 1
-    } }
     provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live } {
+        // There should be only one registry of scenes in a program.
+        let scenes = aiogram.fsm.SceneRegistry.new([quiz_scene()]) catch { e => return bots.exit_code(.Err(e)) }
         // `EventIsolation.Simple` handles the messages of a user one after another: fast answers don't get mixed up.
         provide { aiogram.fsm.EventIsolation.Simple, App.Quiz, aiogram.App.Scenes(scenes) } { bots.poll(.None) }
     }
