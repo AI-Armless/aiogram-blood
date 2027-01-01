@@ -5,6 +5,7 @@
 /// in `BotTestEnvironment.handle_call`.
 namespace aiogram.testing
 
+@derive(Copy)
 pub struct EnvironmentOptions {
     /// Refuses the bot's own calls that its standing in a chat doesn't allow, as Telegram does:
     /// pinning without `can_pin_messages`, sending what the chat's permissions forbid. Turned off,
@@ -162,7 +163,7 @@ pub fn Environment.due_events(e: Environment) -> [DueEvent] { e.due.view_of() }
 /// told about the clock stops, so the update can be dispatched at that moment; call again with the
 /// same `target` until there is no update left. If a handler fails in between, the later events stay
 /// due. Time never goes backwards: a `target` in the past leaves the clock where it is.
-pub fn Environment.advance_to(mut e: Environment, target: std.time.Timestamp) -> Option<aiogram.types.Update> fails { WorldLookupError, ApiRejection } {
+pub fn Environment.advance_to(mut e: Environment, target: std.time.Timestamp) -> Option<aiogram.types.Update> fails { WorldLookupError } {
     while e.due.len() > 0 && e.due[0].moment <= target {
         let event = e.due[0].clone()
         drop_at(mut e.due, 0)

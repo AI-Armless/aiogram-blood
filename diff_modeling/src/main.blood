@@ -52,8 +52,11 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
         let log: Vec<std.json.Value> = []
         let b = aiogram.testing.Blueprint.new()
         for s in life.declare { log.push(declare(mut b, s)) }
-        let world = b.build_at(std.time.Timestamp { ns: life.start }) catch { _ => return }
-        let bot = aiogram.Bot.new(b.token, aiogram.BotOptions { default: life.defaults() }) catch { _ => return }
+        let world = b.build_at(std.time.Timestamp { ns: life.start }) catch {
+            aiogram.testing.WorldLookupError { message } => { std.sys.Stdio.write_out("${std.json.encode("!build $message")}\n")?; continue },
+            aiogram.testing.ApiRejection { description, .. } => { std.sys.Stdio.write_out("${std.json.encode("!build $description")}\n")?; continue },
+        }
+        let bot = aiogram.Bot.new(b.token, aiogram.BotOptions { default: life.defaults() }) catch { e => { std.sys.Stdio.write_out("${std.json.encode("!bot $e")}\n")?; continue } }
         provide {
             std.sys.Clock.Fixed, aiogram.testing.Env.Of(aiogram.testing.Environment.new(move world, life.options())),
             aiogram.testing.Conditions.None, aiogram.testing.Session.Fake,

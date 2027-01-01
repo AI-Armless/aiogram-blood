@@ -1,0 +1,157 @@
+/// Polls with their schedules, and reactions.
+namespace aiogram.testing
+
+priv fn poll_to(chat: i64) -> aiogram.methods.SendPoll { aiogram.methods.SendPoll { chat_id: .Id(chat), question: "Tabs or spaces?", options: [.Text("Tabs"), .Text("Spaces")], is_anonymous: .Some(false) } }
+/// Sends a poll and gives its message and the poll's id.
+priv fn send_poll(mut e: Environment, move method: aiogram.methods.SendPoll) -> (i64, str) fails { std.json.Bad, aiogram.Error } {
+    let sent: aiogram.types.Message = ask(mut e, move method)?
+    (sent.message_id, match aiogram.types.peek(sent.poll) { .Some(p) => p.id.clone(), .None => "" })
+}
+priv fn stop(chat: i64, message: i64) -> aiogram.methods.StopPoll { aiogram.methods.StopPoll { chat_id: .Id(chat), message_id: message } }
+priv fn poll_on(e: Environment, chat: i64, message: i64) -> aiogram.types.Poll fails { WorldLookupError, std.NotFound } {
+    let m = message_in(e, chat, message)?
+    match aiogram.types.peek(m.poll) { .Some(p) => p.to_owned(), .None => fail std.NotFound {} }
+}
+/// Casts a vote, as a user's click does.
+priv fn vote(mut e: Environment, poll: str, user: i64, options: [i64]) fails { WorldLookupError } {
+    let p = e.world.poll_at(poll)?
+    e.world.polls[p].votes.insert(user, options.to_vec())
+}
+
+test "a sent poll is the one in the world" {
+    let s = stage()?
+    let p = send_poll(mut s.e, poll_to(s.alice))?
+    let poll = poll_on(s.e, s.alice, p.0)?
+    assert poll.question == "Tabs or spaces?" && poll.options.len() == 2 && poll.options[0].text == "Tabs" && poll.options[1].text == "Spaces" && !poll.is_anonymous && s.e.world.poll(p.1)?.question == poll.question
+    // An anonymous one unless it says otherwise; a regular one may be voted in again, a quiz not.
+    let plain = send_poll(mut s.e, aiogram.methods.SendPoll { is_anonymous: .None, ..poll_to(s.alice) })?
+    assert poll_on(s.e, s.alice, plain.0)?.is_anonymous && poll_on(s.e, s.alice, plain.0)?.allows_revoting
+    let quiz = send_poll(mut s.e, aiogram.methods.SendPoll { r#type: .Some("quiz"), correct_option_id: .Some(1), ..poll_to(s.alice) })?
+    assert poll_on(s.e, s.alice, quiz.0)?.r#type == "quiz" && poll_on(s.e, s.alice, quiz.0)?.correct_option_id == .Some(1) && !poll_on(s.e, s.alice, quiz.0)?.allows_revoting
+    let several = send_poll(mut s.e, aiogram.methods.SendPoll { r#type: .Some("quiz"), allows_multiple_answers: .Some(true), correct_option_ids: .Some([0, 1]), ..poll_to(s.alice) })?
+    assert poll_on(s.e, s.alice, several.0)?.correct_option_ids == .Some([0, 1])
+}
+
+test "a poll that can't be is refused and not registered" {
+    let s = stage()?
+    assert refusal(mut s.e, aiogram.methods.SendPoll { r#type: .Some("quiz"), correct_option_id: .Some(5), ..poll_to(s.alice) })? == "QUIZ_ANSWER_RANGE([5], 2)"
+    assert refusal(mut s.e, aiogram.methods.SendPoll { r#type: .Some("quiz"), ..poll_to(s.alice) })? == "QUIZ_NEEDS_ANSWERS"
+    assert refusal(mut s.e, aiogram.methods.SendPoll { reply_parameters: replying(999), ..poll_to(s.alice) })? == "MESSAGE_TO_BE_REPLIED_NOT_FOUND"
+    assert s.e.world.polls.is_empty() && count(s.e, s.alice)? == 0
+}
+
+test "stopping a poll" {
+    let s = stage()?
+    let p = send_poll(mut s.e, aiogram.methods.SendPoll { reply_markup: markup("old"), ..poll_to(s.alice) })?
+    vote(mut s.e, p.1, s.alice, [1])?
+    let forward: aiogram.types.Message = ask(mut s.e, forwarding(s.alice, s.alice, p.0))?
+    // `stopPoll` names the original message, not a forward of it.
+    assert refusal(mut s.e, stop(s.alice, forward.message_id))? == "MESSAGE_WITH_POLL_TO_STOP_NOT_FOUND" && !s.e.world.poll(p.1)?.is_closed
+    let stopped: aiogram.types.Poll = ask(mut s.e, aiogram.methods.StopPoll { reply_markup: inline_markup("new"), ..stop(s.alice, p.0) })?
+    assert stopped.id == p.1 && stopped.is_closed && stopped.options[1].voter_count == 1 && stopped.total_voter_count == 1
+    // Every message that shows it shows it closed.
+    assert poll_on(s.e, s.alice, p.0)?.is_closed && poll_on(s.e, s.alice, forward.message_id)?.is_closed
+    assert message_in(s.e, s.alice, p.0)?.reply_markup == .Some(aiogram.types.Ref.new(keyboard("new")))
+    assert refusal(mut s.e, stop(s.alice, p.0))? == "POLL_CLOSED" && refusal(mut s.e, stop(s.alice, 999))? == "MESSAGE_TO_EDIT_NOT_FOUND"
+    assert refusal(mut s.e, stop(s.alice, say(mut s.e, s.alice, "hi")?))? == "NO_POLL"
+}
+
+test "a copied poll is a poll of its own" {
+    let s = stage()?
+    let p = send_poll(mut s.e, aiogram.methods.SendPoll { members_only: .Some(true), ..poll_to(s.team) })?
+    vote(mut s.e, p.1, s.alice, [0])?
+    let copied_id: aiogram.types.MessageId = ask(mut s.e, copying(s.team, s.bob, p.0))?
+    let copy = poll_on(s.e, s.bob, copied_id.message_id)?
+    assert copy.id != p.1 && copy.total_voter_count == 0 && copy.members_only
+    run(mut s.e, stop(s.bob, copied_id.message_id))?
+    assert !s.e.world.poll(p.1)?.is_closed && s.e.world.poll(copy.id)?.is_closed
+    // A user's poll becomes the bot's own when it is copied, and its to stop.
+    let theirs = posts(mut s.e, s.team, s.alice) { m => m.poll = .Some(aiogram.types.Ref.new(aiogram.types.Poll { id: "users", question: "?", options: [aiogram.types.PollOption { persistent_id: "0", text: "a", voter_count: 3 }, aiogram.types.PollOption { persistent_id: "1", text: "b", voter_count: 0 }], total_voter_count: 3, is_closed: false, is_anonymous: true, r#type: "regular", allows_multiple_answers: false, allows_revoting: true, members_only: false })) }?
+    assert refusal(mut s.e, stop(s.team, theirs))? != ""
+    let own: aiogram.types.MessageId = ask(mut s.e, copying(s.team, s.team, theirs))?
+    let stopped: aiogram.types.Poll = ask(mut s.e, stop(s.team, own.message_id))?
+    assert stopped.id != "users" && stopped.total_voter_count == 0
+}
+
+test "a poll closes when its time comes" {
+    let s = stage()?
+    let p = send_poll(mut s.e, aiogram.methods.SendPoll { open_period: .Some(60), ..poll_to(s.team) })?
+    assert poll_on(s.e, s.team, p.0)?.open_period == .Some(60)
+    let dated = send_poll(mut s.e, aiogram.methods.SendPoll { close_date: .Some(.In(std.time.seconds(120))), ..poll_to(s.team) })?
+    assert poll_on(s.e, s.team, dated.0)?.close_date == .Some(aiogram.types.DateTime { unix: BASE_DATE.unix + 120 })
+    let forward: aiogram.types.Message = ask(mut s.e, forwarding(s.team, s.team, p.0))?
+    assert s.e.due_events().len() == 2 && pass(mut s.e, 59)?.is_empty() && !s.e.world.poll(p.1)?.is_closed
+    let first = pass(mut s.e, 1)?
+    assert first.len() == 1 && (match first[0].get_view("poll") { .Some(closed) => match closed.get_view("id") { .Some(v) => v.as_str() == .Some(p.1.clone()), .None => false }, .None => false })
+    assert poll_on(s.e, s.team, p.0)?.is_closed && poll_on(s.e, s.team, forward.message_id)?.is_closed && !s.e.world.poll(dated.1)?.is_closed
+    assert refusal(mut s.e, stop(s.team, p.0))? == "POLL_CLOSED" && pass(mut s.e, 60)?.len() == 1 && s.e.world.poll(dated.1)?.is_closed
+    // One the bot stopped doesn't close again, and one whose message is gone closes unannounced.
+    let stopped = send_poll(mut s.e, aiogram.methods.SendPoll { open_period: .Some(30), ..poll_to(s.team) })?
+    let deleted = send_poll(mut s.e, aiogram.methods.SendPoll { open_period: .Some(30), ..poll_to(s.team) })?
+    run(mut s.e, stop(s.team, stopped.0))?
+    run(mut s.e, aiogram.methods.DeleteMessage { chat_id: .Id(s.team), message_id: deleted.0 })?
+    assert pass(mut s.e, 60)?.is_empty() && s.e.world.poll(deleted.1)?.is_closed
+}
+
+test "a schedule has its bounds" {
+    let s = stage()?
+    for period in [4i64, 2_628_001] { assert refusal(mut s.e, aiogram.methods.SendPoll { open_period: .Some(period), ..poll_to(s.team) })? != "" }
+    for ahead in [4i64, 2_628_001] { assert refusal(mut s.e, aiogram.methods.SendPoll { close_date: .Some(.Unix(BASE_DATE.unix + ahead)), ..poll_to(s.team) })? != "" }
+    assert refusal(mut s.e, aiogram.methods.SendPoll { open_period: .Some(60), close_date: .Some(.Unix(BASE_DATE.unix + 60)), ..poll_to(s.team) })? != "" && s.e.world.polls.is_empty() && s.e.due_events().is_empty()
+    // A clock between two seconds still takes the shortest.
+    s.e.world.move_clock(std.time.Timestamp { ns: s.e.world.now.ns + 900_000_000 })
+    assert refusal(mut s.e, aiogram.methods.SendPoll { close_date: .Some(.In(std.time.seconds(5))), ..poll_to(s.team) })? == ""
+}
+
+// -- reactions
+
+priv fn emoji(symbol: str) -> aiogram.types.ReactionTypeUnion { .Emoji(aiogram.types.ReactionTypeEmoji { emoji: symbol.clone() }) }
+priv fn react(chat: i64, message: i64, symbols: [str]) -> aiogram.methods.SetMessageReaction { aiogram.methods.SetMessageReaction { chat_id: .Id(chat), message_id: message, reaction: .Some([emoji(s) for s in symbols]) } }
+/// The reactions on a message, as `user:emoji` in the order of the users.
+priv fn reactions_on(e: Environment, chat: i64, message: i64) -> Vec<str> fails { WorldLookupError } {
+    let out: Vec<str> = []
+    for (user, all) in e.world.chat(chat)?.reactions_for(message).entries() { for r in all { if r is .Emoji(x) { out.push("$user:${x.emoji}") } } }
+    out.sort()
+    out
+}
+
+test "the bot reacts" {
+    let s = stage()?
+    let message = say(mut s.e, s.alice, "hi")?
+    let bot_id = s.e.world.bot_user.id
+    run(mut s.e, react(s.alice, message, ["👍"]))?
+    assert reactions_on(s.e, s.alice, message)? == ["$bot_id:👍"]
+    run(mut s.e, react(s.alice, message, ["❤"]))?
+    assert reactions_on(s.e, s.alice, message)? == ["$bot_id:❤"]
+    let c = s.e.world.chat_at(s.alice)?
+    s.e.world.chats[c].set_reaction(message, 999, [emoji("👍")])
+    s.e.world.chats[c].set_reaction(message, s.alice, [emoji("👍")])
+    let counts = s.e.world.chats[c].reaction_counts(message)
+    assert counts.len() == 2 && counts[0].total_count + counts[1].total_count == 3
+    run(mut s.e, aiogram.methods.SetMessageReaction { chat_id: .Id(s.alice), message_id: message })?
+    assert reactions_on(s.e, s.alice, message)?.len() == 2 && refusal(mut s.e, react(s.alice, 999, ["👍"]))? == "MESSAGE_TO_REACT_NOT_FOUND"
+}
+
+test "the bot removes the reactions of others" {
+    let s = stage()?
+    let first = say(mut s.e, s.alice, "one")?
+    let second = say(mut s.e, s.alice, "two")?
+    let c = s.e.world.chat_at(s.alice)?
+    for message in [first, second] { s.e.world.chats[c].set_reaction(message, s.alice, [emoji("👍")]) }
+    s.e.world.chats[c].set_reaction(first, 999, [emoji("❤")])
+    s.e.world.chats[c].set_reaction(first, s.team, [emoji("👍")])
+    // Without saying whose, nothing changes.
+    let one = aiogram.methods.DeleteMessageReaction { chat_id: .Id(s.alice), message_id: first }
+    run(mut s.e, one.clone())?
+    run(mut s.e, aiogram.methods.DeleteAllMessageReactions { chat_id: .Id(s.alice) })?
+    assert reactions_on(s.e, s.alice, first)?.len() == 3
+    run(mut s.e, aiogram.methods.DeleteMessageReaction { actor_chat_id: .Some(s.team), ..one.clone() })?
+    assert reactions_on(s.e, s.alice, first)?.len() == 2
+    run(mut s.e, aiogram.methods.DeleteMessageReaction { user_id: .Some(999), ..one.clone() })?
+    assert reactions_on(s.e, s.alice, first)? == ["${s.alice}:👍"]
+    // `deleteAllMessageReactions` is one user's across the chat.
+    s.e.world.chats[c].set_reaction(first, 999, [emoji("❤")])
+    run(mut s.e, aiogram.methods.DeleteAllMessageReactions { chat_id: .Id(s.alice), user_id: .Some(s.alice) })?
+    assert reactions_on(s.e, s.alice, first)? == ["999:❤"] && reactions_on(s.e, s.alice, second)?.is_empty()
+    assert refusal(mut s.e, aiogram.methods.DeleteMessageReaction { message_id: 999, user_id: .Some(s.alice), ..move one })? == "MESSAGE_TO_REACT_NOT_FOUND"
+}

@@ -1,0 +1,238 @@
+/// Forum topics: what a message in one looks like and what the forum methods do.
+namespace aiogram.testing
+
+priv fn topic(e: Environment, chat: i64, thread: Option<i64>) -> TopicState fails { WorldLookupError, std.NotFound } {
+    let c = e.world.chat(chat)?
+    c.topics.get(c.topic_at(thread)?)?
+}
+/// Closes a topic without a service message, as Python's tests set `is_closed`.
+priv fn shut(mut e: Environment, chat: i64, thread: Option<i64>, hidden: bool = false) fails { WorldLookupError } {
+    let c = e.world.chat_at(chat)?
+    let t = e.world.chats[c].topic_at(thread)?
+    if hidden { e.world.chats[c].topics[t].is_hidden = true } else { e.world.chats[c].topics[t].is_closed = true }
+}
+/// How every kind of send into a thread is refused; `""` means all of them went through.
+priv fn sends_into(mut e: Environment, chat: i64, thread: i64, source: i64) -> Vec<str> fails { std.json.Bad } {
+    let to = aiogram.types.ChatIdUnion.Id(chat)
+    let message_thread_id: Option<i64> = .Some(thread)
+    [
+        refusal(mut e, aiogram.methods.SendMessage { message_thread_id, ..text_to(chat) })?, refusal(mut e, aiogram.methods.SendDice { chat_id: to.clone(), message_thread_id })?,
+        refusal(mut e, aiogram.methods.SendPoll { chat_id: to.clone(), question: "?", options: [.Text("a"), .Text("b")], message_thread_id })?,
+        refusal(mut e, aiogram.methods.SendMediaGroup { message_thread_id, ..album(chat, [.Photo(photo_media("a")), .Photo(photo_media("b"))]) })?,
+        refusal(mut e, aiogram.methods.CopyMessage { message_thread_id, ..copying(chat, chat, source) })?, refusal(mut e, aiogram.methods.ForwardMessage { message_thread_id, ..forwarding(chat, chat, source) })?,
+        refusal(mut e, aiogram.methods.CopyMessages { chat_id: to.clone(), from_chat_id: to.clone(), message_ids: [source], message_thread_id })?,
+        refusal(mut e, aiogram.methods.ForwardMessages { chat_id: to.clone(), from_chat_id: to.clone(), message_ids: [source], message_thread_id })?,
+    ]
+}
+priv fn messages_of(e: Environment, chat: i64, thread: Option<i64>) -> Vec<aiogram.types.Message> fails { WorldLookupError } { e.world.chat(chat)?.messages_in(.Topic(thread)) }
+/// The topic Game in a chat where the bot has a status and rights.
+priv struct Game { e: Environment, chat: i64, thread: i64, alice: i64 }
+priv fn game(status: Option<str> = .None, rights: Option<aiogram.types.ChatAdministratorRights> = .None, enforce: bool = true) -> Game fails { DeclarationError, WorldLookupError, ApiRejection } {
+    let b = Blueprint.new()
+    let alice = b.add_user("Alice")?
+    let chat = b.add_supergroup("Team", bot_status: status.clone())?
+    if rights is .Some(_) { b.set_member(chat, b.bot.id, rights: rights.clone())? }
+    b.add_topic(chat, "Game")
+    b.add_private_chat(alice)?
+    let e = environment(mut b, enforce_bot_rights: enforce)?
+    Game { e: move e, chat, thread: b.topics[0].message_thread_id ?? 0, alice }
+}
+
+test "a closed topic refuses every send of a bot that doesn't manage topics" {
+    let g = game()?
+    let source = say(mut g.e, g.chat, "s")?
+    shut(mut g.e, g.chat, .Some(g.thread))?
+    let before = g.e.world.chat(g.chat)?.last_message_id
+    for r in sends_into(mut g.e, g.chat, g.thread, source)? { assert r == "TOPIC_CLOSED" }
+    assert messages_of(g.e, g.chat, .Some(g.thread))?.len() == 1 && g.e.world.chat(g.chat)?.last_message_id == before
+    let lacking = game(.None, .Some(aiogram.types.ChatAdministratorRights { can_manage_topics: .Some(false), ..administrator_rights() }))?
+    shut(mut lacking.e, lacking.chat, .Some(lacking.thread))?
+    for r in sends_into(mut lacking.e, lacking.chat, lacking.thread, 1)? { assert r == "TOPIC_CLOSED" || r == "MESSAGE_TO_COPY_NOT_FOUND" || r == "MESSAGE_TO_FORWARD_NOT_FOUND" }
+    for status in ["administrator", "creator"] {
+        let m = game(.Some(status.clone()))?
+        let sent = say(mut m.e, m.chat, "s")?
+        shut(mut m.e, m.chat, .Some(m.thread))?
+        for r in sends_into(mut m.e, m.chat, m.thread, sent)? { assert r == "" }
+        assert newest(m.e, m.chat)?.message_thread_id == .Some(m.thread) && messages_of(m.e, m.chat, .Some(m.thread))?.len() == 10
+    }
+    // A bot that isn't in the chat's list holds no right either.
+    let absent = game()?
+    absent.e.world.chats[absent.e.world.chat_at(absent.chat)?].members = []
+    shut(mut absent.e, absent.chat, .Some(absent.thread))?
+    assert refusal(mut absent.e, aiogram.methods.SendMessage { message_thread_id: .Some(absent.thread), ..text_to(absent.chat) })? == "TOPIC_CLOSED"
+}
+
+test "a closed or hidden general topic" {
+    for hidden in [false, true] {
+        let g = game()?
+        shut(mut g.e, g.chat, .None, hidden)?
+        assert refusal(mut g.e, text_to(g.chat))? == "TOPIC_CLOSED"
+        // Another topic stays open.
+        assert refusal(mut g.e, aiogram.methods.SendMessage { message_thread_id: .Some(g.thread), ..text_to(g.chat) })? == ""
+        let m = game(.Some("administrator"))?
+        shut(mut m.e, m.chat, .None, hidden)?
+        say(mut m.e, m.chat, "x")?
+        assert messages_of(m.e, m.chat, .None)?.len() == 1
+    }
+    // A chat that is no forum has none to close.
+    let p = place()?
+    shut(mut p.e, p.chat, .None)?
+    say(mut p.e, p.chat, "x")?
+    assert newest(p.e, p.chat)?.text == .Some("x")
+}
+
+test "a message in a topic replies to its root" {
+    let g = game(.Some("administrator"))?
+    let into = aiogram.methods.SendMessage { message_thread_id: .Some(g.thread), ..text_to(g.chat) }
+    let sent: aiogram.types.Message = ask(mut g.e, into.clone())?
+    assert sent.is_topic_message == .Some(true) && sent.message_thread_id == .Some(g.thread)
+    assert match aiogram.types.peek(sent.reply_to_message) { .Some(root) => root.message_id == g.thread && root.reply_to_message is .None && (match aiogram.types.peek(root.forum_topic_created) { .Some(c) => c.name == "Game", .None => false }), .None => false }
+    // Not in General, and an explicit reply wins over the root.
+    let plain = say(mut g.e, g.chat, "x")?
+    assert newest(g.e, g.chat)?.reply_to_message is .None && g.e.world.chat(g.chat)?.root_message(topic(g.e, g.chat, .None)?) is .None
+    let second: aiogram.types.Message = ask(mut g.e, aiogram.methods.SendMessage { reply_parameters: replying(sent.message_id), ..into.clone() })?
+    assert match aiogram.types.peek(second.reply_to_message) { .Some(r) => r.message_id == sent.message_id, .None => false }
+    // One in another chat leaves the root in its place.
+    let elsewhere = say(mut g.e, g.alice, "elsewhere")?
+    let external: aiogram.types.Message = ask(mut g.e, aiogram.methods.SendMessage { reply_parameters: replying(elsewhere, .Some(g.alice)), ..into.clone() })?
+    assert external.external_reply is .Some(_) && (match aiogram.types.peek(external.reply_to_message) { .Some(r) => r.message_id == g.thread, .None => false })
+    // So do a copy and a forward, and a service message.
+    run(mut g.e, aiogram.methods.CopyMessage { message_thread_id: .Some(g.thread), ..copying(g.chat, g.chat, plain) })?
+    assert replied_to(newest(g.e, g.chat)?) == g.thread
+    run(mut g.e, aiogram.methods.ForwardMessage { message_thread_id: .Some(g.thread), ..forwarding(g.chat, g.chat, plain) })?
+    assert replied_to(newest(g.e, g.chat)?) == g.thread
+    run(mut g.e, aiogram.methods.CopyMessage { message_thread_id: .Some(g.thread), reply_parameters: replying(sent.message_id), ..copying(g.chat, g.chat, plain) })?
+    assert replied_to(newest(g.e, g.chat)?) == sent.message_id
+    run(mut g.e, forwarding(g.chat, g.chat, sent.message_id))?
+    assert newest(g.e, g.chat)?.reply_to_message is .None
+    run(mut g.e, aiogram.methods.CloseForumTopic { chat_id: .Id(g.chat), message_thread_id: g.thread })?
+    assert newest(g.e, g.chat)?.forum_topic_closed is .Some(_) && replied_to(newest(g.e, g.chat)?) == g.thread
+}
+priv fn replied_to(m: aiogram.types.Message) -> i64 { match aiogram.types.peek(m.reply_to_message) { .Some(r) => r.message_id, .None => 0 } }
+
+test "a forum whose topics were turned off" {
+    let g = game(.Some("administrator"))?
+    let source = say(mut g.e, g.chat, "s")?
+    shut(mut g.e, g.chat, .Some(g.thread))?
+    let c = g.e.world.chat_at(g.chat)?
+    g.e.world.chats[c].is_forum = false
+    // A stale thread lands in the chat untagged, closed or not.
+    for r in sends_into(mut g.e, g.chat, g.thread, source)? { assert r == "" }
+    for m in g.e.world.chats[c].messages { if m.message_id > source { assert m.message_thread_id is .None && m.is_topic_message is .None && m.reply_to_message is .None && m.chat.is_forum is .None } }
+    let chat = aiogram.types.ChatIdUnion.Id(g.chat)
+    let refusals = [
+        refusal(mut g.e, aiogram.methods.CreateForumTopic { chat_id: chat.clone(), name: "New" })?, refusal(mut g.e, aiogram.methods.CloseForumTopic { chat_id: chat.clone(), message_thread_id: g.thread })?,
+        refusal(mut g.e, aiogram.methods.DeleteForumTopic { chat_id: chat.clone(), message_thread_id: g.thread })?, refusal(mut g.e, aiogram.methods.CloseGeneralForumTopic { chat_id: chat.clone() })?,
+        refusal(mut g.e, aiogram.methods.HideGeneralForumTopic { chat_id: chat.clone() })?,
+    ]
+    for r in refusals { assert r == "NOT_A_FORUM" }
+    // Turned on again they are where they were.
+    g.e.world.chats[c].is_forum = true
+    let sent: aiogram.types.Message = ask(mut g.e, aiogram.methods.SendMessage { message_thread_id: .Some(g.thread), ..text_to(g.chat) })?
+    assert sent.message_thread_id == .Some(g.thread) && replied_to(sent) == g.thread && topic(g.e, g.chat, .Some(g.thread))?.name == "Game"
+}
+
+test "the general topic is thread one" {
+    let g = game(.Some("administrator"))?
+    let created: aiogram.types.ForumTopic = ask(mut g.e, aiogram.methods.CreateForumTopic { chat_id: .Id(g.chat), name: "More" })?
+    assert g.thread == 2 && created.message_thread_id == 3
+    assert refusal(mut g.e, aiogram.methods.SendMessage { message_thread_id: .Some(1), ..text_to(g.chat) })? == "MESSAGE_THREAD_NOT_FOUND" && g.e.world.chat(g.chat)?.last_message_id == 3
+    // A supergroup that is no forum ignores it.
+    let p = place()?
+    let sent: aiogram.types.Message = ask(mut p.e, aiogram.methods.SendMessage { message_thread_id: .Some(1), ..text_to(p.chat) })?
+    assert sent.message_thread_id is .None && sent.reply_to_message is .None
+}
+
+test "a topic is created, edited, closed and deleted" {
+    let s = stage()?
+    let chat = aiogram.types.ChatIdUnion.Id(s.forum)
+    let bugs: aiogram.types.ForumTopic = ask(mut s.e, aiogram.methods.CreateForumTopic { chat_id: chat.clone(), name: "Bugs" })?
+    assert topic(s.e, s.forum, .Some(bugs.message_thread_id))?.icon_color == DEFAULT_TOPIC_ICON_COLOR && topic(s.e, s.forum, .Some(bugs.message_thread_id))?.creator_id == .Some(s.e.world.bot_user.id)
+    assert match aiogram.types.peek(newest(s.e, s.forum)?.forum_topic_created) { .Some(c) => c.name == "Bugs", .None => false }
+    let icon: aiogram.types.ForumTopic = ask(mut s.e, aiogram.methods.CreateForumTopic { chat_id: chat.clone(), name: "Icon", icon_color: .Some(0xFFD67E), icon_custom_emoji_id: .Some("emoji") })?
+    assert icon.icon_color == 0xFFD67E && icon.icon_custom_emoji_id == .Some("emoji")
+
+    let edit = aiogram.methods.EditForumTopic { chat_id: chat.clone(), message_thread_id: s.thread }
+    run(mut s.e, aiogram.methods.EditForumTopic { name: .Some("Helpdesk"), ..edit.clone() })?
+    assert match aiogram.types.peek(newest(s.e, s.forum)?.forum_topic_edited) { .Some(c) => c.name == .Some("Helpdesk") && c.icon_custom_emoji_id is .None, .None => false }
+    run(mut s.e, aiogram.methods.EditForumTopic { icon_custom_emoji_id: .Some("emoji"), ..edit.clone() })?
+    assert topic(s.e, s.forum, .Some(s.thread))?.name == "Helpdesk" && topic(s.e, s.forum, .Some(s.thread))?.icon_custom_emoji_id == .Some("emoji")
+    // An empty name keeps the name, an empty emoji removes the icon.
+    run(mut s.e, aiogram.methods.EditForumTopic { name: .Some(""), ..edit.clone() })?
+    assert topic(s.e, s.forum, .Some(s.thread))?.name == "Helpdesk"
+    run(mut s.e, aiogram.methods.EditForumTopic { icon_custom_emoji_id: .Some(""), ..move edit })?
+    assert topic(s.e, s.forum, .Some(s.thread))?.icon_custom_emoji_id is .None
+
+    run(mut s.e, aiogram.methods.CloseForumTopic { chat_id: chat.clone(), message_thread_id: s.thread })?
+    assert topic(s.e, s.forum, .Some(s.thread))?.is_closed
+    run(mut s.e, aiogram.methods.ReopenForumTopic { chat_id: chat.clone(), message_thread_id: s.thread })?
+    assert !topic(s.e, s.forum, .Some(s.thread))?.is_closed && newest(s.e, s.forum)?.forum_topic_reopened is .Some(_)
+
+    let inside: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendMessage { message_thread_id: .Some(s.thread), ..text_to(s.forum) })?
+    let general = say(mut s.e, s.forum, "general")?
+    run(mut s.e, aiogram.methods.DeleteForumTopic { chat_id: chat.clone(), message_thread_id: s.thread })?
+    let forum = s.e.world.chat(s.forum)?.clone()
+    assert forum.find_topic(.Some(s.thread)) is .None && forum.message_at(inside.message_id) is .None && forum.message_at(general) is .Some(_)
+    // Sending into it is refused as into one that never was; acting on it says it was deleted.
+    for thread in [s.thread, 999] { for r in sends_into(mut s.e, s.forum, thread, general)? { assert r == "MESSAGE_THREAD_NOT_FOUND" } }
+    assert refusal(mut s.e, aiogram.methods.CloseForumTopic { chat_id: chat.clone(), message_thread_id: s.thread })? == "TOPIC_DELETED" && refusal(mut s.e, aiogram.methods.CloseForumTopic { chat_id: chat.clone(), message_thread_id: 999 })? == "MESSAGE_THREAD_NOT_FOUND"
+}
+
+test "the message that made a topic can't be deleted" {
+    let s = stage()?
+    assert refusal(mut s.e, aiogram.methods.DeleteMessage { chat_id: .Id(s.forum), message_id: s.thread })? == "MESSAGE_CANT_BE_DELETED"
+    run(mut s.e, aiogram.methods.DeleteMessages { chat_id: .Id(s.forum), message_ids: [s.thread] })?
+    assert s.e.world.chat(s.forum)?.message_at(s.thread) is .Some(_)
+}
+
+test "unpinning a topic leaves the others" {
+    let s = stage()?
+    let inside: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendMessage { message_thread_id: .Some(s.thread), ..text_to(s.forum) })?
+    let general = say(mut s.e, s.forum, "general")?
+    for message in [inside.message_id, general] { run(mut s.e, pin(s.forum, message))? }
+    let other = s.e.world.clone()
+    run(mut s.e, aiogram.methods.UnpinAllForumTopicMessages { chat_id: .Id(s.forum), message_thread_id: s.thread })?
+    assert s.e.world.chat(s.forum)?.pinned_message_ids == [general]
+    s.e.world = move other
+    run(mut s.e, aiogram.methods.UnpinAllGeneralForumTopicMessages { chat_id: .Id(s.forum) })?
+    assert s.e.world.chat(s.forum)?.pinned_message_ids == [inside.message_id]
+}
+
+test "the general topic is renamed, closed and hidden" {
+    let s = stage()?
+    let chat = aiogram.types.ChatIdUnion.Id(s.forum)
+    run(mut s.e, aiogram.methods.EditGeneralForumTopic { chat_id: chat.clone(), name: "Lobby" })?
+    assert topic(s.e, s.forum, .None)?.name == "Lobby"
+    run(mut s.e, aiogram.methods.CloseGeneralForumTopic { chat_id: chat.clone() })?
+    let closed = newest(s.e, s.forum)?
+    assert topic(s.e, s.forum, .None)?.is_closed && closed.forum_topic_closed is .Some(_) && closed.message_thread_id is .None && closed.reply_to_message is .None
+    run(mut s.e, aiogram.methods.ReopenGeneralForumTopic { chat_id: chat.clone() })?
+    assert !topic(s.e, s.forum, .None)?.is_closed && newest(s.e, s.forum)?.forum_topic_reopened is .Some(_)
+    // Hiding closes it, unhiding doesn't open it, and reopening unhides it.
+    run(mut s.e, aiogram.methods.HideGeneralForumTopic { chat_id: chat.clone() })?
+    assert topic(s.e, s.forum, .None)?.is_hidden && topic(s.e, s.forum, .None)?.is_closed && newest(s.e, s.forum)?.general_forum_topic_hidden is .Some(_)
+    run(mut s.e, aiogram.methods.UnhideGeneralForumTopic { chat_id: chat.clone() })?
+    assert !topic(s.e, s.forum, .None)?.is_hidden && newest(s.e, s.forum)?.general_forum_topic_unhidden is .Some(_)
+    run(mut s.e, aiogram.methods.HideGeneralForumTopic { chat_id: chat.clone() })?
+    run(mut s.e, aiogram.methods.ReopenGeneralForumTopic { chat_id: chat.clone() })?
+    assert !topic(s.e, s.forum, .None)?.is_hidden && !topic(s.e, s.forum, .None)?.is_closed
+}
+
+test "a private chat has topics of its own" {
+    let s = stage()?
+    let chat = aiogram.types.ChatIdUnion.Id(s.alice)
+    let ideas: aiogram.types.ForumTopic = ask(mut s.e, aiogram.methods.CreateForumTopic { chat_id: chat.clone(), name: "Ideas" })?
+    run(mut s.e, aiogram.methods.EditForumTopic { chat_id: chat.clone(), message_thread_id: ideas.message_thread_id, name: .Some("Plans") })?
+    assert topic(s.e, s.alice, .Some(ideas.message_thread_id))?.name == "Plans"
+    let sent: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendMessage { message_thread_id: .Some(ideas.message_thread_id), ..text_to(s.alice) })?
+    assert sent.message_thread_id == .Some(ideas.message_thread_id) && sent.is_topic_message == .Some(true) && sent.reply_to_message is .None && sent.chat.is_forum is .None
+    assert refusal(mut s.e, aiogram.methods.SendMessage { message_thread_id: .Some(777), ..text_to(s.alice) })? == "MESSAGE_THREAD_NOT_FOUND"
+    let info: aiogram.types.ChatFullInfo = ask(mut s.e, aiogram.methods.GetChat { chat_id: chat.clone() })?
+    assert info.is_forum is .None && s.e.world.chat(s.alice)?.is_forum
+    run(mut s.e, aiogram.methods.EditGeneralForumTopic { chat_id: chat.clone(), name: "Home" })?
+    assert topic(s.e, s.alice, .None)?.name == "Home"
+    // Closing is for supergroups.
+    assert refusal(mut s.e, aiogram.methods.CloseForumTopic { chat_id: chat.clone(), message_thread_id: ideas.message_thread_id })? == "NOT_A_SUPERGROUP_FORUM" && refusal(mut s.e, aiogram.methods.HideGeneralForumTopic { chat_id: chat.clone() })? == "NOT_A_SUPERGROUP_FORUM"
+    run(mut s.e, aiogram.methods.DeleteForumTopic { chat_id: chat.clone(), message_thread_id: ideas.message_thread_id })?
+    assert s.e.world.chat(s.alice)?.find_topic(.Some(ideas.message_thread_id)) is .None
+}

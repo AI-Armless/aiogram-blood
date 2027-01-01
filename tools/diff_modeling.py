@@ -32,7 +32,7 @@ import pydantic
 from aiogram import methods as M, types as T, Dispatcher
 from aiogram.client.default import Default, DefaultBotProperties
 from aiogram.enums import DiceEmoji
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types.input_file import BufferedInputFile, InputFile, URLInputFile
 from aiogram.test import blueprint as BP, environment as EN, flood as FL, modeling as MO, rejections as RJ, world as W
 from aiogram.test.errors import ApiRejection
@@ -528,7 +528,7 @@ def user_content(w, now):
     return o
 def g_scene(env):
     """Something users do, as a step for the port and an action on Python's world."""
-    w = env.world; a = Aim(env); k = R.choice(["message"] * 9 + ["command"] * 2 + ["query"] * 2 + ["advance"] * 4 + ["join"] * 2 + ["react"] * 2 + ["charge", "ephemeral_callback", "vote", "membership", "membership", "membership", "forum", "privacy", "close", "close", "pin", "pin", "lose"]); c = a.chat(); u = a.user(c)
+    w = env.world; a = Aim(env); k = R.choice(["message"] * 9 + ["command"] * 2 + ["query"] * 2 + ["advance"] * 4 + ["join"] * 2 + ["react"] * 2 + ["charge", "ephemeral_callback", "vote", "membership", "membership", "membership", "forum", "privacy", "close", "close", "pin", "pin", "lose", "block", "rule", "rule", "unblock", "unblock"]); c = a.chat(); u = a.user(c)
     if u not in w.users: u = 1000
     now = int(w.now.timestamp() // 1); op = {"op": k, "chat": c.id, "user": u}
     if k == "advance":
@@ -575,6 +575,9 @@ def g_scene(env):
             f, i = R.choice(waiting or held); op.update(chat=f.id, id=i); f.delete_message(i)
         elif k == "pin":  # people pin several messages at once
             f = a.chat(want=lambda c: len(c.messages) > 2); free = [m.message_id for m in f.messages if m.message_id not in f.pinned_message_ids]; op.update(chat=f.id, ids=R.sample(free, min(len(free), 3))); f.pinned_message_ids += op["ids"]
+        elif k == "block": op["word"] = R.choice([None, None, "Forbidden: mine"]); env.blocked(chat_id=c.id, message=op["word"])
+        elif k == "rule": op["name"] = R.choice(MODELED); env.on(getattr(M, op["name"])).raises(TelegramBadRequest, "Bad Request: declared", times=1)
+        elif k == "unblock": env.overrides.clear()
         elif k == "join": c.join_requests.add(u)
         elif k == "react": op.update(id=a.message_id(c), value=[{"type": "emoji", "emoji": R.choice(["👍", "👎"])}]); c.set_reaction(op["id"], u, [T.ReactionTypeEmoji(emoji=op["value"][0]["emoji"])])
         elif k == "membership":

@@ -1,0 +1,200 @@
+/// What passing time changes for the bot's calls, and texts as Telegram stores them.
+namespace aiogram.testing
+
+priv const HOUR: i64 = 3600
+priv const DAY: i64 = 86_400
+
+// -- texts
+
+priv fn html_to(chat: i64, text: str) -> aiogram.methods.SendMessage { aiogram.methods.SendMessage { chat_id: id(chat), text: text.clone(), parse_mode: .Value("HTML") } }
+/// The entities of a message, as `type offset length`.
+priv fn marks(entities: Option<Vec<aiogram.types.MessageEntity>>) -> str {
+    match entities { .Some(all) => std.text.join(["${x.r#type} ${x.offset} ${x.length}" for x in all], ", "), .None => "" }
+}
+
+test "a text is stored parsed" {
+    let s = stage()?
+    let sent: aiogram.types.Message = ask(mut s.e, html_to(s.alice, "<b>Night</b> falls"))?
+    assert sent.text == .Some("Night falls") && marks(sent.entities) == "bold 0 5" && newest(s.e, s.alice)? == sent
+    // The markup wins over the entities given beside it, which stand without one.
+    let both: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendMessage { entities: .Some([bold(0, 3)]), ..html_to(s.alice, "<i>x</i>") })?
+    assert both.text == .Some("x") && marks(both.entities) == "italic 0 1"
+    let modes: Vec<aiogram.types.Def<str>> = [.None, .Value("none"), .Value("None")]
+    for mode in modes {
+        let kept: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendMessage { entities: .Some([bold(0, 3)]), parse_mode: mode.clone(), ..html_to(s.alice, "<i>") })?
+        assert kept.text == .Some("<i>") && marks(kept.entities) == "bold 0 3"
+    }
+    let photo: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendPhoto { chat_id: id(s.alice), photo: .Str("f"), caption: .Some("<u>day</u> 1"), parse_mode: .Value("HTML") })?
+    assert photo.caption == .Some("day 1") && marks(photo.caption_entities) == "underline 0 3"
+    let caption: aiogram.types.Message = ask(mut s.e, aiogram.methods.EditMessageCaption { chat_id: id(s.alice), message_id: .Some(photo.message_id), caption: .Some("_night_"), parse_mode: .Value("MarkdownV2") })?
+    assert caption.caption == .Some("night") && marks(caption.caption_entities) == "italic 0 5"
+    let edited: aiogram.types.Message = ask(mut s.e, aiogram.methods.EditMessageText { parse_mode: .Value("HTML"), ..edit_text(s.alice, sent.message_id, "<s>x</s> y") })?
+    assert edited.text == .Some("x y") && marks(edited.entities) == "strikethrough 0 1"
+    let items: Vec<aiogram.types.Message> = ask(mut s.e, album(s.alice, [.Photo(aiogram.types.InputMediaPhoto { parse_mode: .Value("HTML"), ..photo_media("a", .Some("<b>a</b>")) }), .Photo(aiogram.types.InputMediaPhoto { parse_mode: .Value("MarkdownV2"), ..photo_media("b", .Some("*b*")) })]))?
+    assert items[0].caption == .Some("a") && items[1].caption == .Some("b")
+    let options: Vec<aiogram.types.InputPollOptionUnion> = [.InputPollOption(aiogram.types.InputPollOption { text: "*Bob*", text_parse_mode: .Value("MarkdownV2") }), .InputPollOption(aiogram.types.InputPollOption { text: "Eve" })]
+    let p = send_poll(mut s.e, aiogram.methods.SendPoll { question: "<b>Who?</b>", question_parse_mode: .Value("HTML"), options: move options, ..poll_to(s.alice) })?
+    let poll = poll_on(s.e, s.alice, p.0)?
+    assert poll.question == "Who?" && poll.options[0].text == "Bob" && poll.options[1].text == "Eve"
+    // A mention names a user the world knows, the bot too.
+    for user in [s.alice, s.e.world.bot_user.id] {
+        let mention: aiogram.types.Message = ask(mut s.e, html_to(s.alice, "<a href=\"tg://user?id=$user\">you</a>"))?
+        assert marks(mention.entities) == "text_mention 0 3" && (match aiogram.types.peek((mention.entities ?? [])[0].user) { .Some(u) => u.id == user, .None => false })
+    }
+    let dated: aiogram.types.Message = ask(mut s.e, html_to(s.alice, "<tg-time unix=\"1767225600\">then</tg-time>"))?
+    assert (dated.entities ?? [])[0].unix_time == .Some(1767225600)
+}
+
+test "a text that says nothing" {
+    let s = stage()?
+    for text in ["<b> </b>", " \n ", "\t"] { assert refusal(mut s.e, html_to(s.alice, text))? == "TEXT_MUST_BE_NON_EMPTY" }
+    assert refusal(mut s.e, html_to(s.alice, ""))? == "MESSAGE_TEXT_EMPTY" && refusal(mut s.e, aiogram.methods.SendMessage { parse_mode: .Value("BBCode"), ..html_to(s.alice, "x") })? == "UNSUPPORTED_PARSE_MODE"
+    assert refusal(mut s.e, html_to(s.alice, "3 < 5"))? == "CANT_PARSE_ENTITIES(Unsupported start tag \"\" at byte offset 2)" && count(s.e, s.alice)? == 0
+    let sent = say(mut s.e, s.alice, "x")?
+    assert refusal(mut s.e, aiogram.methods.EditMessageText { parse_mode: .Value("HTML"), ..edit_text(s.alice, sent, "<i>  </i>") })? == "TEXT_MUST_BE_NON_EMPTY"
+    let photo: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendPhoto { chat_id: id(s.alice), photo: .Str("f"), caption: .Some("<b> </b>"), parse_mode: .Value("HTML") })?
+    assert photo.caption is .None
+    // An empty text is refused before the chat is looked at, a blank one after it and the thread.
+    let p = place(status: .Some("kicked"))?
+    assert refusal(mut p.e, html_to(p.chat, ""))? == "MESSAGE_TEXT_EMPTY" && refusal(mut p.e, html_to(p.chat, "<b> </b>"))? == "BOT_KICKED(supergroup)"
+    assert refusal(mut s.e, aiogram.methods.SendMessage { message_thread_id: .Some(99), ..html_to(s.forum, "  ") })? == "MESSAGE_THREAD_NOT_FOUND"
+    let hidden = whisper(mut s.e, s.team, s.alice)?
+    assert refusal(mut s.e, aiogram.methods.EditEphemeralMessageText { chat_id: .Id(s.team), receiver_user_id: s.alice, ephemeral_message_id: hidden.ephemeral_message_id ?? 0, text: .Some(" ") })? == "TEXT_MUST_BE_NON_EMPTY"
+}
+
+test "rich content takes the place of a text and back" {
+    let s = stage()?
+    let rich = aiogram.types.InputRichMessage { blocks: .Some([.Paragraph(aiogram.types.InputRichBlockParagraph { text: .Text("rich") })]) }
+    let sent: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendMessage { reply_markup: markup("old"), ..text_to(s.alice) })?
+    let content = sent.rich_message.clone()
+    let edited: aiogram.types.Message = ask(mut s.e, aiogram.methods.EditMessageText { text: .None, rich_message: .Some(aiogram.types.Ref.new(rich.clone())), ..edit_text(s.alice, sent.message_id, "") })?
+    // An edit without a keyboard takes the keyboard away.
+    assert content is .None && edited.text is .None && edited.rich_message is .Some(_) && edited.reply_markup is .None
+    let marked: aiogram.types.Message = ask(mut s.e, aiogram.methods.EditMessageReplyMarkup { chat_id: id(s.alice), message_id: .Some(sent.message_id), reply_markup: inline_markup("go") })?
+    assert marked.rich_message == edited.rich_message && marked.reply_markup == inline_markup("go")
+    run(mut s.e, copying(s.alice, s.bob, sent.message_id))?
+    assert newest(s.e, s.bob)?.rich_message == edited.rich_message
+    run(mut s.e, forwarding(s.alice, s.bob, sent.message_id))?
+    assert newest(s.e, s.bob)?.rich_message == edited.rich_message
+    let plain: aiogram.types.Message = ask(mut s.e, edit_text(s.alice, sent.message_id, "plain"))?
+    assert plain.text == .Some("plain") && plain.rich_message is .None
+    let again: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendRichMessage { chat_id: id(s.alice), rich_message: move rich })?
+    let illustrated: aiogram.types.Message = ask(mut s.e, new_media(s.alice, again.message_id, .Photo(photo_media("p"))))?
+    assert illustrated.photo is .Some(_) && illustrated.rich_message is .None
+}
+
+// -- time
+
+priv fn located(chat: i64, live_period: Option<i64>) -> aiogram.methods.SendLocation { aiogram.methods.SendLocation { chat_id: id(chat), latitude: 1.0, longitude: 2.0, live_period } }
+priv fn moved_to(chat: i64, message: i64, live_period: Option<i64> = .None) -> aiogram.methods.EditMessageLiveLocation { aiogram.methods.EditMessageLiveLocation { chat_id: id(chat), message_id: .Some(message), latitude: 3.0, longitude: 4.0, live_period } }
+priv fn halt(chat: i64, message: i64) -> aiogram.methods.StopMessageLiveLocation { aiogram.methods.StopMessageLiveLocation { chat_id: id(chat), message_id: .Some(message) } }
+
+test "a live location runs out" {
+    let s = stage()?
+    let brief: aiogram.types.Message = ask(mut s.e, located(s.alice, .Some(600)))?
+    let forever: aiogram.types.Message = ask(mut s.e, located(s.alice, .Some(LIVE_FOREVER)))?
+    let fixed: aiogram.types.Message = ask(mut s.e, located(s.alice, .None))?
+    assert refusal(mut s.e, moved_to(s.alice, fixed.message_id))? == "MESSAGE_CANT_BE_EDITED"
+    pass(mut s.e, 599)?
+    assert refusal(mut s.e, moved_to(s.alice, brief.message_id))? == ""
+    pass(mut s.e, 1)?
+    assert refusal(mut s.e, moved_to(s.alice, brief.message_id))? == "MESSAGE_CANT_BE_EDITED" && refusal(mut s.e, halt(s.alice, brief.message_id))? == "MESSAGE_CANT_BE_EDITED"
+    pass(mut s.e, 365 * DAY)?
+    let moved: aiogram.types.Message = ask(mut s.e, moved_to(s.alice, forever.message_id))?
+    assert match aiogram.types.peek(moved.location) { .Some(l) => l.live_period == .Some(LIVE_FOREVER) && l.latitude == 3.0, .None => false }
+    run(mut s.e, halt(s.alice, forever.message_id))?
+    assert refusal(mut s.e, halt(s.alice, forever.message_id))? == "MESSAGE_CANT_BE_EDITED"
+}
+
+test "how far a live location may be extended" {
+    let s = stage()?
+    let sent: aiogram.types.Message = ask(mut s.e, located(s.alice, .Some(HOUR)))?
+    assert refusal(mut s.e, moved_to(s.alice, sent.message_id, .Some(HOUR + 2 * DAY)))?.starts_with("LIVE_PERIOD_EXTENDED_TOO_FAR")
+    for period in [HOUR + DAY, LIVE_FOREVER] {
+        let longer: aiogram.types.Message = ask(mut s.e, moved_to(s.alice, sent.message_id, .Some(period)))?
+        assert match aiogram.types.peek(longer.location) { .Some(l) => l.live_period == .Some(period), .None => false }
+    }
+    assert refusal(mut s.e, moved_to(s.alice, sent.message_id, .Some(100 * DAY)))?.starts_with("LIVE_PERIOD_ENDS_TOO_LATE")
+}
+
+priv fn gone(chat: i64, message: i64) -> aiogram.methods.DeleteMessage { aiogram.methods.DeleteMessage { chat_id: .Id(chat), message_id: message } }
+
+test "a message grows too old to delete, and a dice has to grow old first" {
+    let s = stage()?
+    let old = say(mut s.e, s.alice, "old")?
+    let dice: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendDice { chat_id: .Id(s.alice) })?
+    let grouped: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendDice { chat_id: .Id(s.team) })?
+    assert refusal(mut s.e, gone(s.team, grouped.message_id))? == "" && refusal(mut s.e, gone(s.alice, dice.message_id))? == "MESSAGE_CANT_BE_DELETED"
+    pass(mut s.e, DAY)?
+    assert refusal(mut s.e, gone(s.alice, dice.message_id))? == "MESSAGE_CANT_BE_DELETED"
+    pass(mut s.e, 1)?
+    assert refusal(mut s.e, gone(s.alice, dice.message_id))? == ""
+    pass(mut s.e, DAY - 1)?
+    assert refusal(mut s.e, gone(s.alice, old))? == "MESSAGE_CANT_BE_DELETED"
+    let fresh = say(mut s.e, s.alice, "fresh")?
+    run(mut s.e, aiogram.methods.DeleteMessages { chat_id: .Id(s.alice), message_ids: [old, fresh] })?
+    assert s.e.world.chat(s.alice)?.message_at(old) is .Some(_) && s.e.world.chat(s.alice)?.message_at(fresh) is .None
+}
+
+test "an account's own message may be edited for two days" {
+    let s = stage()?
+    let connection = s.connection.clone()
+    let plain = posts(mut s.e, s.alice, s.alice) { m => m.text = .Some("mine"); m.business_connection_id = .Some(connection.clone()) }?
+    let buttons = posts(mut s.e, s.alice, s.alice) { m => m.text = .Some("mine"); m.business_connection_id = .Some(connection.clone()); m.reply_markup = inline_markup("k") }?
+    let customers = posts(mut s.e, s.alice, s.bob) { m => m.text = .Some("hello"); m.business_connection_id = .Some(connection.clone()) }?
+    let bots: aiogram.types.Message = ask(mut s.e, through(s.connection, s.alice, "from the bot"))?
+    let edit = aiogram.methods.EditMessageText { business_connection_id: .Some(s.connection.clone()), ..edit_text(s.alice, plain, "new") }
+    assert refusal(mut s.e, aiogram.methods.EditMessageText { message_id: .Some(customers), ..edit.clone() })? == "MESSAGE_CANT_BE_EDITED"
+    pass(mut s.e, 2 * DAY)?
+    assert refusal(mut s.e, edit.clone())? == ""
+    pass(mut s.e, 1)?
+    assert refusal(mut s.e, edit.clone())? == "MESSAGE_CANT_BE_EDITED" && refusal(mut s.e, aiogram.methods.EditMessageReplyMarkup { business_connection_id: .Some(s.connection.clone()), chat_id: id(s.alice), message_id: .Some(plain) })? == "MESSAGE_CANT_BE_EDITED"
+    // One with a keyboard, and one the bot sent, for as long as they stand.
+    pass(mut s.e, DAY)?
+    assert refusal(mut s.e, aiogram.methods.EditMessageText { message_id: .Some(buttons), ..edit.clone() })? == "" && refusal(mut s.e, aiogram.methods.EditMessageText { message_id: .Some(bots.message_id), ..move edit })? == ""
+}
+
+test "a query is answered in its time" {
+    let s = stage()?
+    let prompt = s.e.world.next_query_id(.Some(.PreCheckout))
+    let late = s.e.world.next_query_id(.Some(.PreCheckout))
+    let callback = s.e.world.next_query_id(.Some(.Callback))
+    pass(mut s.e, 10)?
+    assert refusal(mut s.e, aiogram.methods.AnswerPreCheckoutQuery { pre_checkout_query_id: prompt.clone(), ok: true })? == ""
+    pass(mut s.e, 1)?
+    assert refusal(mut s.e, aiogram.methods.AnswerPreCheckoutQuery { pre_checkout_query_id: late.clone(), ok: true })? == "QUERY_TOO_OLD"
+    pass(mut s.e, HOUR)?
+    assert refusal(mut s.e, aiogram.methods.AnswerCallbackQuery { callback_query_id: callback.clone() })? == "" && refusal(mut s.e, aiogram.methods.AnswerCallbackQuery { callback_query_id: move callback })? == "QUERY_TOO_OLD"
+}
+
+test "a forward keeps the date of its original" {
+    let s = stage()?
+    let sent = writes(mut s.e, s.alice, s.alice, "original")?
+    pass(mut s.e, HOUR)?
+    let forwarded: aiogram.types.Message = ask(mut s.e, forwarding(s.alice, s.team, sent))?
+    assert forwarded.date.unix == BASE_DATE.unix + HOUR && (match aiogram.types.peek(forwarded.forward_origin) { .Some(.User(origin)) => origin.date == BASE_DATE, _ => false })
+}
+
+test "when a date means forever" {
+    let w = stage()?.e.world
+    for case in [(10i64, true), (29, true), (30, false), (366 * DAY, false), (366 * DAY + 1, true), (400 * DAY, true)] {
+        assert (normalize_until(w, .Some(.Unix(BASE_DATE.unix + case.0))) is .None) == case.1
+    }
+    assert normalize_until(w, .Some(.Unix(0))) is .None && normalize_until(w, .None) is .None
+}
+
+test "what falls due happens in order, each at its moment" {
+    let s = stage()?
+    let later = send_poll(mut s.e, aiogram.methods.SendPoll { open_period: .Some(60), ..poll_to(s.team) })?
+    let sooner = send_poll(mut s.e, aiogram.methods.SendPoll { open_period: .Some(30), ..poll_to(s.team) })?
+    let target = std.time.Timestamp { ns: BASE_TIME.ns + 100 * 1_000_000_000 }
+    // The clock stops at each event whose update has to be handled at that moment.
+    for case in [(sooner.1.clone(), 30i64), (later.1.clone(), 60)] {
+        let update = s.e.advance_to(target)?
+        assert match update { .Some(u) => match aiogram.types.peek(u.poll) { .Some(poll) => poll.id == case.0 && poll.is_closed, .None => false }, .None => false }
+        assert s.e.world.now.ns == BASE_TIME.ns + case.1 * 1_000_000_000
+    }
+    assert s.e.advance_to(target)? is .None && s.e.world.now == target && s.e.due_events().is_empty()
+    // Time doesn't go back.
+    assert s.e.advance_to(BASE_TIME)? is .None && s.e.world.now == target
+}

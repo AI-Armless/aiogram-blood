@@ -1,0 +1,114 @@
+/// Ephemeral messages: shown to one user of a group and kept apart from its history.
+namespace aiogram.testing
+
+priv fn whisper(mut e: Environment, chat: i64, user: i64, text: str = "only you") -> aiogram.types.Message fails { std.json.Bad, aiogram.Error } {
+    ask(mut e, aiogram.methods.SendMessage { chat_id: id(chat), text: text.clone(), ephemeral_message_parameters: secretly(user) })?
+}
+/// The texts of the ephemeral messages a user has from the bot.
+priv fn whispers(e: Environment, chat: i64, user: i64) -> str fails { WorldLookupError } { std.text.join([(match m.text { .Some(t) => t.clone(), .None => "-" }) for m in e.world.chat(chat)?.ephemeral_messages(user)], " ") }
+/// Lets a user send the bot an ephemeral command, and gives its id.
+priv fn commanded(mut e: Environment, chat: i64, user: i64, text: str) -> i64 fails { WorldLookupError, DeclarationError } {
+    let c = e.world.chat_at(chat)?
+    let ephemeral_message_id = e.world.chats[c].allocate_ephemeral_message_id()
+    let message = aiogram.types.Message {
+        message_id: 0, date: e.world.next_date(), chat: e.world.chats[c].as_chat(), ephemeral_message_id: .Some(ephemeral_message_id), text: .Some(text.clone()),
+        from_user: .Some(aiogram.types.Ref.new(e.world.user(user)?.as_user())),
+    }
+    e.world.chats[c].add_ephemeral_command(move message)?
+    ephemeral_message_id
+}
+priv fn answering(command: i64) -> Option<aiogram.types.Ref<aiogram.types.ReplyParameters>> { .Some(aiogram.types.Ref.new(aiogram.types.ReplyParameters { ephemeral_message_id: .Some(command) })) }
+
+test "an ephemeral message is its receiver's" {
+    let s = stage()?
+    let sent = whisper(mut s.e, s.team, s.alice)?
+    assert sent.message_id == 0 && sent.ephemeral_message_id == .Some(1) && (match aiogram.types.peek(sent.receiver_user) { .Some(u) => u.id == s.alice, .None => false })
+    // The older way to say whose it is.
+    let older: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendMessage { chat_id: id(s.team), text: "second", receiver_user_id: .Some(s.alice) })?
+    whisper(mut s.e, s.team, s.bob, "bobs")?
+    commanded(mut s.e, s.team, s.alice, "/mine")?
+    assert older.message_id == 0 && whispers(s.e, s.team, s.alice)? == "only you second" && whispers(s.e, s.team, s.bob)? == "bobs" && s.e.world.chat(s.team)?.ephemeral_commands(s.alice).len() == 1
+    assert count(s.e, s.team)? == 0
+    // Whether the receiver is a member isn't checked, whether they exist is.
+    assert refusal(mut s.e, aiogram.methods.SendMessage { chat_id: id(s.team), text: "x", ephemeral_message_parameters: secretly(424242) })?.contains("User 424242")
+    assert refusal(mut s.e, aiogram.methods.SendMessage { chat_id: id(s.alice), text: "x", ephemeral_message_parameters: secretly(s.alice) })? == "EPHEMERAL_GROUPS_ONLY" && whispers(s.e, s.alice, s.alice)? == ""
+}
+
+test "an ephemeral message of any kind" {
+    let s = stage()?
+    let photo: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendPhoto { chat_id: id(s.team), photo: .File(upload_of("x")), ephemeral_message_parameters: secretly(s.alice) })?
+    assert photo.message_id == 0 && photo.photo is .Some(_)
+    let rich: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendRichMessage { chat_id: id(s.team), rich_message: aiogram.types.InputRichMessage { blocks: .Some([.Paragraph(aiogram.types.InputRichBlockParagraph { text: .Text("hi") })]) }, ephemeral_message_parameters: secretly(s.alice) })?
+    assert rich.ephemeral_message_id == .Some(2) && rich.rich_message is .Some(_)
+    let threaded: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendMessage { message_thread_id: .Some(s.thread), ephemeral_message_parameters: secretly(s.alice), ..text_to(s.forum) })?
+    assert threaded.message_thread_id == .Some(s.thread)
+    assert s.e.world.chat(s.team)?.ephemeral_messages(s.alice).len() == 2
+}
+
+test "an ephemeral message is edited and deleted for its receiver" {
+    let s = stage()?
+    let sent = whisper(mut s.e, s.team, s.alice)?
+    let edit = aiogram.methods.EditEphemeralMessageText { chat_id: .Id(s.team), receiver_user_id: s.alice, ephemeral_message_id: sent.ephemeral_message_id ?? 0, text: .Some("edited") }
+    run(mut s.e, edit.clone())?
+    assert whispers(s.e, s.team, s.alice)? == "edited"
+    assert refusal(mut s.e, aiogram.methods.EditEphemeralMessageText { receiver_user_id: s.bob, ..edit.clone() })? == "MESSAGE_TO_EDIT_NOT_FOUND" && whispers(s.e, s.team, s.alice)? == "edited"
+    // An ordinary edit or deletion doesn't reach it.
+    assert refusal(mut s.e, edit_text(s.team, 0, "regular"))? == "MESSAGE_TO_EDIT_NOT_FOUND" && refusal(mut s.e, aiogram.methods.DeleteMessage { chat_id: .Id(s.team), message_id: 0 })? == "MESSAGE_TO_DELETE_NOT_FOUND"
+    // A refused media edit registers no upload.
+    let files = s.e.world.files.contents.len()
+    let media = aiogram.methods.EditEphemeralMessageMedia { chat_id: .Id(s.team), receiver_user_id: s.bob, ephemeral_message_id: sent.ephemeral_message_id ?? 0, media: .Photo(aiogram.types.InputMediaPhoto { media: .File(upload_of("x")) }) }
+    assert refusal(mut s.e, move media)? == "MESSAGE_TO_EDIT_NOT_FOUND" && s.e.world.files.contents.len() == files
+    let rich = aiogram.types.InputRichMessage { blocks: .Some([.Paragraph(aiogram.types.InputRichBlockParagraph { text: .Text("rich") })]) }
+    run(mut s.e, aiogram.methods.EditEphemeralMessageText { text: .None, rich_message: .Some(aiogram.types.Ref.new(move rich)), ..edit.clone() })?
+    assert whispers(s.e, s.team, s.alice)? == "-"
+    let delete = aiogram.methods.DeleteEphemeralMessage { chat_id: .Id(s.team), receiver_user_id: s.alice, ephemeral_message_id: sent.ephemeral_message_id ?? 0 }
+    run(mut s.e, delete.clone())?
+    assert whispers(s.e, s.team, s.alice)? == "" && refusal(mut s.e, move edit)? == "MESSAGE_TO_EDIT_NOT_FOUND" && refusal(mut s.e, move delete)? == "MESSAGE_TO_DELETE_NOT_FOUND"
+}
+
+test "an ephemeral edit acts on its content" {
+    let s = stage()?
+    let text = whisper(mut s.e, s.team, s.alice)?
+    let photo: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendPhoto { chat_id: id(s.team), photo: .Str("a"), caption: .Some("old"), ephemeral_message_parameters: secretly(s.alice) })?
+    let caption = aiogram.methods.EditEphemeralMessageCaption { chat_id: .Id(s.team), receiver_user_id: s.alice, ephemeral_message_id: photo.ephemeral_message_id ?? 0, caption: .Some("new") }
+    run(mut s.e, caption.clone())?
+    assert s.e.world.chat(s.team)?.ephemeral_messages(s.alice)[1].caption == .Some("new")
+    run(mut s.e, aiogram.methods.EditEphemeralMessageMedia { chat_id: .Id(s.team), receiver_user_id: s.alice, ephemeral_message_id: photo.ephemeral_message_id ?? 0, media: .Photo(photo_media("other", .Some("swapped"))) })?
+    run(mut s.e, aiogram.methods.EditEphemeralMessageReplyMarkup { chat_id: .Id(s.team), receiver_user_id: s.alice, ephemeral_message_id: photo.ephemeral_message_id ?? 0, reply_markup: inline_markup("x") })?
+    let stored = s.e.world.chat(s.team)?.ephemeral_messages(s.alice)[1].clone()
+    assert stored.caption == .Some("swapped") && stored.reply_markup == inline_markup("x")
+    assert refusal(mut s.e, aiogram.methods.EditEphemeralMessageCaption { ephemeral_message_id: text.ephemeral_message_id ?? 0, ..move caption })?.starts_with("NO_CONTENT_TO_EDIT")
+    assert refusal(mut s.e, aiogram.methods.EditEphemeralMessageText { chat_id: .Id(s.team), receiver_user_id: s.alice, ephemeral_message_id: photo.ephemeral_message_id ?? 0, text: .Some("x") })?.starts_with("NO_CONTENT_TO_EDIT")
+}
+
+test "answering a user's ephemeral message" {
+    let s = stage()?
+    let command_id = commanded(mut s.e, s.team, s.alice, "/secret")?
+    let own = whisper(mut s.e, s.team, s.alice)?
+    assert refusal(mut s.e, aiogram.methods.SendMessage { reply_parameters: answering(command_id), ..text_to(s.team) })? == "REPLY_TO_EPHEMERAL_NOT_EPHEMERAL" && count(s.e, s.team)? == 0
+    let private_reply = aiogram.methods.SendMessage { reply_parameters: answering(command_id), ephemeral_message_parameters: secretly(s.alice), ..text_to(s.team) }
+    let reply: aiogram.types.Message = ask(mut s.e, private_reply.clone())?
+    assert reply.reply_to_message is .None && reply.ephemeral_message_id == .Some(3)
+    // Only what a user sent can be answered this way.
+    for unknown in [99i64, own.ephemeral_message_id ?? 0] { assert refusal(mut s.e, aiogram.methods.SendMessage { reply_parameters: answering(unknown), ..private_reply.clone() })? == "MESSAGE_TO_BE_REPLIED_NOT_FOUND" }
+    // To a shared message it is an ordinary reply, kept as one.
+    let public = say(mut s.e, s.team, "public")?
+    let kept: aiogram.types.Message = ask(mut s.e, aiogram.methods.SendMessage { reply_parameters: replying(public), ephemeral_message_parameters: secretly(s.alice), ..text_to(s.team) })?
+    assert replied_to(kept) == public
+    // And only for a while.
+    pass(mut s.e, 16)?
+    assert refusal(mut s.e, move private_reply)?.starts_with("EPHEMERAL_REPLY_WINDOW")
+}
+
+test "replacing the message a button was on" {
+    let s = stage()?
+    let shared = s.e.world.next_query_id(.Some(.Callback))
+    let ephemeral = s.e.world.next_query_id(.Some(.Callback))
+    s.e.world.ephemeral_callbacks.insert(ephemeral.clone())
+    for case in [(shared.clone(), ""), (ephemeral.clone(), "EPHEMERAL_CANT_REPLACE")] {
+        let parameters = aiogram.types.EphemeralMessageParameters { receiver_user_id: .Some(s.alice), callback_query_id: .Some(case.0.clone()), replace_callback_query_message: .Some(true) }
+        assert refusal(mut s.e, aiogram.methods.SendMessage { ephemeral_message_parameters: .Some(aiogram.types.Ref.new(move parameters)), ..text_to(s.team) })? == case.1
+        // Either way the query still waits for its answer.
+        assert s.e.world.pending_queries.get_cloned(case.0) is .Some(_)
+    }
+}

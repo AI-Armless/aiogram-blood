@@ -186,6 +186,19 @@ test "paid media is checked only when it is moved" {
     assert refusal(mut p.e, forwarding(p.alice, p.chat, sent.message_id))? == "NO_RIGHTS_TO_SEND(paid media)"
 }
 
+test "a moved live location is named as one" {
+    let p = place(chat_permissions: no_text())?
+    let live: aiogram.types.Message = ask(mut p.e, aiogram.methods.SendLocation { chat_id: id(p.alice), latitude: 1.0, longitude: 2.0, live_period: .Some(60) })?
+    assert refusal(mut p.e, forwarding(p.alice, p.chat, live.message_id))? == "NO_RIGHTS_TO_SEND(live locations)"
+}
+
+test "a right the chat's type lacks isn't held" {
+    let p = place(kind: "channel", status: .Some("administrator"))?
+    let c = p.e.world.chat_at(p.chat)?
+    let bot_id = p.e.world.bot_user.id
+    assert p.e.world.holds_right(c, bot_id, "can_edit_messages") && !p.e.world.holds_right(c, bot_id, "can_pin_messages")
+}
+
 test "every call of the table is refused for lack of the right" {
     for kind in ["group", "supergroup"] {
         let p = place(kind: kind.clone())?

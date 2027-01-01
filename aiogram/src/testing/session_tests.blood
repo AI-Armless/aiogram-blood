@@ -1,0 +1,182 @@
+/// A bot over the fake session: everything above the network is the production code.
+namespace aiogram.testing
+
+/// A condition of a test's own: that the text is a question.
+layer Conditions.Questions: Conditions {
+    fn passes(name: str, call: aiogram.client.Request) -> bool {
+        name == "is a question" && (match call.field("text") { .Some(.Str(text)) => text.ends_with("?"), _ => false })
+    }
+}
+/// Reads something from the shared world.
+priv fn texts_in(chat: i64) -> str needs { Env } {
+    let out: Vec<str> = []
+    Env.with { e => for c in e.world.chats { if c.id == chat { for m in c.messages { out.push(match m.text { .Some(t) => t.clone(), .None => "-" }) } } } }
+    std.text.join(out, "|")
+}
+/// What a call failed with, as its message.
+priv fn message_of<T>(move result: Result<T, aiogram.Error>) -> str { match move result { .Ok(_) => "", .Err(.Api(e)) => e.message.clone(), .Err(e) => e.to_text() } }
+priv struct Scene { bot: aiogram.Bot, e: Environment, alice: i64, team: i64 }
+priv fn scene(defaults: aiogram.client.DefaultBotProperties = aiogram.client.DefaultBotProperties {}, options: EnvironmentOptions = EnvironmentOptions {}) -> Scene fails { DeclarationError, WorldLookupError, ApiRejection, aiogram.Error } {
+    let s = stage(options)?
+    s.e.world.files.contents.insert("declared-id", std.bytes.of_str("the quick brown fox"))
+    Scene { bot: aiogram.Bot.new("42:TEST", aiogram.BotOptions { default: defaults.clone() })?, e: move s.e, alice: s.alice, team: s.team }
+}
+
+test "a bot is answered from the world" {
+    let s = scene()?
+    provide { std.sys.Clock.Fixed, Env.Of(move s.e), Conditions.None, Session.Fake, Clock.OfWorld } {
+        let me = s.bot.get_me(aiogram.methods.GetMe {})?
+        assert me.id == 42 && me.is_bot
+        let sent = s.bot.send_message(chat_id: id(s.alice), text: "hi")?
+        assert sent.chat.id == s.alice && texts_in(s.alice) == "hi"
+        // Shortcuts on a result act on the world.
+        let edited = s.bot.edit_message_text(chat_id: id(s.alice), message_id: .Some(sent.message_id), text: .Some("bye"))?
+        assert match edited { .Message(m) => m.text == .Some("bye"), .Bool(_) => false }
+        let answer = aiogram.methods.SendMessage.emit(sent.answer("there"), s.bot)?
+        assert answer.chat.id == s.alice && texts_in(s.alice) == "bye|there"
+        aiogram.methods.DeleteMessage.emit(sent.delete()?, s.bot)?
+        assert texts_in(s.alice) == "there"
+        // A refusal is the error a real answer would have made.
+        let refused = (try s.bot.delete_message(chat_id: .Id(s.alice), message_id: 999)).err()
+        assert match refused { .Some(.Api(e)) => e.kind is .BadRequest && e.method == "deleteMessage" && rejections.rejection_of(e) == .Some(rejections.MESSAGE_TO_DELETE_NOT_FOUND), _ => false }
+        // A gap in the setup is no answer of Telegram's, so code that handles those doesn't hide it.
+        assert match (try s.bot.send_message(chat_id: id(-99), text: "x")).err() { .Some(.Raised { class, message, .. }) => class == "WorldLookupError" && message.contains("not declared in the blueprint"), _ => false }
+        Env.with { e => assert e.calls.count<aiogram.methods.SendMessage>() == 3 && e.calls.count<aiogram.methods.DeleteMessage>() == 2 }
+    }
+}
+
+test "the bot's defaults are in the message and in the log" {
+    let s = scene(aiogram.client.DefaultBotProperties { parse_mode: .Some("HTML"), protect_content: .Some(true) })?
+    provide { std.sys.Clock.Fixed, Env.Of(move s.e), Conditions.None, Session.Fake, Clock.OfWorld } {
+        let sent = s.bot.send_message(chat_id: id(s.alice), text: "<b>hi</b>")?
+        assert sent.text == .Some("hi") && sent.has_protected_content == .Some(true) && (sent.entities ?? []).len() == 1
+        let plain = s.bot.send_message(chat_id: id(s.alice), text: "<b>hi</b>", parse_mode: .None)?
+        assert plain.text == .Some("<b>hi</b>")
+        // A second bot over the same session has its own.
+        let other = aiogram.Bot.new("43:OTHER")?
+        assert other.send_message(chat_id: id(s.alice), text: "<i>x</i>")?.text == .Some("<i>x</i>") && texts_in(s.alice) == "hi|<b>hi</b>|<i>x</i>"
+        let parse_mode: aiogram.types.Def<str> = .Default
+        Env.with { e =>
+            let first: Option<aiogram.methods.SendMessage> = try e.calls.first<aiogram.methods.SendMessage>()
+            if first is .Some(call) { parse_mode = call.parse_mode.clone() }
+        }
+        assert parse_mode == .Value("HTML")
+    }
+}
+
+test "overrides and blocks reach a real bot" {
+    let s = scene()?
+    let alice = s.alice
+    provide { std.sys.Clock.Fixed, Env.Of(move s.e), Conditions.Questions, Session.Fake, Clock.OfWorld } {
+        Env.with { e => let _ = e.overrides.declare(on<aiogram.methods.SendMessage>().when("is a question").raises(.Forbidden, .Some("Forbidden: no questions"))) }
+        assert message_of(try s.bot.send_message(chat_id: id(alice), text: "what?")) == "Forbidden: no questions" && texts_in(alice) == ""
+        s.bot.send_message(chat_id: id(alice), text: "that")?
+        let canned = aiogram.types.Message { message_id: 777, date: BASE_DATE, chat: aiogram.types.Chat { id: alice, r#type: "private" }, text: .Some("canned") }
+        Env.with { e => let _ = e.overrides.declare(on<aiogram.methods.SendPhoto>().returns(canned)) }
+        assert s.bot.send_photo(chat_id: id(alice), photo: aiogram.types.InputFileUnion.Str("f"))?.text == .Some("canned") && texts_in(alice) == "that"
+        Env.with { e => let _ = e.overrides.block_chat(alice) }
+        assert message_of(try s.bot.send_message(chat_id: id(alice), text: "x")) == BLOCKED_BY_USER && message_of(try s.bot.send_message(chat_id: .Some(.Username("@alice")), text: "x")) == BLOCKED_BY_USER
+    }
+}
+
+test "files are downloaded from the world" {
+    let s = scene()?
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, Env.Of(move s.e), Conditions.None, Session.Fake, Clock.OfWorld } {
+        assert std.text.from_utf8(s.bot.download("declared-id")?)? == "the quick brown fox"
+        let file = s.bot.get_file(file_id: "declared-id")?
+        assert file.file_size == .Some(19) && file.file_path == .Some("declared-id")
+        // In chunks, and stopped early when asked.
+        let sizes: Vec<u64> = []
+        s.bot.stream_file("declared-id", aiogram.DownloadOptions { chunk_size: 8 }) { chunk => sizes.push(chunk.len()); true }?
+        assert sizes == [8u64, 8, 3]
+        let first: u64 = 0
+        s.bot.stream_file("declared-id", aiogram.DownloadOptions { chunk_size: 8 }) { chunk => first += chunk.len(); false }?
+        assert first == 8
+        // An upload comes back as it went, a photo by its first size.
+        let sent = s.bot.send_document(chat_id: id(s.alice), document: aiogram.types.InputFileUnion.File(upload_of("uploaded bytes")))?
+        assert std.text.from_utf8(s.bot.download(file_id_of(sent))?)? == "uploaded bytes"
+        let photo = s.bot.send_photo(chat_id: id(s.alice), photo: aiogram.types.InputFileUnion.File(upload_of("image")))?
+        assert std.text.from_utf8(s.bot.download((photo.photo ?? [])[0].file_id)?)? == "image"
+        // What nobody declared is no empty file.
+        let missing = (try s.bot.download("never-declared")).err()
+        assert match missing { .Some(.Raised { class, message, .. }) => class == "NoFileContentError" && message.contains("never-declared") && message.contains("add_file"), _ => false }
+        let by_id = s.bot.send_document(chat_id: id(s.alice), document: aiogram.types.InputFileUnion.Str("some-remote-id"))?
+        assert (try s.bot.download(file_id_of(by_id))).err() is .Some(.Raised { .. })
+        // Files on disk and on the network are never read.
+        let from_disk = s.bot.send_document(chat_id: id(s.alice), document: aiogram.types.InputFileUnion.File(.Fs(aiogram.types.FSInputFile { path: "/nowhere/x.txt", filename: .Some("x.txt") })))?
+        assert (try s.bot.download(file_id_of(from_disk))).err() is .Some(.Raised { .. })
+        // An upload never takes a declared id.
+        assert s.bot.get_file(file_id: "anything")?.file_id == "anything"
+    }
+}
+
+/// A member's status, and how many seconds after the start it ends.
+priv fn banned_for(chat: i64, user: i64) -> str needs { Env } {
+    let out = ""
+    Env.with { e =>
+        let member: Option<MemberState> = try membership(e, chat, user)
+        if member is .Some(m) { out = (match m.until_date { .Some(until) => "${m.status} ${until.unix - BASE_DATE.unix}", .None => m.status.clone() }) }
+    }
+    move out
+}
+
+test "delays count from the world's clock" {
+    let s = scene()?
+    provide { std.sys.Clock.Fixed, Env.Of(move s.e), Conditions.None, Session.Fake, Clock.OfWorld } {
+        s.bot.ban_chat_member(chat_id: .Id(s.team), user_id: s.alice, until_date: .Some(.In(std.time.seconds(300))))?
+        assert banned_for(s.team, s.alice) == "kicked 300"
+        // A subscription's period is a length too.
+        let link = s.bot.create_chat_subscription_invite_link(chat_id: .Id(s.team), subscription_period: .In(std.time.seconds(SUBSCRIPTION_PERIOD)), subscription_price: 5)?
+        assert link.subscription_period == .Some(SUBSCRIPTION_PERIOD)
+        Env.with { e => e.world.move_clock(std.time.Timestamp { ns: BASE_TIME.ns + 301 * 1_000_000_000 }) }
+        assert banned_for(s.team, s.alice) == "left"
+        // And the clock a handler reads is the world's.
+        assert std.sys.Clock.wall().ns == BASE_TIME.ns + 301 * 1_000_000_000
+    }
+}
+
+test "waiting out a flood" {
+    let s = scene(aiogram.client.DefaultBotProperties {}, EnvironmentOptions { rate_limits: limited() })?
+    provide { std.sys.Clock.Test, Env.Of(move s.e), Conditions.None, Session.Fake, Clock.OfWorld } {
+        s.bot.send_message(chat_id: id(s.alice), text: "one")?
+        let wait = match (try s.bot.send_message(chat_id: id(s.alice), text: "two")) { .Err(.Api(e)) => match e.kind { .RetryAfter { retry_after } => retry_after, _ => 0 }, _ => 0 }
+        assert wait == 1 && message_of(try s.bot.send_message(chat_id: id(s.alice), text: "two")).contains("retry after 1")
+        // Sleeping as long as Telegram asked is enough, on the program's clock.
+        std.sys.Clock.sleep(std.time.seconds(wait))
+        s.bot.send_message(chat_id: id(s.alice), text: "two")?
+        assert texts_in(s.alice) == "one|two"
+    }
+}
+
+test "what a test holds stays apart from the world" {
+    let s = scene()?
+    let alice = s.alice
+    provide { std.sys.Clock.Fixed, Env.Of(move s.e), Conditions.None, Session.Fake, Clock.OfWorld } {
+        let buttons = keyboard("go")
+        let sent = s.bot.send_message(chat_id: id(alice), text: "pick", reply_markup: .Some(aiogram.types.Ref.new(aiogram.types.ReplyMarkupUnion.InlineKeyboardMarkup(buttons.clone()))))?
+        // Changing either side changes only that side, both for what went in and for what came out.
+        buttons.inline_keyboard[0][0].callback_data = .Some("changed")
+        sent.text = .Some("changed")
+        assert texts_in(alice) == "pick"
+        let stored: Option<aiogram.types.Ref<aiogram.types.InlineKeyboardMarkup>> = .None
+        Env.with { e => for c in e.world.chats { if c.id == alice { stored = c.messages[0].reply_markup.clone() } } }
+        assert stored == inline_markup("go") && sent.reply_markup == inline_markup("go")
+        // The message a shortcut acts on is named by its ids, so an old copy still works.
+        s.bot.send_message(chat_id: id(alice), text: "later")?
+        aiogram.methods.DeleteMessage.emit(sent.delete()?, s.bot)?
+        assert texts_in(alice) == "later"
+    }
+}
+
+test "a long chain of replies" {
+    let s = scene()?
+    provide { std.sys.Clock.Fixed, Env.Of(move s.e), Conditions.None, Session.Fake, Clock.OfWorld } {
+        let previous = s.bot.send_message(chat_id: id(s.alice), text: "start")?.message_id
+        for _ in 0..1200 {
+            let sent = s.bot.send_message(chat_id: id(s.alice), text: "re", reply_parameters: replying(previous))?
+            assert replied_to(sent) == previous
+            previous = sent.message_id
+        }
+        assert previous == 1201
+    }
+}
