@@ -1,0 +1,60 @@
+namespace aiogram
+
+pub struct DownloadOptions {
+    /// Seconds for the whole download.
+    pub timeout: i64 = 30,
+    pub chunk_size: u64 = types.DEFAULT_CHUNK_SIZE,
+}
+
+/// Feeds the file at `file_path` (from [[types.File]]) to `on_chunk` until it returns `false`.
+/// A server in local mode is read from disk.
+pub fn Bot.stream_file(bot: Bot, file_path: str, options: DownloadOptions, on_chunk: ([u8]) -> bool) needs { client.Session, std.sys.Fs } fails { Error } {
+    if bot.server.is_local {
+        let path = bot.server.wrap_local_file.to_local(file_path) catch { e => fail .File { path: file_path.clone(), message: "$e" } }
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { e => fail .File { path: move path, message: "$e" } }
+        defer std.sys.Fs.close_quiet(move fd)
+        let chunk = std.bytes.Bytes.new()
+        while true {
+            chunk.clear()
+            let n = std.sys.Fs.read_some_max(fd, mut chunk, options.chunk_size) catch { e => fail .File { path: move path, message: "$e" } }
+            if n == 0 || !on_chunk(chunk) { return }
+        }
+        return
+    }
+    client.Session.stream(bot.server.file_url(bot.token(), file_path), [], std.time.seconds(options.timeout), options.chunk_size, on_chunk)?
+}
+
+/// Downloads the file at `file_path` into memory (`download_file(destination=None)`).
+pub fn Bot.download_file(bot: Bot, file_path: str, options: DownloadOptions = DownloadOptions {}) -> Vec<u8> needs { client.Session, std.sys.Fs } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    bot.stream_file(file_path, options, { chunk => out.push_bytes(chunk); true })?
+    out.into_vec()
+}
+
+/// Downloads the file at `file_path` to `destination` on disk.
+pub fn Bot.download_file_to(bot: Bot, file_path: str, destination: str, options: DownloadOptions = DownloadOptions {}) needs { client.Session, std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(destination, std.sys.OpenHow.Truncate) catch { e => fail .File { path: destination.clone(), message: "$e" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let failure: Option<str> = .None
+    bot.stream_file(file_path, options, { chunk =>
+        let written = try std.sys.Fs.write_all(fd, chunk)
+        match move written { .Ok(_) => true, .Err(e) => { failure = .Some("$e"); false } }
+    })?
+    if move failure is .Some(message) { fail .File { path: destination.clone(), message: move message } }
+}
+
+/// Downloads a file by its `file_id`: `bot.download(photo.file_id)`.
+pub fn Bot.download(bot: Bot, file_id: str, options: DownloadOptions = DownloadOptions {}) -> Vec<u8> needs { client.Session, std.sys.Clock, std.sys.Fs } fails { Error } {
+    bot.download_file(bot.path_of(file_id)?, options)?
+}
+/// Downloads a file by its `file_id` to `destination` on disk.
+pub fn Bot.download_to(bot: Bot, file_id: str, destination: str, options: DownloadOptions = DownloadOptions {}) needs { client.Session, std.sys.Clock, std.sys.Fs } fails { Error } {
+    bot.download_file_to(bot.path_of(file_id)?, destination, options)?
+}
+priv fn Bot.path_of(bot: Bot, file_id: str) -> str needs { client.Session, std.sys.Clock } fails { Error } {
+    let file = bot.get_file(file_id: file_id.clone())?
+    match file.file_path {
+        .Some(p) => p.clone(),
+        .None => fail .Misuse { message: "the file is too big to be downloaded: getFile gave no file_path" },
+    }
+}

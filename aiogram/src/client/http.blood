@@ -1,0 +1,173 @@
+/// The real transport: [[Session.Http]] over the first-party HTTP client (`AiohttpSession`).
+namespace aiogram.client
+
+pub const USER_AGENT: str = "Blood/0.0.30 aiogram/3.34.0"
+/// The largest API answer a session reads.
+pub const MAX_RESPONSE_BYTES: u64 = 268_435_456
+
+/// Sends requests with the provided `http.Client`. Provide it together with the client and a TLS
+/// backend:
+///
+/// ```blood
+/// provide {
+///     std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live,
+///     http.DnsLookup, http.Client.Live, aiogram.client.Session.Http,
+/// } { .. }
+/// ```
+pub layer Session.Http: Session needs { http.Client, std.sys.Fs } {
+    fn send(bot: aiogram.Bot, request: Request, timeout: std.time.Duration) -> RawResponse fails { aiogram.Error } {
+        http_send(bot, request, timeout)?
+    }
+    fn stream(url: str, headers: [(str, str)], timeout: std.time.Duration, chunk_size: u64, on_chunk: ([u8]) -> bool) fails { aiogram.Error } {
+        http_stream(url, headers, timeout, chunk_size, on_chunk)?
+    }
+}
+
+priv fn timeouts(total: std.time.Duration) -> http.ClientTimeout {
+    let ms: u64 = if total.ns <= 0 { 0 } else { (total.ns / 1_000_000).to_u64() }
+    // Python has one limit for the whole request; a long poll spends nearly all of it waiting
+    // for the headers.
+    http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+}
+
+priv fn network_error(method: str, e: http.ClientError) -> aiogram.Error {
+    let text = match e {
+        .Request { kind: .Timeout(_), .. } => "Request timeout error",
+        _ => redact(e.describe()),
+    }
+    .Api(aiogram.ApiError { kind: .Network, method: method.clone(), message: move text })
+}
+
+priv fn http_send(bot: aiogram.Bot, request: Request, timeout: std.time.Duration) -> RawResponse needs { http.Client, std.sys.Fs } fails { aiogram.Error } {
+    let url = bot.server.api_url(bot.token(), request.method)
+    let base = http.ClientRequest.post(url).with_timeout(timeouts(timeout)).with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let base = with_header(move base, request.method, "User-Agent", USER_AGENT)?
+    if request.files.is_empty() {
+        let req = with_header(move base, request.method, "Content-Type", "application/x-www-form-urlencoded")?
+        req.body = .Bytes(std.bytes.of_str(urlencoded(request)))
+        let answer = http.Client.execute(req) catch { e => fail network_error(request.method, e) }
+        return RawResponse { status: answer.status, body: std.text.from_utf8_lossy(answer.bytes()) }
+    }
+    let boundary = multipart_boundary(request)
+    let req = with_header(move base, request.method, "Content-Type", "multipart/form-data; boundary=$boundary")?
+    upload(request, move req, boundary)?
+}
+
+priv fn with_header(move r: http.ClientRequest, method: str, name: str, value: str) -> http.ClientRequest fails { aiogram.Error } {
+    http.ClientRequest.with_header(move r, name, value) catch {
+        _ => fail .Api(aiogram.ApiError { kind: .Network, method: method.clone(), message: "invalid header $name" })
+    }
+}
+
+/// `application/x-www-form-urlencoded` text of the fields.
+pub fn urlencoded(request: Request) -> str {
+    let out: str = ""
+    for f in request.fields {
+        if out.len() > 0 { out.push("&") }
+        std.url.encode_form(mut out, f.0)
+        out.push("=")
+        std.url.encode_form(mut out, form_value(f.1))
+    }
+    move out
+}
+
+/// A boundary that occurs in none of the fields. The files aren't searched: 128 bits of hash of
+/// the request make a collision with their content as unlikely as with a random boundary.
+priv fn multipart_boundary(request: Request) -> str {
+    let seed = std.bytes.Bytes.new()
+    for f in request.fields { seed.push_str(f.0); seed.push_str(form_value(f.1)) }
+    for a in request.files { seed.push_str(a.name); if a.file.filename() is .Some(n) { seed.push_str(n) } }
+    let digest = std.crypto.sha256(seed)
+    "aiogram${std.enc.hex_str(digest[0..16])}"
+}
+
+/// Head of the part with a plain field.
+pub fn field_part(boundary: str, name: str, value: str) -> str {
+    "--$boundary\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n"
+}
+/// Head of the part with a file; its bytes and `\r\n` follow.
+pub fn file_part_head(boundary: str, name: str, filename: str) -> str {
+    "--$boundary\r\nContent-Type: application/octet-stream\r\nContent-Disposition: form-data; name=\"$name\"; filename=\"${quoted(filename)}\"\r\n\r\n"
+}
+// Quotes are escaped as aiohttp does. It refuses line breaks; here they can't end the header either.
+priv fn quoted(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "%0D").replace("\n", "%0A") }
+
+/// Builds the form in memory and sends it: the HTTP client of Blood 0.0.30 takes a whole body.
+priv fn upload(request: Request, move req: http.ClientRequest, boundary: str) -> RawResponse needs { http.Client, std.sys.Fs } fails { aiogram.Error } {
+    let form = std.bytes.Bytes.new()
+    for f in request.fields { form.push_str(field_part(boundary, f.0, form_value(f.1))) }
+    for a in request.files {
+        form.push_str(file_part_head(boundary, a.name, a.file.filename() ?? a.name.clone()))
+        read_file(a.file, mut form)?
+        form.push_str("\r\n")
+    }
+    form.push_str("--$boundary--\r\n")
+    req.body = .Bytes(form.into_vec())
+    let answer = http.Client.execute(req) catch { e => fail network_error(request.method, e) }
+    RawResponse { status: answer.status, body: std.text.from_utf8_lossy(answer.bytes()) }
+}
+
+priv fn read_file(file: aiogram.types.InputFile, mut out: std.bytes.Bytes) needs { http.Client, std.sys.Fs } fails { aiogram.Error } {
+    match file {
+        .Buffered(b) => out.push_bytes(b.data),
+        .Fs(f) => { let _ = std.sys.Fs.read_into(f.path, mut out) catch { e => fail file_error(f.path, e) } },
+        .Url(u) => http_stream(u.url, u.headers, std.time.seconds(u.timeout.to_i64()), chunk_or_default(u.chunk_size), { bytes =>
+            out.push_bytes(bytes)
+            true
+        })?,
+    }
+}
+priv fn chunk_or_default(n: u64) -> u64 { if n == 0 { aiogram.types.DEFAULT_CHUNK_SIZE } else { n } }
+priv fn file_error(path: str, e: std.sys.IoError) -> aiogram.Error { .File { path: path.clone(), message: "$e" } }
+
+/// Downloads `url`, failing on any status but 2xx (`raise_for_status=True`).
+priv fn http_stream(url: str, headers: [(str, str)], timeout: std.time.Duration, chunk_size: u64, on_chunk: ([u8]) -> bool) needs { http.Client } fails { aiogram.Error } {
+    let req = http.ClientRequest.get(url).with_timeout(timeouts(timeout)).with_max_response_bytes(std.u64.MAX)
+    let req = with_header(move req, "GET", "User-Agent", USER_AGENT)?
+    for h in headers { req = with_header(move req, "GET", h.0, h.1)? }
+    let opened = http.Client.open(req) catch { e => fail network_error("GET", e) }
+    let status = opened.status
+    let (_, _, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if status < 200 || status >= 300 {
+        fail .Api(aiogram.ApiError { kind: .Network, method: "GET", message: "ClientResponseError: $status, url='${redact(url)}'" })
+    }
+    while true {
+        let chunk = http.Client.read_body(mut body, chunk_or_default(chunk_size)) catch { e => fail network_error("GET", e) }
+        if !chunk.data.is_empty() && !on_chunk(chunk.data) { return }
+        if chunk.done { return }
+    }
+}
+
+/// `text` without bot tokens: `/bot<id>:<secret>` in a URL and `<id>:<30 or more token characters>`
+/// anywhere become `<id>:***`.
+pub fn redact(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let starts = is_digit(text.byte(i)) && (i == 0 || !is_word(text.byte(i - 1)))
+        let in_url = is_digit(text.byte(i)) && i >= 4 && text[i - 4..i] == "/bot"
+        if starts || in_url {
+            let colon = i
+            while colon < n && is_digit(text.byte(colon)) { colon += 1 }
+            if colon < n && text.byte(colon) == ':' {
+                let end = colon + 1
+                if in_url { while end < n && !ends_path(text.byte(end)) { end += 1 } }
+                else { while end < n && (is_word(text.byte(end)) || text.byte(end) == '-') { end += 1 } }
+                if end - colon - 1 >= (if in_url { 1 } else { 30 }) {
+                    out.push_str(text[i..colon])
+                    out.push_str(":***")
+                    i = end
+                    continue
+                }
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_word(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+priv fn ends_path(c: u8) -> bool { c == '/' || c == '?' || c == '#' || c == '\'' || c == '"' || c == ' ' || (c >= 9 && c <= 13) }

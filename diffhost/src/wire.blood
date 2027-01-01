@@ -1,0 +1,56 @@
+/// Makes a fixed set of Bot API calls against a local server: `wire BASE_URL FILE [PROXY_URL,...]`.
+namespace diffhost.wire
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let config = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+    let chain: Vec<aiogram.client.ProxyServer> = []
+    if args.len() > 2 {
+        for url in args[2].split(",") {
+            chain.push(aiogram.client.ProxyServer.parse(url) catch { e => { std.sys.Stdio.eprintln("$e"); return 2 } })
+        }
+    }
+    let result: Option<str> = if chain.is_empty() {
+        provide { std.tasks.PoolTasks, tls.Disabled, http.DnsLookup, http.Client.Reactor(config), aiogram.client.Session.Http } { run(args[0], args[1]) }
+    } else {
+        provide { aiogram.client.ProxiedHosts.Table, aiogram.client.ProxiedLookup, aiogram.client.Net.Proxied(move chain) } {
+            provide { std.tasks.PoolTasks, tls.Disabled, http.Client.Reactor(config), aiogram.client.Session.Http } { run(args[0], args[1]) }
+        }
+    }
+    if result is .Some(e) { std.sys.Stdio.eprintln(e); return 1 }
+    0
+}
+
+priv fn run(base: str, path: str) -> Option<str> needs { aiogram.client.Session, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    try {
+        calls(base, path)?
+        .None
+    } catch { e => .Some("$e") }
+}
+
+priv fn calls(base: str, path: str) needs { aiogram.client.Session, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { aiogram.Error } {
+    let options = aiogram.BotOptions {
+        server: aiogram.client.TelegramAPIServer.from_base(base),
+        default: aiogram.client.DefaultBotProperties { parse_mode: .Some("HTML") },
+    }
+    let bot = aiogram.Bot.new("42:TESTTOKENTESTTOKENTESTTOKENTESTTOKEN", move options)?
+    let _ = bot.send_message(chat_id: .Some(.Id(-100123)), text: "привет & a+b=c% 😀\nline", disable_notification: .Some(true))?
+    let fs = aiogram.types.InputFile.Fs(aiogram.types.FSInputFile { path: path.clone() })
+    let _ = bot.send_document(chat_id: .Some(.Username("@c")), document: .File(move fs), caption: .Some("<b>q</b>"))?
+    let bytes = aiogram.types.InputFile.Buffered(aiogram.types.BufferedInputFile { data: [0, 255, 13, 10, 45, 45, 7], filename: "a \"b\".bin" })
+    let url = aiogram.types.InputFile.Url(aiogram.types.URLInputFile { url: "$base/some.jpg", filename: .Some("u.jpg") })
+    let media: Vec<aiogram.types.MediaUnion> = [
+        .Photo(aiogram.types.InputMediaPhoto { media: .File(move bytes), caption: .Some("one") }),
+        .Photo(aiogram.types.InputMediaPhoto { media: .File(move url) }),
+        .Photo(aiogram.types.InputMediaPhoto { media: .Str("file_id") }),
+    ]
+    let _ = bot.send_media_group(chat_id: .Id(7), media: move media)?
+    let back = bot.download("FILEID")?
+    std.sys.Stdio.eprintln("downloaded ${back.len()}")
+    let refused = try bot.send_message(chat_id: .Some(.Id(403)), text: "no")
+    if refused is .Err(e) { std.sys.Stdio.eprintln("$e") }
+    let missing = try bot.download_file("missing")
+    if missing is .Err(e) { std.sys.Stdio.eprintln("$e") }
+    let slow = try bot.call<aiogram.methods.GetMe, aiogram.types.BotFullInfo>(aiogram.methods.GetMe {}, .Some(std.time.millis(300)))
+    if slow is .Err(e) { std.sys.Stdio.eprintln("$e") }
+}

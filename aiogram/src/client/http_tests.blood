@@ -1,0 +1,25 @@
+namespace aiogram.client.http_tests
+
+test "tokens are redacted like in Python" {
+    let t = "123:ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    assert aiogram.client.redact("x https://api.telegram.org/bot$t/getMe?a=1") == "x https://api.telegram.org/bot123:***/getMe?a=1"
+    assert aiogram.client.redact("/bot5:short/x and $t.") == "/bot5:***/x and 123:***."
+    assert aiogram.client.redact("time 12:30, ratio 1:2") == "time 12:30, ratio 1:2"
+}
+
+test "proxy urls" {
+    let p = aiogram.client.ProxyServer.parse("socks5://us%40er:p%3Aw+x@[::1]:1080/")?
+    assert p == aiogram.client.ProxyServer { kind: .Socks5, host: "::1", port: 1080, username: "us@er", password: "p:w+x" }
+    assert aiogram.client.ProxyServer.parse("http://user@h:80")?.username == ""
+    assert (try aiogram.client.ProxyServer.parse("ftp://h:1")) is .Err(e) && e.message == "Invalid scheme component: ftp"
+    assert (try aiogram.client.ProxyServer.parse("http://h")) is .Err(e) && e.message == "Invalid port component"
+    assert (try aiogram.client.ProxyServer.parse("http://h:70000")) is .Err(_)
+}
+
+test "proxy requests" {
+    let p = aiogram.client.ProxyServer { kind: .Http, host: "h", port: 1, username: "a", password: "b" }
+    assert aiogram.client.http_connect_request(p, "api.telegram.org", 443).contains("Proxy-Authorization: Basic YTpi\r\n")
+    assert aiogram.client.socks5_request("ab", 443)? == [5, 1, 0, 3, 2, 97, 98, 1, 187]
+    assert aiogram.client.socks5_request("1.2.3.4", 80)? == [5, 1, 0, 1, 1, 2, 3, 4, 0, 80]
+    assert aiogram.client.socks4_request(aiogram.client.ProxyServer { kind: .Socks4, host: "h", port: 1 }, "ab", 443)? == [4, 1, 1, 187, 0, 0, 0, 1, 0, 97, 98, 0]
+}

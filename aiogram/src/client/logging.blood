@@ -1,0 +1,13 @@
+namespace aiogram.client
+
+/// Logs every outgoing request (`RequestLogging`). `ignore_methods` are Bot API names, such as
+/// `getUpdates`. List it after the base layer: `provide { Session.Http, Session.Logging([]) }`.
+pub layer Session.Logging(ignore_methods: Vec<str>): Session needs { Session, std.Log } {
+    fn send(bot: aiogram.Bot, request: Request, timeout: std.time.Duration) -> RawResponse fails { aiogram.Error } {
+        if !ignore_methods.contains(request.method) {
+            std.Log.log(.Info, "aiogram.middlewares", "Make request with method='${class_name(request.method)}' by bot id=${bot.id()}")
+        }
+        Session.send(bot, request, timeout)?
+    }
+    ..
+}

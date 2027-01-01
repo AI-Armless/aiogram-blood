@@ -1,0 +1,287 @@
+/// SOCKS4, SOCKS5 and HTTP proxies, one or a chain (`AiohttpSession(proxy=...)`).
+///
+/// The HTTP client of Blood has no proxy support, so the tunnel sits below it, in the network
+/// service. Host names are resolved by the last proxy (`rdns=True` in Python): the client gets a
+/// placeholder address, and [[Net.Proxied]] turns it back into the name.
+///
+/// ```blood
+/// let chain = [aiogram.client.ProxyServer.parse("socks5://user:secret@10.0.0.1:1080")?]
+/// let config = http.ClientReactorConfig { allow_private_ips: true }  // for the placeholders
+/// provide {
+///     aiogram.client.ProxiedHosts.Table, aiogram.client.ProxiedLookup,
+///     std.sys.Net = aiogram.client.Net.Proxied(move chain), http.Client.Reactor(config), ..
+/// } { .. }
+/// ```
+namespace aiogram.client
+
+@derive(Copy, Eq, Show)
+pub enum ProxyKind { Socks4, Socks5, Http }
+
+/// One proxy server. [[ProxyServer.parse]] reads `scheme://[user:password@]host:port`.
+@derive(Eq)
+pub struct ProxyServer {
+    pub kind: ProxyKind,
+    pub host: str,
+    pub port: u16,
+    pub username: str = "",
+    pub password: str = "",
+}
+
+@derive(Eq, Show)
+pub struct BadProxy { pub message: str }
+
+pub fn ProxyServer.parse(url: str) -> ProxyServer fails { BadProxy } {
+    let at = url.find("://") catch { _ => fail BadProxy { message: "Invalid scheme component: " } }
+    let scheme = url[0..at].clone()
+    let kind: ProxyKind = match scheme {
+        "socks4" => .Socks4,
+        "socks5" => .Socks5,
+        "http" => .Http,
+        _ => fail BadProxy { message: "Invalid scheme component: $scheme" },
+    }
+    let rest = url[at + 3..url.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    rest = rest[0..slash].clone()
+    let username = ""
+    let password = ""
+    // The password may contain `@` only percent-encoded, but the last one always ends it.
+    let mark: Option<u64> = .None
+    for i in 0..rest.len() { if rest.byte(i) == '@' { mark = .Some(i) } }
+    if mark is .Some(i) {
+        let login = rest[0..i].clone()
+        rest = rest[i + 1..rest.len()].clone()
+        let colon = login.find(":") ?? login.len()
+        // Python drops both unless both are given.
+        if colon < login.len() {
+            username = unquote(login[0..colon].clone())?
+            password = unquote(login[colon + 1..login.len()].clone())?
+        }
+    }
+    let colon: Option<u64> = .None
+    for i in 0..rest.len() { if rest.byte(i) == ':' { colon = .Some(i) } }
+    let .Some(c) = colon else { fail BadProxy { message: "Invalid port component" } }
+    let host = rest[0..c].clone()
+    if host.len() > 2 && host.byte(0) == '[' { host = host[1..host.len() - 1].clone() }
+    if host.is_empty() { fail BadProxy { message: "Empty host component" } }
+    let port = std.num.parse_u64(rest[c + 1..rest.len()].clone()) catch { _ => fail BadProxy { message: "Invalid port component" } }
+    if port > 65535 { fail BadProxy { message: "Invalid port component" } }
+    ProxyServer { kind, host: move host, port: port.to_u16(), username: move username, password: move password }
+}
+priv fn unquote(s: str) -> str fails { BadProxy } {
+    let out: str = ""
+    std.url.decode_segment(s, mut out) catch { _ => fail BadProxy { message: "Invalid credentials" } }
+    move out
+}
+
+/// Names behind the placeholder addresses handed to the HTTP client.
+pub shareable service ProxiedHosts {
+    /// The placeholder address of `host`, the same one every time.
+    fn address_of(host: str) -> str
+    fn name_of(address: str) -> Option<str>
+}
+
+/// Placeholders are in 198.18.0.0/15, which is reserved for benchmarks and never routed.
+pub layer ProxiedHosts.Table: ProxiedHosts {
+    let names: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+
+    fn address_of(host: str) -> str {
+        let index: u64 = names.with { mut all =>
+            let at: Option<u64> = .None
+            for i in 0..all.len() { if all[i] == host { at = .Some(i) } }
+            match at { .Some(i) => i, .None => { all.push(host.clone()); all.len() - 1 } }
+        }
+        placeholder(index)
+    }
+    fn name_of(address: str) -> Option<str> {
+        names.with { mut all =>
+            let found: Option<str> = .None
+            for i in 0..all.len() { if placeholder(i) == address { found = .Some(all[i].clone()) } }
+            move found
+        }
+    }
+}
+priv fn placeholder(i: u64) -> str { "198.${18 + (i / 65536) % 2}.${(i / 256) % 256}.${i % 256}" }
+
+/// Resolves nothing: literals stay, names get placeholders for [[Net.Proxied]].
+pub layer ProxiedLookup: http.HostLookup needs { ProxiedHosts } {
+    fn resolve(host: str) -> Vec<str> {
+        if (try std.sys.IpAddr.parse(host)) is .Ok(_) { return [host.clone()] }
+        [ProxiedHosts.address_of(host)]
+    }
+}
+
+/// Seconds to connect to a proxy and to get its answer.
+pub const PROXY_TIMEOUT: i64 = 60
+
+/// Dials every connection through `chain`, the first proxy first.
+pub layer Net.Proxied(move chain: Vec<ProxyServer>): std.sys.Net needs { std.sys.Net, std.sys.Dns, std.sys.Clock, ProxiedHosts } {
+    fn connect(addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        tunnel(chain, addr)?
+    }
+    // The handshake with the proxy is done here at once, so the client sees a ready connection.
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let fd = tunnel(chain, addr)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        .Connected(move fd)
+    }
+    ..
+}
+
+priv fn proxy_error(why: str) -> std.sys.IoError {
+    std.sys.IoError { path: "proxy: $why", kind: .Other { code: std.os.ECONNREFUSED } }
+}
+
+priv fn tunnel(chain: [ProxyServer], addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock, ProxiedHosts } fails { std.sys.IoError } {
+    let ip = addr.ip().text()
+    let target = ProxiedHosts.name_of(ip) ?? ip
+    if chain.is_empty() { return std.sys.Net.connect(addr, .None)? }
+    let deadline = std.sys.Clock.now() + PROXY_TIMEOUT.to_u64() * 1_000_000_000
+    let first: std.sys.IpAddr = match (try std.sys.IpAddr.parse(chain[0].host)) {
+        .Ok(a) => a,
+        .Err(_) => {
+            let found = std.sys.Dns.resolve(chain[0].host) catch { _ => fail proxy_error("can't resolve ${chain[0].host}") }
+            if found.is_empty() { fail proxy_error("can't resolve ${chain[0].host}") }
+            std.sys.IpAddr.parse(found[0]) catch { _ => fail proxy_error("bad address ${found[0]}") }
+        },
+    }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.from_ip(first, chain[0].port), .Some(std.os.Timespec { sec: PROXY_TIMEOUT, nsec: 0 }))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    for i in 0..chain.len() {
+        // Each proxy is asked for the next one, the last for the target itself.
+        if i + 1 < chain.len() { handshake(fd, chain[i], chain[i + 1].host, chain[i + 1].port, deadline)? }
+        else { handshake(fd, chain[i], target, addr.port(), deadline)? }
+    }
+    fd
+}
+
+priv fn handshake(fd: std.os.Fd, proxy: ProxyServer, host: str, port: u16, deadline: u64) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    match proxy.kind {
+        .Http => {
+            std.sys.Net.send(fd, std.bytes.of_str(http_connect_request(proxy, host, port)))?
+            let head = std.bytes.Bytes.new()
+            // One byte at a time: what follows the empty line already belongs to the tunnel.
+            while !std.bytes.ends_with(head, b"\r\n\r\n") {
+                if head.len() > 65_536 { fail proxy_error("the answer is too long") }
+                read_exact(fd, mut head, 1, deadline)?
+            }
+            let line = (std.text.from_utf8_lossy(head)).lines()[0].clone()
+            let status = line.split(" ")
+            if status.len() < 2 || status[1] != "200" { fail proxy_error("$line") }
+        },
+        .Socks4 => {
+            std.sys.Net.send(fd, socks4_request(proxy, host, port)?)?
+            let reply = std.bytes.Bytes.new()
+            read_exact(fd, mut reply, 8, deadline)?
+            let r = reply.view_of()
+            if r[0] != 0 || r[1] != 90 { fail proxy_error("SOCKS4 refused the request, code ${r[1]}") }
+        },
+        .Socks5 => {
+            let with_login = proxy.username.len() > 0 && proxy.password.len() > 0
+            std.sys.Net.send(fd, if with_login { b"\x05\x02\x00\x02" } else { b"\x05\x01\x00\x00" }[0..if with_login { 4 } else { 3 }])?
+            let choice = std.bytes.Bytes.new()
+            read_exact(fd, mut choice, 2, deadline)?
+            let method = choice.view_of()[1]
+            if choice.view_of()[0] != 5 { fail proxy_error("not a SOCKS5 server") }
+            if method == 2 && with_login {
+                let login = std.bytes.Bytes.new()
+                if proxy.username.len() > 255 || proxy.password.len() > 255 { fail proxy_error("the login is too long") }
+                login.push_byte(1)
+                login.push_byte(proxy.username.len().to_u8())
+                login.push_str(proxy.username)
+                login.push_byte(proxy.password.len().to_u8())
+                login.push_str(proxy.password)
+                std.sys.Net.send(fd, login)?
+                let verdict = std.bytes.Bytes.new()
+                read_exact(fd, mut verdict, 2, deadline)?
+                if verdict.view_of()[1] != 0 { fail proxy_error("Username and password authentication failure") }
+            } else if method != 0 { fail proxy_error("No acceptable authentication methods were offered") }
+            std.sys.Net.send(fd, socks5_request(host, port)?)?
+            let head = std.bytes.Bytes.new()
+            read_exact(fd, mut head, 4, deadline)?
+            if head.view_of()[1] != 0 { fail proxy_error(socks5_reason(head.view_of()[1])) }
+            let kind = head.view_of()[3]
+            let rest = std.bytes.Bytes.new()
+            if kind == 3 {
+                read_exact(fd, mut rest, 1, deadline)?
+                let n = rest.view_of()[0].to_u64()
+                read_exact(fd, mut rest, n + 2, deadline)?
+            } else { read_exact(fd, mut rest, if kind == 4 { 18 } else { 6 }, deadline)? }
+        },
+    }
+}
+
+priv fn read_exact(fd: std.os.Fd, mut into: std.bytes.Bytes, n: u64, deadline: u64) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let want = into.len() + n
+    while into.len() < want {
+        let got = std.sys.Net.recv_upto(fd, mut into, want - into.len()) catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .WouldBlock) { fail std.sys.IoError { kind, path } }
+                if std.sys.Clock.now() > deadline { fail proxy_error("Proxy connection timed out") }
+                std.time.sleep(std.time.millis(2))
+                continue
+            }
+        }
+        if got == 0 { fail proxy_error("Connection closed unexpectedly") }
+    }
+    std.sys.Net.set_nonblocking(fd, false)?
+}
+
+/// The `CONNECT` request an HTTP proxy gets.
+pub fn http_connect_request(proxy: ProxyServer, host: str, port: u16) -> str {
+    let authority = if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
+    let login = if proxy.username.len() > 0 && proxy.password.len() > 0 {
+        "Proxy-Authorization: Basic ${std.enc.base64_str(std.bytes.of_str("${proxy.username}:${proxy.password}"), .Standard)}\r\n"
+    } else { "" }
+    "CONNECT $authority HTTP/1.1\r\nHost: $authority\r\nUser-Agent: $USER_AGENT\r\n$login\r\n"
+}
+/// The SOCKS4 request, SOCKS4a when `host` is a name.
+pub fn socks4_request(proxy: ProxyServer, host: str, port: u16) -> Vec<u8> fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(4)
+    out.push_byte(1)
+    out.push_u16_be(port)
+    let v4 = try std.sys.Ipv4Addr.parse(host)
+    if v4 is .Ok(a) { out.push_bytes(a.octets()) } else {
+        if host.contains(":") { fail proxy_error("IPv6 is not supported by SOCKS4") }
+        out.push_bytes(b"\x00\x00\x00\x01")
+    }
+    out.push_str(proxy.username)
+    out.push_byte(0)
+    if !(v4 is .Ok(_)) {
+        out.push_str(host)
+        out.push_byte(0)
+    }
+    out.into_vec()
+}
+/// The SOCKS5 `CONNECT` request.
+pub fn socks5_request(host: str, port: u16) -> Vec<u8> fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x05\x01\x00")
+    match (try std.sys.IpAddr.parse(host)) {
+        .Ok(.V4(a)) => { out.push_byte(1); out.push_bytes(a.octets()) },
+        .Ok(.V6(a)) => { out.push_byte(4); out.push_bytes(a.octets()) },
+        .Err(_) => {
+            if host.len() > 255 { fail proxy_error("the host name is too long") }
+            out.push_byte(3)
+            out.push_byte(host.len().to_u8())
+            out.push_str(host)
+        },
+    }
+    out.push_u16_be(port)
+    out.into_vec()
+}
+priv fn socks5_reason(code: u8) -> str {
+    match code {
+        1 => "General SOCKS server failure",
+        2 => "Connection not allowed by ruleset",
+        3 => "Network unreachable",
+        4 => "Host unreachable",
+        5 => "Connection refused",
+        6 => "TTL expired",
+        7 => "Command not supported, or protocol error",
+        8 => "Address type not supported",
+        _ => "Unknown error",
+    }
+}

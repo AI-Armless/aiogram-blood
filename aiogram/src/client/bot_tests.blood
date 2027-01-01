@@ -28,7 +28,7 @@ test "defaults are resolved and empty fields dropped" {
         let bot = aiogram.Bot.new("42:TEST", move options)?
         let r = bot.build_request(aiogram.methods.SendMessage { chat_id: .Some(.Username("@c")), text: "x" })?
         let shown = [ "${f.0}=${aiogram.client.form_value(f.1)}" for f in r.fields ]
-        assert std.text.join(shown, "|") == r#"chat_id=@c|text=x|parse_mode=HTML|link_preview_options={"is_disabled":true}"#
+        assert std.text.join(shown, "|") == r#"chat_id=@c|text=x|parse_mode=HTML|link_preview_options={"is_disabled":true}|disable_web_page_preview=true"#
     }
 }
 
