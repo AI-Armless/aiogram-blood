@@ -100,7 +100,7 @@ class Delta:
     """A delay from now. The port gets the date it stands for, as its Clock.OfWorld makes one."""
     def __init__(self, n): self.n = n
 TEXTS = ["hi", "x", "привет 😀", "a\nb", "it's", " ", "", "  \n", "l" * 70, "/start now", "<b>"]
-HTML = ["<b>bold</b> x", "<i>😀</i>", "<b> </b>", "a <a href='tg://user?id=1000'>u</a>", "<b>x", "plain", "<code>a</code>&lt;", ""]
+HTML = ["<b>bold</b> x", "<i>😀</i>", "<b> </b>", "a <a href='tg://user?id=1000'>u</a>", "<b>x", "plain", "<code>a</code>&lt;", "", "<tg-time unix='1' format='rr'>x</tg-time>"]
 MD = ["*bold* x", "_😀_", "__u__", "* *", "x\\.", "*x", "plain", "`c`", ""]
 def text_args(o, name="text", mode="parse_mode", entities="entities", required=False):
     if not required and some(.45): return
@@ -131,8 +131,8 @@ def media(kinds):
     if k != "live_photo" and k != "photo" and some(.2): o["thumbnail"] = upload()
     return o
 def checklist(): return {"title": R.choice(["L", "<b>L</b>"]), "parse_mode": R.choice(["HTML", "none"]), "tasks": [{"id": i, "text": R.choice(["t", "<i>t</i>"]), "parse_mode": "HTML"} for i in range(1, R.randrange(2, 4))], **({"others_can_add_tasks": True} if some(.3) else {})}
-def rich(): return R.choice([{"html": "<p>x</p>"}, {"markdown": "x"}, {"blocks": [{"type": "paragraph", "text": "x"}]}, {"blocks": [{"type": "photo", "photo": {"type": "photo", "media": file(), "has_spoiler": True}}, {"type": "divider"}], "is_rtl": True},
-    {"blocks": [{"type": "section_heading", "text": "h", "size": 2}, {"type": "footer", "text": ["a", {"type": "bold", "text": "b"}]}]}])
+def rich(): return obj(TY["InputRichMessage"], 1) if some(.3) else R.choice([{"html": "<p>x</p>"}, {"markdown": "x"}, {"blocks": [{"type": "paragraph", "text": "x"}]}, {"blocks": [{"type": "photo", "photo": {"type": "photo", "media": file(), "has_spoiler": True}}, {"type": "divider"}], "is_rtl": True},
+    {"blocks": [{"type": "heading", "text": "h", "size": 2}, {"type": "footer", "text": ["a", {"type": "bold", "text": "b"}]}]}])
 def date(w, n=None):
     n = R.choice([-5, 0, 10, 29, 30, 31, 60, 3600, 86400, 366 * 86400, 366 * 86400 + 1, 400 * 86400]) if n is None else n
     return R.choice([Delta(n), int(w.now.timestamp() // 1) + n, int(w.now.timestamp() // 1) + n]) if some(.95) else 0
@@ -167,9 +167,11 @@ def obj(m, depth=0): return {f["wire"]: val(f["t"], depth, f["name"]) for f in m
 BOT = 42
 class Aim:
     """Picks arguments that make sense in the world as it is, and now and then ones that don't."""
-    def __init__(self, env): self.env, self.w = env, env.world
+    def __init__(self, env): self.env, self.w, self.right = env, env.world, None
+    def may(self, c): return self.right is None or c.type == "private" or not self.env.enforce_bot_rights or MO.holds_right(c, BOT, self.right.right_in(c.type))
     def chat(self, *kinds, want=None):
         cs = list(self.w.chats.values()); good = [c for c in cs if (not kinds or c.type in kinds) and (want is None or want(c))]
+        if some(.6): good = [c for c in good if self.may(c)] or good
         return R.choice(good if good and some(.9) else cs)
     def ref(self, c):
         if some(.015): return R.choice([404, "@nobody", self.w.bot_user.id, *[u for u in self.w.users if u not in self.w.chats][:1]])
@@ -185,7 +187,7 @@ class Aim:
     def message_id(self, c, want=None):
         m = self.message(c, want); return m.message_id if m else R.choice([0, 1, 2, 999])
     def thread(self, c): return R.choice([*c.topics, *c.topics, *c.deleted_topic_ids, 1]) if (c.topics or c.deleted_topic_ids) and some(.95) else R.choice([1, 77])
-    def own(self, m): return m.from_user is not None and m.from_user.id == BOT and m.forward_origin is None or m.sender_business_bot is not None or m.chat.type == "channel"
+    def own(self, m): return some(.03) or m.from_user is not None and m.from_user.id == BOT and m.forward_origin is None or m.sender_business_bot is not None or m.chat.type == "channel"
     def connection(self): return R.choice(list(self.w.business_connections)) if self.w.business_connections and some(.97) else "nope"
 def place(a, o, c, name):
     """The fields every send shares."""
@@ -280,7 +282,7 @@ def target(a, want, **more):
     b = m.business_connection_id if m else None
     if b and some(.95): o["business_connection_id"] = b
     elif some(.02): o["business_connection_id"] = a.connection()
-    if some(.01): o["inline_message_id"] = "i"
+    if some(.01) and "checklist" not in more: o["inline_message_id"] = "i"
     if some(.5): o["reply_markup"] = keyboard()
     return o, c, m
 def text_of(o):
@@ -294,12 +296,21 @@ captioned = lambda m: any(getattr(m, f) is not None for f in MO.CAPTIONED_FIELDS
 def g_edit_caption(a): o = target(a, captioned)[0]; caption_of(o); return o
 def g_edit_markup(a): return target(a, lambda m: True)[0]
 ALL_MEDIA = ["photo", "video", "audio", "document", "animation", "live_photo"]
-def g_edit_media(a): return target(a, lambda m: any(getattr(m, f) is not None for f in MO._MEDIA_EDIT_SOURCES), media=media(ALL_MEDIA))[0]
+def g_edit_media(a):
+    album = [(c, m) for c in a.w.chats.values() for m in c.messages if m.media_group_id and a.own(m)]
+    if album and some(.4): c, m = R.choice(album); return {"chat_id": a.ref(c), "message_id": m.message_id, "media": media(ALL_MEDIA)}
+    return target(a, lambda m: any(getattr(m, f) is not None for f in MO._MEDIA_EDIT_SOURCES), media=media(ALL_MEDIA))[0]
 live = lambda m: m.location is not None and m.location.live_period
 def g_edit_live(a):
     o = target(a, live)[0]; point(o)
-    if some(.5): o["live_period"] = R.choice([60, 3600, 86400, 90000, 200000, 0x7FFFFFFF, 90 * 86400 + 5])
+    if some(.6): o["live_period"] = R.choice([60, 3600, 86400, 90000, 200000, 0x7FFFFFFF, 90 * 86400, 90 * 86400 + 5])
     return o
+def g_stop_poll(a):
+    if some(.15):
+        for c in a.w.chats.values():
+            for m in c.messages:
+                if m.poll and m.forward_origin: return {"chat_id": c.id, "message_id": m.message_id}
+    o = target(a, lambda m: m.poll and m.poll.id in a.w.polls)[0]; o.pop("inline_message_id", None); return o
 def g_edit_ephemeral(kind):
     def make(a):
         c = a.chat("group", "supergroup", want=lambda c: any(c.sent_ephemeral.values())); sent = [m for ms in c.sent_ephemeral.values() for m in ms]; m = R.choice(sent) if sent and some(.95) else None
@@ -327,13 +338,14 @@ def in_chat(*kinds, want=None, **make):
 MODERATED = ("supergroup", "channel", "group")
 maybe = lambda p, f: lambda a, c: f(a, c) if some(p) else None
 member = lambda a, c: a.user(c)
-def g_promote(a): c = a.chat("supergroup", "channel"); return {"chat_id": a.ref(c), "user_id": a.user(c), **(flags(T.ChatAdministratorRights, .4) if some(.75) else {n: False for n in T.ChatAdministratorRights.model_fields} if some(.5) else {})}
+def promoted(c): return [u for u, m in c.members.items() if m.promoted_by not in (None, BOT)]
+def g_promote(a): c = a.chat("supergroup", "channel"); return {"chat_id": a.ref(c), "user_id": R.choice(promoted(c)) if promoted(c) and some(.3) else a.user(c), **(flags(T.ChatAdministratorRights, .4) if some(.75) else {n: False for n in T.ChatAdministratorRights.model_fields} if some(.5) else {})}
 def perms(a, c): return dict.fromkeys(T.ChatPermissions.model_fields, True) if some(.2) else flags(T.ChatPermissions, .5)
 def topic_call(*more, kinds=("supergroup",), **make):
     def go(a): c = a.chat(*kinds, want=lambda c: c.topics or c.deleted_topic_ids); return {"chat_id": a.ref(c), "message_thread_id": a.thread(c), **{k: v for k, v in ((k, f(a, c)) for k, f in make.items()) if v is not None}}
     return go
 forum = lambda c: c.is_forum
-def link_of(primary=False): return lambda a, c: R.choice([l.invite_link for l in c.invite_links if not primary or l.subscription_period] or ["https://t.me/+x"]) if some(.95) else "https://t.me/+nope"
+def link_of(primary=False): return lambda a, c: R.choice([l.invite_link for l in c.invite_links if not primary or l.subscription_period or some(.3)] or ["https://t.me/+x"]) if some(.95) else "https://t.me/+nope"
 def scoped(**more):
     def go(a):
         o = {k: f() for k, f in more.items()}
@@ -389,14 +401,14 @@ text = lambda *vs: lambda a, c: R.choice(vs)
 MAKE = {name: sendable(name) for name in [*[c.__name__ for c in MO.MEDIA_FIELDS], "SendMessage", "SendMediaGroup", "SendPoll"]}
 MAKE.update(ForwardMessage=g_forward, ForwardMessages=g_forward_many, CopyMessage=g_copy, CopyMessages=g_copy_many, EditMessageText=g_edit_text, EditMessageCaption=g_edit_caption, EditMessageReplyMarkup=g_edit_markup,
     EditMessageMedia=g_edit_media, EditMessageLiveLocation=g_edit_live, StopMessageLiveLocation=lambda a: target(a, live)[0], EditMessageChecklist=lambda a: (lambda o: {"business_connection_id": "nope", **o})(target(a, lambda m: m.checklist, checklist=checklist())[0]),
-    StopPoll=lambda a: {k: v for k, v in target(a, lambda m: m.poll and m.poll.id in a.w.polls)[0].items() if k != "inline_message_id"},
+    StopPoll=g_stop_poll,
     EditEphemeralMessageText=g_edit_ephemeral("text"), EditEphemeralMessageCaption=g_edit_ephemeral("caption"), EditEphemeralMessageMedia=g_edit_ephemeral("media"), EditEphemeralMessageReplyMarkup=g_edit_ephemeral("markup"), DeleteEphemeralMessage=g_edit_ephemeral("delete"),
     DeleteMessage=g_delete, DeleteMessages=g_delete_many, PinChatMessage=g_pin, UnpinChatMessage=g_unpin, UnpinAllChatMessages=in_chat(), SendChatAction=in_chat(action=text("typing")),
     SetMessageReaction=g_react, DeleteMessageReaction=g_unreact(True), DeleteAllMessageReactions=g_unreact(False),
     BanChatMember=in_chat(*MODERATED, user_id=member, until_date=maybe(.5, lambda a, c: date(a.w))), UnbanChatMember=in_chat("supergroup", "channel", user_id=member, only_if_banned=maybe(.4, lambda a, c: some(.8))),
     RestrictChatMember=in_chat("supergroup", user_id=member, permissions=perms, use_independent_chat_permissions=maybe(.3, lambda a, c: some(.7)), until_date=maybe(.5, lambda a, c: date(a.w))), PromoteChatMember=g_promote,
     LeaveChat=in_chat(want=lambda c: some(.3)), GetChatMember=in_chat(user_id=member), GetChat=in_chat(), GetChatMemberCount=in_chat(), GetChatAdministrators=in_chat(return_bots=maybe(.4, lambda a, c: some(.7))),
-    SetChatAdministratorCustomTitle=in_chat("supergroup", user_id=lambda a, c: R.choice([u for u, m in c.members.items() if m.status in ("administrator", "creator")] or [1000]) if some(.8) else a.user(c), custom_title=text("Boss", "")),
+    SetChatAdministratorCustomTitle=in_chat("supergroup", user_id=lambda a, c: R.choice(promoted(c)) if promoted(c) and some(.3) else R.choice([u for u, m in c.members.items() if m.status in ("administrator", "creator")] or [1000]) if some(.8) else a.user(c), custom_title=text("Boss", "")),
     SetChatMemberTag=in_chat("supergroup", "group", user_id=member, tag=maybe(.8, text("tag", ""))), SetChatTitle=in_chat(*MODERATED, title=text("New", "Имя", "")), SetChatDescription=in_chat(*MODERATED, description=maybe(.8, text("about", ""))),
     SetChatPermissions=in_chat("group", "supergroup", permissions=perms, use_independent_chat_permissions=maybe(.3, lambda a, c: some(.7))), SetChatStickerSet=in_chat("supergroup", sticker_set_name=text("p")), DeleteChatStickerSet=in_chat("supergroup"), DeleteChatPhoto=in_chat(*MODERATED),
     ApproveChatJoinRequest=in_chat(want=lambda c: c.join_requests, user_id=lambda a, c: R.choice([*c.join_requests] or [1000]) if some(.9) else a.user(c)), DeclineChatJoinRequest=in_chat(want=lambda c: c.join_requests, user_id=lambda a, c: R.choice([*c.join_requests] or [1000]) if some(.9) else a.user(c)),
@@ -421,11 +433,26 @@ MAKE.update(ForwardMessage=g_forward, ForwardMessages=g_forward_many, CopyMessag
     GiftPremiumSubscription=lambda a: {"user_id": a.user(), "month_count": 3, "star_count": 1000}, GetBusinessAccountStarBalance=business(), TransferBusinessAccountStars=business(star_count=lambda a: 10), GetBusinessConnection=business(),
     ReadBusinessMessage=lambda a: (lambda c: {"business_connection_id": a.connection(), "chat_id": c.id if some(.97) else 404, "message_id": a.message_id(c)})(a.chat("private")), DeleteBusinessMessages=g_delete_business)
 assert set(MAKE) == set(MODELED), set(MODELED) ^ set(MAKE)
+def first(a, name):
+    """A call that makes the thing `name` needs, when there is none yet."""
+    w = a.w; bot_messages = [m for c in w.chats.values() for m in c.messages if a.own(m)]
+    if "Ephemeral" in name and not any(ms for c in w.chats.values() for ms in c.sent_ephemeral.values()):
+        groups = [c for c in w.chats.values() if c.type in ("group", "supergroup")]
+        if not groups: return None
+        c = R.choice(groups); kind = R.choice(["SendPhoto", "SendMessage", "SendVideo"]) if "Caption" not in name else "SendPhoto"
+        return kind, {"chat_id": c.id, "ephemeral_message_parameters": {"receiver_user_id": a.user(c)}, **({"text": "secret"} if kind == "SendMessage" else {"photo" if kind == "SendPhoto" else "video": "x", "caption": "c"})}
+    if "LiveLocation" in name and not any(live(m) for m in bot_messages): return "SendLocation", {"chat_id": a.chat().id, "latitude": 1.5, "longitude": 2.5, "live_period": R.choice([3600, 86400, 0x7FFFFFFF])}
+    if name == "EditMessageChecklist" and not any(m.checklist for m in bot_messages) and w.business_connections: return "SendChecklist", {"chat_id": a.chat("private").id, "business_connection_id": a.connection(), "checklist": checklist()}
+    if name == "EditChatSubscriptionInviteLink" and not any(l.subscription_period for c in w.chats.values() for l in c.invite_links): return "CreateChatSubscriptionInviteLink", MAKE["CreateChatSubscriptionInviteLink"](a)
+    if name == "StopPoll" and not any(m.poll and not m.poll.is_closed for m in bot_messages): return "SendPoll", {"chat_id": a.chat().id, "question": "Q", "options": ["a", "b"]}
+    if "Forum" in name and "General" not in name and name != "CreateForumTopic" and not any(c.topics for c in w.chats.values()): return "CreateForumTopic", MAKE["CreateForumTopic"](a)
+    if name.startswith("EditMessage") and not bot_messages: return "SendPhoto", {"chat_id": a.chat().id, "photo": "x"}
+    return None
 def arguments(a, name):
     if name in MAKE: return MAKE[name](a)
-    o = obj(ME[name])
-    for f in ("chat_id", "user_id"):
-        if f in o: o[f] = a.ref(a.chat()) if f == "chat_id" and not any(x["name"] == f and x["t"]["k"] == "i64" for x in ME[name]["fields"]) else a.user()
+    o = obj(ME[name]); c = a.chat()
+    if "user_id" in o: o["user_id"] = a.user()
+    if "chat_id" in o: o["chat_id"] = c.id if any(x["name"] == "chat_id" and x["t"]["k"] == "i64" for x in ME[name]["fields"]) else a.ref(c)
     return o
 def for_python(v):
     if isinstance(v, dict): return {k: for_python(x) for k, x in v.items()}
@@ -470,7 +497,7 @@ def declared(s, b, ids):
     for c in list(chats):
         if some(.25): quiz = some(.3); put("poll", lambda: (b.add_poll(chats[c], "Q?", ["a", "b"], type="quiz" if quiz else None, correct_option_ids=[1] if quiz else None), len(b.polls) - 1)[1], chat=c, text="Q?", words=["a", "b"], word="quiz" if quiz else None, ids=[1] if quiz else None)
         if chats[c].type == "private" and some(.15): put("topic", lambda: (b.add_topic(chats[c], "P"), len(b.topics) - 1)[1], chat=c, name="P")
-    for _ in range(R.randrange(0, 3)): u = R.choice(users); put("business", lambda: b.add_business_connection(specs[u]).id, user=u)
+    for _ in range(R.choice([0, 1, 1, 1, 2, 2])): u = R.choice(users); put("business", lambda: b.add_business_connection(specs[u]).id, user=u)
     if some(.3): ids = R.sample(list(chats), R.randrange(1, len(chats) + 1)); put("community", lambda: b.add_community("Com", chats=[chats[i] for i in ids]).id, name="Com", ids=ids)
     for n in "pq":
         if some(.6): k = R.randrange(0, 4); put("stickers", lambda: b.add_sticker_set(n, "Pack", stickers=k) is None or True, name=n, n=k)
@@ -496,7 +523,7 @@ def user_content(w, now):
     return o
 def g_scene(env):
     """Something users do, as a step for the port and an action on Python's world."""
-    w = env.world; a = Aim(env); k = R.choice(["message"] * 9 + ["command"] * 2 + ["query"] * 2 + ["advance"] * 4 + ["join"] * 2 + ["react"] * 2 + ["charge", "ephemeral_callback", "vote", "membership", "membership", "forum", "privacy"]); c = a.chat(); u = a.user(c)
+    w = env.world; a = Aim(env); k = R.choice(["message"] * 9 + ["command"] * 2 + ["query"] * 2 + ["advance"] * 4 + ["join"] * 2 + ["react"] * 2 + ["charge", "ephemeral_callback", "vote", "membership", "membership", "membership", "forum", "privacy", "close", "close"]); c = a.chat(); u = a.user(c)
     if u not in w.users: u = 1000
     now = int(w.now.timestamp() // 1); op = {"op": k, "chat": c.id, "user": u}
     if k == "advance":
@@ -542,7 +569,10 @@ def g_scene(env):
         elif k == "membership":
             m = c.member(u)
             if some(.7): op["word"] = R.choice(["member", "left", "member", "administrator"]); m.join_or_leave(op["word"])
-            if m.status == "administrator" and some(.5): op["some"] = R.choice([1001, BOT]); m.promoted_by = op["some"]
+            if m.status == "administrator" and some(.6): op["some"] = R.choice([1001, 1001, BOT]); m.promoted_by = op["some"]
+        elif k == "close":  # an administrator closes or hides a topic
+            f = a.chat("supergroup", want=lambda c: c.is_forum); t = R.choice([0, *range(len(f.topics))]) if not f.topics or some(.3) else R.randrange(len(f.topics)) + 1; topic = f.general_topic if t == 0 else list(f.topics.values())[t - 1]
+            op.update(chat=f.id, n=t, flag=some(.8)); topic.is_closed = op["flag"]; topic.is_hidden = t == 0 and op["flag"]
         elif k == "forum": op["chat"], op["flag"] = (lambda f: (f.id, not f.is_forum if f.type == "supergroup" else f.is_forum))(a.chat("supergroup")); w.chats[op["chat"]].is_forum = op["flag"]
         else: op["flag"] = some(.5); w.bot_group_privacy = op["flag"]
         return True
@@ -565,12 +595,9 @@ async def live_one(n):
     want = [d[1] for d in made] + [(None, None, sections(env))]; aim = Aim(env)
     for _ in range(R.randrange(6, 14)):
         op, run = g_scene(env); answer = await run(); life["steps"].append(op); want.append((answer, None, sections(env)))
-    for _ in range(CALLS):
-        if some(.25): op, run = g_scene(env); answer = await run(); life["steps"].append(op); want.append((answer, None, sections(env))); continue
-        name = R.choice(ONLY) if ONLY else R.choice(MODELED) if some(.75) else R.choice([*MAKE][:22]) if some(.8) else R.choice(CHECKED) if some(.5) else R.choice(OTHER)
-        args = arguments(aim, name)
+    async def one(name, args):
         try: method = getattr(M, name).model_validate(for_python(args))
-        except pydantic.ValidationError as e: REACH["invalid " + name] += 1; continue
+        except pydantic.ValidationError: REACH["invalid " + name] += 1; return
         life["steps"].append({"op": "call", "name": name, "value": for_port(args, env.world)})
         try: answer = js(await env.bot(method)); REACH[name] += 1
         except TelegramAPIError as e:
@@ -579,6 +606,12 @@ async def live_one(n):
         except Exception as e: answer = f"#{type(e).__name__}: {e}"; REACH[name + " refused"] += 1; REFUSALS[name][type(e).__name__] += 1
         CLOCK[0] = int(env.world.now.timestamp() // 1); call = dump(env.calls.entries[-1]); CLOCK[0] = 0
         want.append((answer, call, sections(env)))
+    for _ in range(CALLS):
+        if some(.25): op, run = g_scene(env); answer = await run(); life["steps"].append(op); want.append((answer, None, sections(env))); continue
+        name = R.choice(ONLY) if ONLY else R.choice(MODELED) if some(.75) else R.choice([*MAKE][:22]) if some(.8) else R.choice(CHECKED) if some(.5) else R.choice(OTHER)
+        rule = MO.BOT_RIGHTS.get(getattr(M, name)); aim.right = rule; before = first(aim, name) if some(.85) else None
+        for name, args in ([before] if before else []) + [(name, None)]:
+            await one(name, arguments(aim, name) if args is None else args)
     await env.dispose(); CACHE.clear()
     return life, want
 

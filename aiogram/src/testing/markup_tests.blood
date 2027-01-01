@@ -265,6 +265,7 @@ test "empty and blank texts are refused in their turn" {
     assert refused(as_call("sendMessage", "{\"text\":\"\\t\"}")?) == "TEXT_MUST_BE_NON_EMPTY"
     assert refused(as_call("sendMessage", "{\"text\":\"x\"}")?) == "sent"
     assert refused(as_call("editMessageText", "{\"rich_message\":{}}")?) == "sent"
+    assert refused(as_call("editMessageText", "{\"text\":\"\",\"rich_message\":{}}")?) == "MESSAGE_TEXT_EMPTY"
     assert refused(as_call("sendPhoto", "{\"photo\":\"f\"}")?) == "sent"
     let parsed_to_nothing = apply_parse_modes(as_call("sendMessage", "{\"text\":\"*\\n*\",\"parse_mode\":\"MarkdownV2\"}")?, { _ => .None })?
     assert (try refuse_blank_text(parsed_to_nothing)) is .Err(_)

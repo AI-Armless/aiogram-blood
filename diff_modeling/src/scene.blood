@@ -117,6 +117,10 @@ priv fn act(mut e: aiogram.testing.Environment, s: Step) -> std.json.Value
             if s.some is .Some(by) { e.world.chats[c].members[m].promoted_by = .Some(by) }
         },
         "forum" => e.world.chats[c].is_forum = s.flag,
+        "close" => {
+            e.world.chats[c].topics[s.n.to_u64()].is_closed = s.flag
+            e.world.chats[c].topics[s.n.to_u64()].is_hidden = s.n == 0 && s.flag
+        },
         _ => return .Str("unknown"),
     }
     to_value(true)
