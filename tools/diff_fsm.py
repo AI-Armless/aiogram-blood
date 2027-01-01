@@ -322,7 +322,171 @@ def redis_urls():
     run("redis urls", jobs, want)
 
 
+def bson_cases():
+    """JSON data as BSON bytes, and documents with every BSON type back to JSON and to the same bytes."""
+    import bson, datetime
+    from bson import Binary, Code, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp
+    jobs, want = [], []
+    for _ in range(N * 10):
+        d = data()
+        if R.random() < .1: d["big"] = R.choice([2**63, -2**63 - 1, 2**64])
+        elif R.random() < .1: d["a\0b"] = 1
+        if "big" in d and "\\u0000" in json.dumps(d): d = {"big": d["big"]}  # one reason to refuse at a time
+        jobs.append(dict(op="bson", data=d)); want.append(attempt(lambda: bson.encode(d).hex()))
+    run("json to bson", jobs, want)
+    def special():
+        return R.choice([ObjectId(R.randbytes(12)), datetime.datetime(1970, 1, 1) + datetime.timedelta(milliseconds=R.randrange(-10**12, 10**13)), Binary(R.randbytes(R.randrange(9)), R.choice([0, 5, 128])), Binary(R.randbytes(16), 4),
+                         Binary(R.randbytes(5), 2), Decimal128(str(R.uniform(-1e9, 1e9))[:20]), Timestamp(R.randrange(2**32), R.randrange(2**32)), Regex("a.*ж", 2), MinKey(), MaxKey(), Code("f()"),
+                         Code("f()", {"x": 1}), Int64(5), Int64(2**40), float("nan"), float("inf"), float("-inf"), R.randrange(-2**31, 2**31), 1.0])
+    def doc(depth=0): return {text().replace("\0", "") or "k": (doc(depth + 1) if depth < 3 and R.random() < .2 else [special(), special()] if R.random() < .1 else special()) for _ in range(R.randrange(5))}
+    jobs, want, plain = [], [], 0
+    for _ in range(N * 10):
+        raw = bson.encode(doc()); jobs.append(dict(op="unbson", bytes=raw.hex()))
+        # A small Int64 comes back as an int32, like a Python int read from JSON; everything else keeps its type.
+        d = bson.decode(raw, bson.CodecOptions(datetime_conversion=bson.DatetimeConversion.DATETIME_MS))
+        def small(v): return isinstance(v, Int64) and -2**31 <= v < 2**31 or isinstance(v, dict) and any(map(small, v.values())) or isinstance(v, list) and any(map(small, v))
+        want.append("changed" if small(d) else "same")
+    p = subprocess.run([HOST], input=("\n".join(map(json.dumps, jobs)) + "\n").encode(), capture_output=True)
+    got = [l.split(" ")[0] for l in p.stdout.decode().split("\n")[:-1]]
+    if os.environ.get("BREAK"): want[0] += "#"
+    bad = [(j["bytes"], w, g) for j, w, g in zip(jobs, want, got + ["<none>"] * len(jobs)) if w != g]
+    results["bson types"] = (len(jobs), len(bad)); print(f"bson round trip of every type: {len(jobs)} cases, {len(jobs) - len(bad)} as expected, {len(bad)} differ")
+    for x in bad[:2]: print("  ", *x)
+    # Damaged documents must be refused by both or read by both, never crash the port.
+    jobs, both = [], []
+    for _ in range(N * 10):
+        raw = bytearray(bson.encode(doc()))
+        for _ in range(R.randrange(1, 4)): raw[R.randrange(len(raw))] = R.choice([0, 1, 255, R.randrange(256)])
+        if R.random() < .3: raw = raw[:R.randrange(len(raw))]
+        jobs.append(dict(op="unbson", bytes=bytes(raw).hex()))
+    p = subprocess.run([HOST], input=("\n".join(map(json.dumps, jobs)) + "\n").encode(), capture_output=True)
+    lines = p.stdout.decode().split("\n")[:-1]; refused = sum(l.startswith("!") for l in lines)
+    results["damaged bson"] = (len(jobs), int(p.returncode != 0 or len(lines) != len(jobs)))
+    print(f"damaged bson: {len(jobs)} documents, {len(lines)} answered without a crash ({refused} refused)")
+
+
+def mongo_urls():
+    from pymongo.uri_parser import parse_uri
+    jobs, want = [], []
+    for _ in range(N * 5):
+        auth = R.choice(["", "", "u:p@", "u%2Cx:p%40%3Ass@", "u@", "@", "a:b:c@", "u:%D0%B6@"])
+        hosts = ",".join(R.choice(["h", "Host.Example.com:5", "127.0.0.1:27018", "[::1]:9", "[::1]", "h:0", "h:x", "h:70000", ""] if R.random() < .2 else ["h", "h2:27019", "127.0.0.1", "[fe80::1]:5"]) for _ in range(R.choice([1, 1, 1, 2, 3])))
+        path = R.choice(["", "/", "/db", "/my.coll"])
+        q = R.sample(["authSource=x", "authMechanism=SCRAM-SHA-256", "replicaSet=rs0", "directConnection=true", "directConnection=false", "tls=true", "tls=false", "appName=me%20too", "connectTimeoutMS=5", "socketTimeoutMS=7",
+                      "serverSelectionTimeoutMS=100", "maxPoolSize=3", "w=2", "w=majority", "journal=true", "wTimeoutMS=9", "retryWrites=true", "foo=1", "tls=maybe", "readPreference=primary"], R.choice([0, 0, 1, 2, 4]))
+        if len({x.split("=")[0] for x in q}) < len(q): continue
+        url = R.choice(["mongodb"] * 9 + ["http"]) + "://" + auth + hosts + path + ("?" + "&".join(q) if q and path else "")
+        def expected():
+            r = parse_uri(url); o = {k.lower(): v for k, v in r["options"].items()}
+            if o.get("directconnection") and len(r["nodelist"]) > 1: raise ValueError("multiple hosts with directConnection")
+            concern = {k: o[n] for k, n in (("w", "w"), ("j", "journal")) if n in o}
+            concern = {k: v for x in q for k, n in (("w", "w"), ("j", "journal")) for v in [o.get(n)] if x.lower().startswith(n + "=")}
+            if "wtimeoutms" in o: concern["wtimeout"] = o["wtimeoutms"]
+            return "|".join(map(str, [",".join(f"{h}:{p}" for h, p in r["nodelist"]), r["username"] or "", r["password"] or "", o.get("authsource") or r["database"] or "admin", o.get("replicaset", ""), str(o.get("directconnection", False)).lower(),
+                str(o.get("tls", False)).lower(), o.get("appname", ""), o.get("connecttimeoutms", 20000), o.get("sockettimeoutms", 0), o.get("serverselectiontimeoutms", 30000), o.get("maxpoolsize", 100), json.dumps(concern, separators=(",", ":"))]))
+        jobs.append(dict(op="mongo_url", url=url))
+        try: want.append(expected())
+        except Exception: want.append("!")  # the texts differ, a refusal is a refusal
+    lines = subprocess.run([HOST], input=("\n".join(map(json.dumps, jobs)) + "\n").encode(), capture_output=True).stdout.decode().split("\n")[:-1]
+    got = ["!" if l.startswith("!") else l for l in lines]
+    if os.environ.get("BREAK"): want[1] += "#"
+    bad = [(j["url"], w, l) for j, w, g, l in zip(jobs, want, got, lines) if w != g]
+    results["mongo urls"] = (len(jobs), len(bad) + (len(lines) != len(jobs)))
+    print(f"mongo urls: {len(jobs)} cases, {len(jobs) - len(bad)} equal ({want.count('!')} refused by Python), {len(bad)} differ")
+    for x in bad[:3]: print("  ", *x, sep="\n     ")
+
+
+async def mongo_cases():
+    """The same programs through pymongo, motor and the port, each on a fake server of its own."""
+    import logging; logging.disable(logging.CRITICAL)
+    sys.path.insert(0, H); from fake_mongo import FakeMongo, Failure
+    from aiogram.fsm.storage.mongo import MongoStorage
+    from aiogram.fsm.storage.pymongo import PyMongoStorage
+    short = lambda out: SEP.join(p.split(", full error")[0] for p in out.split(SEP))
+    bad = {"results": [], "documents": [], "requests": []}; total = requests = refused = 0
+    for cls in (PyMongoStorage, MongoStorage):
+        for i in range(N // 2):
+            b = builder(); b["with_destiny"] |= R.random() < .8; steps = program(R.randrange(1, 20)); tail = R.choice(["", "/?w=majority", "/?w=2&journal=true&wTimeoutMS=50"])
+            if R.random() < .8:  # names that make mongod refuse the update are the exception
+                for s in steps:
+                    if "data" in s: s["data"] = {k.replace(".", "_").replace("$", "_").replace("\0", "") or "k": v for k, v in s["data"].items()}
+            fakes = [FakeMongo().start(), FakeMongo().start()]
+            if R.random() < .2:
+                for f in fakes: f.fail_next = [Failure(c, "X", f"made up {c}") for c in R.sample([50, 11000, 64, 2, 8000], R.randrange(1, 4))]; f.fail_next = f.fail_next
+                fakes[1].fail_next = list(fakes[0].fail_next)
+            st = cls.from_url(f"mongodb://127.0.0.1:{fakes[0].port}{tail}", key_builder=DefaultKeyBuilder(**b), db_name="db", collection_name="c")
+            steps = [s for s in steps if s["do"] != "close"]  # a closed pymongo client can't be used again
+            w = short(await perform(st, steps)); c = st.close()
+            if asyncio.iscoroutine(c): await c
+            job = dict(op="storage", kind="mongo", url=f"mongodb://127.0.0.1:{fakes[1].port}{tail}", db="db", collection="c", builder=b, steps=steps)
+            g = subprocess.run([HOST], input=(json.dumps(job) + "\n").encode(), capture_output=True).stdout.decode()[:-1]
+            if os.environ.get("BREAK") and i == 1: w += "#"; fakes[0].log[:1] = [b"x"]; fakes[0].data["x"] = 1
+            w = w.replace("\n", "\\n"); total += 1; requests += len(fakes[0].log); refused += w.count("!")
+            if w != g: bad["results"].append((job, w, g))
+            if repr(fakes[0].data) != repr(fakes[1].data): bad["documents"].append((job, fakes[0].data, fakes[1].data))
+            if fakes[0].log != fakes[1].log: bad["requests"].append((job, *next((x, y) for x, y in zip(fakes[0].log + [b""], fakes[1].log + [b""]) if x != y)))
+            for f in fakes: f.stop()
+    for k, v in bad.items():
+        results["mongo " + k] = (total if k == "results" else 0, len(v))
+        for x in v[:1]: print("  mongo", k, *map(lambda y: str(y)[:1200], x), sep="\n     ")
+    print(f"mongo storage against the fake server: {total} programs, {requests} requests ({refused} steps refused by Python): {', '.join(f'{len(v)} differ in {k}' for k, v in bad.items())}")
+
+
+async def mongo_connections():
+    """Logins, lost connections and elections. Python is asked too where it can be."""
+    sys.path.insert(0, H); from fake_mongo import FakeMongo, Failure
+    from aiogram.fsm.storage.pymongo import PyMongoStorage
+    from urllib.parse import quote_plus
+    k = storage_key("default"); wrong = []; n = 0
+    def port(url, steps):
+        job = dict(op="storage", kind="mongo", url=url, builder=dict(prefix="fsm", separator=":", with_destiny=True), steps=steps)
+        return subprocess.run([HOST], input=(json.dumps(job) + "\n").encode(), capture_output=True).stdout.decode()[:-1]
+    def check(what, ok, *info):
+        nonlocal n; n += 1
+        if not ok: wrong.append((what, *info))
+    once = [dict(do="set_state", key=k, state="x"), dict(do="get_state", key=k)]; good = f"ok{SEP}state x"
+    for i in range(max(10, N // 10)):
+        ascii_ = [chr(c) for c in range(32, 127)]; letters = ascii_ + list("жЁйßéñüőΩ漢字かなハングル한글Ặ")
+        user = "".join(R.choice(ascii_) for _ in range(R.randrange(1, 9))); password = "".join(R.choice(letters) for _ in range(R.randrange(1, 12))); source = R.choice(["admin", "users"])
+        f = FakeMongo(user, password, iterations=R.choice([4096, 15000])).start(); auth = f"{quote_plus(user)}:{quote_plus(password)}@127.0.0.1:{f.port}/?authSource={source}"
+        st = PyMongoStorage.from_url("mongodb://" + auth); check("pymongo logs in", await perform(st, once) == good); await st.close()
+        f.data.clear(); g = port("mongodb://" + auth, once); check("login", g == good and f.auth_db == source, user, password, g)
+        g = port(f"mongodb://{quote_plus(user)}:{quote_plus(password + 'x')}@127.0.0.1:{f.port}/?authSource={source}", once); check("wrong password", g.count("!OperationFailure: Authentication failed.") == 2, g); f.stop()
+    f = FakeMongo("u", "p").start(); g = port(f"mongodb://127.0.0.1:{f.port}", once); check("no login", "!OperationFailure: command update requires authentication" in g, g)
+    f = FakeMongo("u", "p", mechanisms=("SCRAM-SHA-1",)).start(); g = port(f"mongodb://u:p@127.0.0.1:{f.port}", once); check("only SCRAM-SHA-1", "has no SCRAM-SHA-256 credentials" in g, g)
+    g = port("mongodb://u:\u2168@127.0.0.1:1", once); check("no server", "ServerSelection" in g or "normalization" in g, g)
+    g = port("mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=50", once); check("no server", g.startswith("!ServerSelectionTimeoutError: "), g)
+    f = FakeMongo().start(); f.drop_next = 1; g = port(f"mongodb://127.0.0.1:{f.port}", once); check("a new connection that breaks is an error", g.startswith("!AutoReconnect: ") and g.endswith("state None"), g)
+    # The connection is good once, then the server drops it while it is idle: nobody notices.
+    f = FakeMongo().start(); orig = f.run; seen = []
+    def run_(cmd, state):
+        first = next(iter(cmd)); seen.append(first)
+        if first == "find" and seen.count("find") == 1: f.drop_next = 1
+        return orig(cmd, state)
+    f.run = run_; g = port(f"mongodb://127.0.0.1:{f.port}", [once[1], *once]); check("a dropped idle connection is replaced", g == f"state None{SEP}{good}" and f.connections == 2, g, f.connections)
+    # A replica set: the one that is asked first is a secondary that names the primary.
+    a, b = FakeMongo().start(), FakeMongo().start(); names = [f"127.0.0.1:{x.port}" for x in (a, b)]
+    role = lambda me, primary: (lambda: {"setName": "rs", "ismaster": names[me] == primary[0], "isWritablePrimary": names[me] == primary[0], "secondary": names[me] != primary[0], "hosts": names, "primary": primary[0], "me": names[me]})
+    primary = [names[1]]; a.extra, b.extra = role(0, primary), role(1, primary)
+    g = port(f"mongodb://{names[0]}/?replicaSet=rs", once); check("finds the primary", g == good and b.data and not a.data, g, a.data, b.data)
+    g = port(f"mongodb://{names[0]}/?replicaSet=other&serverSelectionTimeoutMS=50", once); check("another replica set", "belongs to replica set 'rs', not 'other'" in g, g)
+    g = port(f"mongodb://{names[0]}/?directConnection=true", [once[1]]); check("direct connection to a secondary", g == "state None" and a.log, g)
+    # An election between two requests.
+    steps = [*once, *once]; b.data.clear(); b.log.clear(); orig_b = b.run; count = [0]
+    def elected(cmd, state):
+        if next(iter(cmd)) in ("find", "update"):
+            count[0] += 1
+            if count[0] == 2: primary[0] = names[0]
+            if count[0] >= 2: raise Failure(10107, "NotWritablePrimary", "not primary")
+        return orig_b(cmd, state)
+    b.run = elected; a.log.clear(); g = port(f"mongodb://{','.join(names)}/?replicaSet=rs", steps); check("follows an election", g == f"ok{SEP}state None{SEP}{good}" and len(a.log) == 3, g, len(a.log))
+    f = FakeMongo(hello={"maxWireVersion": 5}).start(); g = port(f"mongodb://127.0.0.1:{f.port}/?serverSelectionTimeoutMS=50", once); check("an old server", "the server is too old" in g, g)
+    results["mongo connections"] = (n, len(wrong)); print(f"mongo connections against the fake server: {n} checks, {len(wrong)} failed")
+    for w in wrong[:5]: print("  ", *w, sep="\n     ")
+
+
 async def main():
+    bson_cases(); mongo_urls(); await mongo_cases(); await mongo_connections()
     keys(); strategies(); dumps(); groups(); redis_urls()
     jobs, want = await memory(); run("memory storage", jobs, want)
     if shutil.which("redis-server"):

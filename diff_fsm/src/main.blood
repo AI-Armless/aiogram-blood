@@ -5,7 +5,7 @@ pub fn main()
     needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { std.sys.IoError, std.Malformed }
 {
-    provide { tls.Disabled } {
+    provide { tls.Disabled, crypto.Unaudited } {
         let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
         let out = std.bytes.Bytes.new()
         for line in input.lines() {
@@ -20,6 +20,9 @@ pub fn main()
                     "group" => group(job),
                     "storage" => storage(job)?,
                     "lock" => lock(job)?,
+                    "bson" => bson(job)?,
+                    "unbson" => unbson(job)?,
+                    "mongo_url" => mongo_url(text(job, "url"))?,
                     _ => "unknown op",
                 }
             } catch {
@@ -106,7 +109,7 @@ fn group(j: std.json.Value) -> str {
     std.text.join(out, " | ")
 }
 
-fn storage(j: std.json.Value) -> str needs { aiogram.fsm.RedisHost } fails { aiogram.Error } {
+fn storage(j: std.json.Value) -> str needs { aiogram.fsm.mongo.MongoHost } fails { aiogram.Error } {
     let keys = key_builder(j.get_view("builder") ?? j)
     let ttl: Option<std.time.Duration> = match opt_int(j, "ttl") { .Some(s) => .Some(std.time.seconds(s)), .None => .None }
     match text(j, "kind") {
@@ -114,6 +117,10 @@ fn storage(j: std.json.Value) -> str needs { aiogram.fsm.RedisHost } fails { aio
         "redis" => {
             let options = aiogram.fsm.RedisOptions { key_builder: move keys, state_ttl: ttl, data_ttl: ttl }
             provide { aiogram.fsm.Storage.RedisUrl(text(j, "url"), options) } { steps(j) }
+        },
+        "mongo" => {
+            let options = aiogram.fsm.MongoOptions { key_builder: move keys, db_name: opt_text(j, "db") ?? "aiogram_fsm", collection_name: opt_text(j, "collection") ?? "states_and_data" }
+            provide { aiogram.fsm.Storage.MongoUrl(text(j, "url"), options) } { steps(j) }
         },
         _ => "unknown storage",
     }
@@ -182,4 +189,35 @@ fn touch(pool: aiogram.fsm.RedisPool, name: str, value: Option<str>) needs { aio
     let _ = pool.with_client { mut c =>
         match value { .Some(v) => try { c.set(name, v)?; true }, .None => try { c.del(name)? > 0 } }
     } catch { _ => false }
+}
+
+fn hex(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes {
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    move out
+}
+/// A JSON object as BSON.
+fn bson(j: std.json.Value) -> str fails { aiogram.Error } {
+    let out = std.bytes.Bytes.new()
+    if aiogram.fsm.mongo.Bson.from_json(j.get_view("data") ?? j)? is .Doc(fields) { aiogram.fsm.mongo.push_document(fields, mut out)? }
+    hex(out)
+}
+/// BSON as JSON, and whether it turns back into the same bytes.
+fn unbson(j: std.json.Value) -> str fails { aiogram.Error } {
+    let bytes = std.enc.hex_decode_vec(text(j, "bytes")) catch { _ => return "bad hex" }
+    let at: u64 = 0
+    let doc = aiogram.fsm.mongo.read_document(bytes, mut at)?
+    let value = aiogram.fsm.mongo.Bson.Doc(doc.clone()).to_json()
+    let again = std.bytes.Bytes.new()
+    if aiogram.fsm.mongo.Bson.from_json(value)? is .Doc(fields) { aiogram.fsm.mongo.push_document(fields, mut again)? }
+    "${if again.view_of() == bytes.view_of() { "same" } else { "changed" }} ${std.json.encode(value)}"
+}
+fn mongo_url(url: str) -> str fails { aiogram.Error } {
+    let c = aiogram.fsm.mongo.Config.from_url(url)?
+    let hosts = [ "${h.0}:${h.1}" for h in c.hosts ]
+    let concern = std.json.encode(aiogram.fsm.mongo.Bson.Doc(c.write_concern.clone()).to_json())
+    "${std.text.join(hosts, ",")}|${c.username}|${c.password}|${c.auth_source}|${c.replica_set}|${c.direct}|${c.tls}|${c.app_name}|${c.connect_timeout_ms}|${c.socket_timeout_ms}|${c.server_selection_timeout_ms}|${c.max_pool_size}|$concern"
 }

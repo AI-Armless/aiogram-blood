@@ -1,0 +1,310 @@
+namespace aiogram.fsm.mongo
+
+priv struct Conn { priv wire: Wire, priv last_id: u32 }
+priv struct State {
+    /// Connections nobody uses, the last used one on top.
+    priv idle: Vec<Conn>,
+    /// The primary that answered last.
+    priv primary: Option<(str, u16)>,
+}
+
+/// Connections to one MongoDB deployment, opened as they are needed.
+///
+/// ```blood
+/// let client = aiogram.fsm.mongo.Client.from_url("mongodb://user:password@localhost:27017")?
+/// defer client.close()
+/// provide { aiogram.fsm.Storage.Mongo(client, .{}) } { .. }
+/// ```
+pub struct Client {
+    priv config: Config,
+    priv state: std.sync.Shared<std.sync.Mutex<State>>,
+    priv permits: std.sync.Shared<std.sync.Semaphore>,
+}
+
+pub fn Client.new(move config: Config) -> Client {
+    let permits = if config.max_pool_size == 0 { 1_000_000 } else { config.max_pool_size }
+    Client {
+        config: move config,
+        state: std.sync.Shared.new_mutex(State { idle: Vec.new_linear<Conn>(), primary: .None }),
+        permits: std.sync.Shared.new(std.sync.Semaphore.new(permits)),
+    }
+}
+pub fn Client.from_url(url: str) -> Client fails { aiogram.Error } { Client.new(Config.from_url(url)?) }
+
+/// Closes the connections nobody is using. The client stays usable and opens new ones on demand.
+pub fn Client.disconnect(c: Client) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let idle = std.sync.Shared.with_mutex(c.state) { mut s => std.mem.replace(mut s.idle, Vec.new_linear<Conn>()) }
+    Vec.drain_with(move idle) { move conn => close_conn(move conn) }
+}
+/// Closes every connection. Nothing may use the client any more.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    c.disconnect()
+    let Client { state, permits, .. } = move c
+    std.sync.Shared.release(move permits)
+    std.sync.Shared.release_mutex_with(move state) { move s =>
+        let State { idle, .. } = move s
+        Vec.drain_with(move idle) { move conn => close_conn(move conn) }
+    }
+}
+priv fn close_conn(move c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Conn { wire, .. } = move c
+    close_wire(move wire)
+}
+
+/// A list of documents that travels beside the command, as drivers send `updates` and `deletes`.
+pub struct Sequence { pub name: str, pub documents: Vec<Vec<Field>> }
+
+/// Runs a command on the primary and returns its answer. `$db` is added to it.
+///
+/// A command the server refuses fails with the class of pymongo's exception. A connection that was
+/// idle may be gone by now, so the command is tried again on another one: give only commands that
+/// may safely run twice.
+pub fn Client.command(c: Client, db: str, move command: Vec<Field>, sequence: Option<Sequence>) -> Vec<Field> needs { MongoHost } fails { aiogram.Error } {
+    command.push(field("$$db", .Str(db.clone())))
+    std.sync.Shared.with(c.permits) { p => p.acquire(1) }
+    defer std.sync.Shared.with(c.permits) { p => p.release(1) }
+    let elections: u64 = 0
+    loop {
+        let taken = std.sync.Shared.with_mutex(c.state) { mut s => s.idle.try_pop() }
+        let reused = taken is .Some(_)
+        let conn = match move taken { .Some(conn) => move conn, .None => c.connect_primary()? }
+        let answer = try exchange(mut conn, command, sequence, deadline(c.config.socket_timeout_ms))
+        match move answer {
+            .Ok(reply) => {
+                std.sync.Shared.with_mutex(c.state) { mut s => s.idle.push_linear(move conn) }
+                match refusal(reply) {
+                    .None => return move reply,
+                    .Some(.Storage { name, .. }) if name == "NotPrimaryError" && elections == 0 => {
+                        // Another server has been elected.
+                        elections += 1
+                        std.sync.Shared.with_mutex(c.state) { mut s => s.primary = .None }
+                        c.disconnect()
+                    },
+                    .Some(e) => fail e.clone(),
+                }
+            },
+            .Err(e) => {
+                close_conn(move conn)
+                if !(reused && e is .Storage { name, .. } && name == "AutoReconnect") { fail e }
+            },
+        }
+    }
+}
+
+/// Sends one `OP_MSG` and reads the answer.
+priv fn exchange(mut c: Conn, command: [Field], sequence: Option<Sequence>, until: u64) -> Vec<Field>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { aiogram.Error }
+{
+    c.last_id = if c.last_id >= 0x7fff_fff0 { 1 } else { c.last_id + 1 }
+    send_all(mut c.wire, message(c.last_id, command, sequence)?, until)?
+    let answer = std.bytes.Bytes.new()
+    receive_until(mut c.wire, mut answer, 16, until)?
+    let at: u64 = 0
+    let size = read_size(answer, mut at)?
+    let _ = read_u32(answer, mut at)?
+    let to = read_u32(answer, mut at)?
+    let op = read_u32(answer, mut at)?
+    if size < 26 || size > 64 * 1024 * 1024 || op != OP_MSG || to != c.last_id { fail net_error("MongoDB sent something that isn't the answer") }
+    receive_until(mut c.wire, mut answer, size, until)?
+    let flags = read_u32(answer, mut at)?
+    let kind = take(answer, mut at, 1)?[0]
+    // Bits below 16 change how the message is read, and only the checksum may be there.
+    if (flags & 0xfffe) != 0 || kind != 0 { fail net_error("MongoDB sent an answer of an unknown kind") }
+    read_document(answer, mut at)?
+}
+priv const OP_MSG: u32 = 2013
+
+/// The bytes of a request, as pymongo writes them.
+pub fn message(id: u32, command: [Field], sequence: Option<Sequence>) -> std.bytes.Bytes fails { aiogram.Error } {
+    let out = std.bytes.Bytes.new()
+    for n in [0u32, id, 0u32, OP_MSG, 0u32] { out.push_u32_le(n) }
+    out.push_byte(0)
+    push_document(command, mut out)?
+    if sequence is .Some(s) {
+        out.push_byte(1)
+        let start = out.len()
+        out.push_u32_le(0)
+        out.push_str(s.name)
+        out.push_byte(0)
+        for d in s.documents { push_document(d, mut out)? }
+        set_u32(start, (out.len() - start).to_u32(), mut out)
+    }
+    set_u32(0, out.len().to_u32(), mut out)
+    move out
+}
+
+/// Value of the field `name`.
+pub fn get(doc: [Field], name: str) -> Option<view Bson> from { doc } {
+    for i in 0..doc.len() { if doc[i].name == name { return .Some(doc[i].value) } }
+    .None
+}
+priv fn number(b: Option<view Bson>) -> i64 {
+    match b { .Some(.Int32(n)) => n.to_i64(), .Some(.Int64(n)) => n, .Some(.Double(x)) => x.to_i64(), .Some(.Bool(b)) => if b { 1 } else { 0 }, _ => 0 }
+}
+priv fn words(b: Option<view Bson>) -> str { match b { .Some(.Str(s)) => s.clone(), _ => "" } }
+
+/// The error in an answer, under the name of pymongo's exception.
+priv fn refusal(reply: [Field]) -> Option<aiogram.Error> {
+    if number(get(reply, "ok")) != 1 { return .Some(server_error(reply, "OperationFailure")) }
+    if get(reply, "writeErrors") is .Some(.Array(all)) && all.len() > 0 && all[0] is .Doc(first) { return .Some(server_error(first, "WriteError")) }
+    if get(reply, "writeConcernError") is .Some(.Doc(e)) { return .Some(server_error(e, "WriteConcernError")) }
+    .None
+}
+priv fn server_error(e: [Field], class: str) -> aiogram.Error {
+    let name = match number(get(e, "code")) {
+        11000 | 11001 | 12582 => "DuplicateKeyError",
+        10107 | 13435 | 13436 | 11600 | 11602 | 189 | 91 | 10058 => "NotPrimaryError",
+        50 => "ExecutionTimeout",
+        64 => "WTimeoutError",
+        _ => class.clone(),
+    }
+    .Storage { name: move name, message: words(get(e, "errmsg")) }
+}
+
+/// Finds the primary and connects to it, asking again until `serverSelectionTimeoutMS` is over.
+priv fn Client.connect_primary(c: Client) -> Conn needs { MongoHost } fails { aiogram.Error } {
+    let until = std.sys.Clock.now().saturating_add(c.config.server_selection_timeout_ms.saturating_mul(1_000_000))
+    loop {
+        let hosts: Vec<(str, u16)> = []
+        let known = std.sync.Shared.with_mutex(c.state) { mut s => s.primary.clone() }
+        if known is .Some(h) { hosts.push(h.clone()) }
+        for h in c.config.hosts { if !hosts.contains(h) { hosts.push(h.clone()) } }
+        let reasons: Vec<str> = []
+        let i: u64 = 0
+        while i < hosts.len() {
+            let (host, port) = hosts[i].clone()
+            i += 1
+            match move c.try_host(host, port)? {
+                .Ready(conn) => {
+                    std.sync.Shared.with_mutex(c.state) { mut s => s.primary = .Some((host.clone(), port)) }
+                    return move conn
+                },
+                // Members of the replica set are worth a visit too, the primary first.
+                .Other { members, reason } => {
+                    for m in members { if !c.config.direct && !hosts.contains(m) { hosts.push(m.clone()) } }
+                    reasons.push(reason.clone())
+                },
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= until {
+            fail .Storage { name: "ServerSelectionTimeoutError", message: "${std.text.join(reasons, ", ")}, Timeout: ${c.config.server_selection_timeout_ms / 1000}s" }
+        }
+        if std.tasks.scope_cancelled() { fail .Storage { name: "CancelledError", message: "cancelled while looking for the MongoDB primary" } }
+        std.time.sleep(std.time.nanos(std.num.min<u64>(until - now, 500_000_000)))
+    }
+}
+
+priv enum Visit { Ready(Conn), Other { members: Vec<(str, u16)>, reason: str } }
+
+/// Connects to one server and logs in when it is the one to use. Fails only when asking other
+/// servers can't help, as with a wrong password.
+priv fn Client.try_host(c: Client, host: str, port: u16) -> Visit needs { MongoHost } fails { aiogram.Error } {
+    let until = deadline(c.config.connect_timeout_ms)
+    let wire = match move (try open_wire(host, port, c.config, until)) {
+        .Ok(w) => move w,
+        .Err(e) => return .Other { members: [], reason: "$e" },
+    }
+    let conn = Conn { wire: move wire, last_id: 0 }
+    let hello = match (try exchange(mut conn, hello_command(c.config), .None, until)) {
+        .Ok(h) => h.clone(),
+        .Err(e) => {
+            close_conn(move conn)
+            return .Other { members: [], reason: "$host:$port: $e" }
+        },
+    }
+    if why_not(c.config, hello) is .Some(reason) {
+        close_conn(move conn)
+        return .Other { members: members_of(hello), reason: "$host:$port: $reason" }
+    }
+    if !c.config.username.is_empty() && (try log_in(mut conn, c.config, hello, until)) is .Err(e) {
+        close_conn(move conn)
+        fail e
+    }
+    .Ready(move conn)
+}
+
+priv fn hello_command(config: Config) -> Vec<Field> {
+    let client: Vec<Field> = [
+        field("application", .Doc([field("name", .Str(config.app_name.clone()))])),
+        field("driver", .Doc([field("name", .Str("aiogram-blood")), field("version", .Str("3.34.0"))])),
+        field("os", .Doc([field("type", .Str("unknown"))])),
+    ]
+    // The old name: every server since 3.6 knows it, `hello` came with 4.4.2.
+    let out: Vec<Field> = [field("ismaster", .Int32(1)), field("helloOk", .Bool(true)), field("client", .Doc(move client))]
+    if !config.username.is_empty() { out.push(field("saslSupportedMechs", .Str("${config.auth_source}.${config.username}"))) }
+    out.push(field("$$db", .Str("admin")))
+    move out
+}
+/// Why a server that answered `hello` can't be used; `.None` when it can.
+priv fn why_not(config: Config, hello: [Field]) -> Option<str> {
+    if refusal(hello) is .Some(e) { return .Some("$e") }
+    let version = number(get(hello, "maxWireVersion"))
+    if version < 6 { return .Some("the server is too old: MongoDB 3.6 or newer is needed") }
+    let set = words(get(hello, "setName"))
+    if !config.replica_set.is_empty() && set != config.replica_set { return .Some("it belongs to replica set '$set', not '${config.replica_set}'") }
+    if !config.direct && number(get(hello, "ismaster")) != 1 && number(get(hello, "isWritablePrimary")) != 1 { return .Some("it is not the primary") }
+    .None
+}
+priv fn members_of(hello: [Field]) -> Vec<(str, u16)> {
+    let out: Vec<(str, u16)> = []
+    if (try host_port(words(get(hello, "primary")))) is .Ok(p) { out.push(p.clone()) }
+    if get(hello, "hosts") is .Some(.Array(all)) {
+        for h in all { if h is .Str(s) && (try host_port(s)) is .Ok(p) { out.push(p.clone()) } }
+    }
+    move out
+}
+
+/// SCRAM-SHA-256 (RFC 7677).
+priv fn log_in(mut c: Conn, config: Config, hello: [Field], until: u64) needs { MongoHost } fails { aiogram.Error } {
+    if get(hello, "saslSupportedMechs") is .Some(.Array(all)) && !all.contains(.Str("SCRAM-SHA-256")) {
+        fail .Misuse { message: "user '${config.username}' of database '${config.auth_source}' has no SCRAM-SHA-256 credentials, and no other mechanism is supported" }
+    }
+    let password = prepared_password(config.password)?
+    let nonce = std.enc.base64_str(std.sys.Random.bytes(24) catch { e => fail net_error("$e") }, .Standard)
+    let (scram, first) = pg.ScramClient.client_first_with_user(config.username, nonce) catch { e => fail auth_error(e) }
+    let started = exchange(mut c, [
+        field("saslStart", .Int32(1)), field("mechanism", .Str("SCRAM-SHA-256")), field("payload", binary(first)), field("autoAuthorize", .Int32(1)),
+        field("options", .Doc([field("skipEmptyExchange", .Bool(true))])), field("$$db", .Str(config.auth_source.clone())),
+    ], .None, until)?
+    if refusal(started) is .Some(e) { fail e }
+    let id = number(get(started, "conversationId"))
+    let challenge = payload(started)?
+    let proof = scram.handle_server_first(password, challenge) catch { e => fail auth_error(e) }
+    let checked = sasl_continue(mut c, config, id, proof, until)?
+    let signature = payload(checked)?
+    scram.verify_server_final(signature) catch { e => fail auth_error(e) }
+    // Servers before 4.4 want one more, empty message.
+    if number(get(checked, "done")) != 1 && number(get(sasl_continue(mut c, config, id, "", until)?, "done")) != 1 {
+        fail .Storage { name: "OperationFailure", message: "SASL conversation failed to complete." }
+    }
+}
+priv fn sasl_continue(mut c: Conn, config: Config, id: i64, text: str, until: u64) -> Vec<Field> needs { MongoHost } fails { aiogram.Error } {
+    let answer = exchange(mut c, [
+        field("saslContinue", .Int32(1)), field("conversationId", .Int32(id.to_i32())), field("payload", binary(text)), field("$$db", .Str(config.auth_source.clone())),
+    ], .None, until)?
+    if refusal(answer) is .Some(e) { fail e }
+    move answer
+}
+priv fn auth_error(e: pg.Error) -> aiogram.Error {
+    .Storage { name: "OperationFailure", message: match e { .Auth(m) => m.clone(), _ => "$e" } }
+}
+priv fn binary(text: str) -> Bson {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(text.len().to_u32())
+    out.push_byte(0)
+    out.push_str(text)
+    .Other { kind: 5, bytes: out.into_vec() }
+}
+priv fn payload(reply: [Field]) -> str fails { aiogram.Error } {
+    if get(reply, "payload") is .Some(.Other { kind, bytes }) && kind == 5 {
+        return std.text.from_utf8_slice(bytes[5..]) catch { _ => fail net_error("invalid SASL payload") }
+    }
+    fail net_error("the answer has no SASL payload")
+}
+
+/// A write command with the `writeConcern` of the connection string, when it has one.
+pub fn Client.with_concern(c: Client, move command: Vec<Field>) -> Vec<Field> {
+    if !c.config.write_concern.is_empty() { command.push(field("writeConcern", .Doc(c.config.write_concern.clone()))) }
+    move command
+}

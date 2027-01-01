@@ -1,0 +1,168 @@
+namespace aiogram.fsm.mongo
+
+/// Where MongoDB is and how to talk to it. The defaults are those of pymongo.
+pub struct Config {
+    /// Servers to try, `(host, port)`. One that answers may name the others.
+    pub hosts: Vec<(str, u16)> = local_host(),
+    pub username: str = "",
+    pub password: str = "",
+    /// Database that knows the user.
+    pub auth_source: str = "admin",
+    /// Take only members of this replica set.
+    pub replica_set: str = "",
+    /// Use the one host given, whatever its role, instead of looking for the primary.
+    pub direct: bool = false,
+    pub tls: bool = false,
+    /// Certificates to trust instead of the system's.
+    pub roots: Option<tls.TrustStore> = .None,
+    /// Shown in the server's log.
+    pub app_name: str = "",
+    pub connect_timeout_ms: u64 = 20_000,
+    /// Longest wait for an answer; `0` is no limit.
+    pub socket_timeout_ms: u64 = 0,
+    pub server_selection_timeout_ms: u64 = 30_000,
+    /// Operations that need one more connection than this wait for a free one.
+    pub max_pool_size: u64 = 100,
+    /// `writeConcern` of every write, such as `{"w": "majority"}`; empty leaves it to the server.
+    pub write_concern: Vec<Field> = [],
+}
+
+priv fn local_host() -> Vec<(str, u16)> { [("localhost", 27017)] }
+priv fn misuse(message: str) -> aiogram.Error { .Misuse { message: message.clone() } }
+
+/// Reads `mongodb://user:password@host1:27017,host2/db?option=value`.
+///
+/// Options: `authSource`, `authMechanism` (only `SCRAM-SHA-256`), `replicaSet`,
+/// `directConnection`, `tls` or `ssl`, `appName`, `connectTimeoutMS`, `socketTimeoutMS`,
+/// `serverSelectionTimeoutMS`, `maxPoolSize`, `w`, `journal`, `wTimeoutMS`. Names are read
+/// without regard to case. Options that only tune pymongo are accepted and do nothing; any other
+/// one fails, so that nothing you asked for is silently ignored.
+pub fn Config.from_url(url: str) -> Config fails { aiogram.Error } {
+    if url.starts_with("mongodb+srv://") { fail misuse("mongodb+srv:// is not supported: it needs DNS SRV records; list the hosts in a mongodb:// URL") }
+    if !url.starts_with("mongodb://") { fail misuse("Invalid URI scheme: URI must begin with 'mongodb://' or 'mongodb+srv://'") }
+    let rest = url["mongodb://".len()..].clone()
+    let end = rest.find_from("/", last_at(rest)) ?? rest.find("?") ?? rest.len()
+    let authority = rest[0..end].clone()
+    let tail = rest[end..].clone()
+    let out = Config {}
+    let host_list = authority.clone()
+    let at = last_at(authority)
+    if at > 0 {
+        let user = authority[0..at - 1].clone()
+        host_list = authority[at..].clone()
+        let colon = user.find(":") ?? user.len()
+        if user.contains("@") || (colon < user.len() && user[colon + 1..].contains(":")) {
+            fail misuse("Username and password must be escaped according to RFC 3986, use urllib.parse.quote_plus")
+        }
+        if colon == 0 { fail misuse("The empty string is not valid username") }
+        out.username = unescaped(user[0..colon])?
+        if colon < user.len() { out.password = unescaped(user[colon + 1..])? }
+    }
+    out.hosts = []
+    for h in host_list.split(",") { out.hosts.push(host_port(h)?) }
+
+    let question = tail.find("?") ?? tail.len()
+    let database = if question > 1 { unescaped(tail[1..question])? } else { "" }
+    if database.len() > 0 { out.auth_source = database[0..database.find(".") ?? database.len()].clone() }
+    let wait_ms: Option<i64> = .None
+    for pair in (if question < tail.len() { tail[question + 1..].clone() } else { "" }).split("&") {
+        if pair.is_empty() { continue }
+        let eq = pair.find("=") ?? pair.len()
+        if eq == pair.len() { fail misuse("MongoDB URI options are key=value pairs") }
+        let name = pair[0..eq].clone()
+        let value = unescaped(pair[eq + 1..])?
+        match std.text.ascii_lower_str(name) {
+            "authsource" => out.auth_source = move value,
+            "authmechanism" => if value != "SCRAM-SHA-256" && value != "DEFAULT" { fail misuse("authMechanism $value is not supported, only SCRAM-SHA-256") },
+            "replicaset" => out.replica_set = move value,
+            "directconnection" => out.direct = boolean(name, value)?,
+            "tls" | "ssl" => out.tls = boolean(name, value)?,
+            "appname" => out.app_name = move value,
+            "connecttimeoutms" => out.connect_timeout_ms = count(name, value)?,
+            "sockettimeoutms" => out.socket_timeout_ms = count(name, value)?,
+            "serverselectiontimeoutms" => out.server_selection_timeout_ms = count(name, value)?,
+            "maxpoolsize" => out.max_pool_size = count(name, value)?,
+            "w" => {
+                let n: Option<i32> = try std.num.parse_i32(value)
+                if n == .Some(0) { fail misuse("w=0 is not supported: the storage has to know that a write succeeded") }
+                out.write_concern.push(field("w", match n { .Some(i) => .Int32(i), .None => .Str(move value) }))
+            },
+            "journal" => out.write_concern.push(field("j", .Bool(boolean(name, value)?))),
+            "wtimeoutms" => wait_ms = .Some(count(name, value)?.to_i64()),
+            "readpreference" => if value != "primary" && value != "primaryPreferred" { fail misuse("readPreference $value is not supported: the storage reads from the primary") },
+            // Nothing here has sessions, compression or background monitoring to tune.
+            "retrywrites" | "retryreads" | "minpoolsize" | "maxidletimems" | "waitqueuetimeoutms" | "heartbeatfrequencyms" | "compressors"
+                | "zlibcompressionlevel" | "uuidrepresentation" | "localthresholdms" | "readconcernlevel" | "maxconnecting" | "servermonitoringmode" | "tz_aware" => {},
+            _ => fail misuse("option '$name' of the MongoDB URL is not supported"),
+        }
+    }
+    if wait_ms is .Some(ms) { out.write_concern.push(field("wtimeout", if ms <= 2_147_483_647 { .Int32(ms.to_i32()) } else { .Int64(ms) })) }
+    if out.direct && out.hosts.len() > 1 { fail misuse("Cannot specify multiple hosts with directConnection=true") }
+    move out
+}
+
+/// Position after the last `@` before the path, `0` when there is none.
+priv fn last_at(s: str) -> u64 {
+    let found: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) is '/' | '?' { break }
+        if s.byte(i) == '@' { found = i + 1 }
+    }
+    found
+}
+priv fn unescaped(s: str) -> str fails { aiogram.Error } {
+    let out = ""
+    std.enc.push_percent_decode(mut out, s) catch { _ => fail misuse("invalid escape in the MongoDB URL") }
+    move out
+}
+priv fn boolean(name: str, value: str) -> bool fails { aiogram.Error } {
+    match value { "true" => true, "false" => false, _ => fail misuse("The value of $name must be 'true' or 'false'") }
+}
+priv fn count(name: str, value: str) -> u64 fails { aiogram.Error } {
+    std.num.parse_u64(value) catch { _ => fail misuse("The value of $name must be a whole number") }
+}
+priv fn host_port(s: str) -> (str, u16) fails { aiogram.Error } {
+    if s.is_empty() { fail misuse("Empty host (or extra comma in host list)") }
+    if s.contains("%2F") || s.contains("%2f") || s.ends_with(".sock") { fail misuse("unix sockets are not supported, use a TCP address") }
+    let host = s.clone()
+    let port = ""
+    if s.starts_with("[") {
+        let close = s.find("]") catch { _ => fail misuse("an IPv6 address literal must be enclosed in '[' and ']' according to RFC 2732.") }
+        host = s[1..close].clone()
+        if close + 1 < s.len() { port = s[close + 2..].clone() }
+    } else if s.contains(":") {
+        let colon = s.find(":") ?? 0
+        if s[colon + 1..].contains(":") { fail misuse("an IPv6 address literal must be enclosed in '[' and ']' according to RFC 2732.") }
+        host = s[0..colon].clone()
+        port = s[colon + 1..].clone()
+        if port.is_empty() { port = "0" }
+    }
+    let n: u16 = if port.is_empty() { 27017 } else {
+        std.num.parse_u16(port) catch { _ => fail misuse("Port must be an integer between 0 and 65535: '$port'") }
+    }
+    if n == 0 { fail misuse("Port must be an integer between 0 and 65535: '$port'") }
+    (std.text.lower(host), n)
+}
+
+/// The password as SCRAM-SHA-256 hashes it (SASLprep, RFC 4013).
+///
+/// Blood has no Unicode normalization yet, so only characters that SASLprep leaves as they are can
+/// be used; others fail here instead of as a wrong password.
+pub fn prepared_password(password: str) -> str fails { aiogram.Error } {
+    for c in password.chars() {
+        let code: u32 = c
+        if code < 32 || code == 127 { fail misuse("SASLprep: failed prohibited character check") }
+        if code < 127 { continue }
+        let known = false
+        for (from, to) in UNCHANGED { if code >= from && code <= to { known = true } }
+        if !known { fail misuse("the MongoDB password has a character that needs Unicode normalization, which is not supported") }
+    }
+    password.clone()
+}
+/// Letters that neither change under NFKC nor combine with their neighbours: Latin, Greek,
+/// Cyrillic, Armenian, Japanese, Chinese and Korean. Computed from Python's `unicodedata`.
+priv const UNCHANGED: [(u32, u32); 23] = [
+    (0xbf, 0x131), (0x134, 0x13e), (0x141, 0x148), (0x14a, 0x17e), (0x180, 0x1c3), (0x388, 0x38a), (0x38c, 0x38c), (0x38e, 0x3a1),
+    (0x3a3, 0x3ce), (0x400, 0x482), (0x48a, 0x4ce), (0x4d0, 0x4f5), (0x4f8, 0x4f9), (0x531, 0x556), (0x561, 0x586), (0x1e00, 0x1e99),
+    (0x1ea0, 0x1ef9), (0x3041, 0x3096), (0x30a1, 0x30fa), (0x3400, 0x4db5), (0x4e00, 0x9fa5), (0xac00, 0xd7a3), (0x20000, 0x2a6d6),
+]

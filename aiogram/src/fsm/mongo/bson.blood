@@ -1,0 +1,305 @@
+/// The part of a MongoDB client that FSM storage needs: BSON, `OP_MSG` over TCP or TLS,
+/// SCRAM-SHA-256 and connection strings.
+///
+/// It isn't a general driver. There are no sessions, transactions, cursors or `mongodb+srv://`, and
+/// it talks only to the primary.
+namespace aiogram.fsm.mongo
+
+/// One BSON value.
+@derive(Eq)
+pub enum Bson {
+    Null,
+    Bool(bool),
+    Int32(i32),
+    Int64(i64),
+    Double(f64),
+    Str(str),
+    Doc(Vec<Field>),
+    Array(Vec<Bson>),
+    /// A value of a type that JSON doesn't have: the type's number and the bytes as they are in
+    /// the document.
+    Other { kind: u8, bytes: Vec<u8> },
+}
+/// One field of a document.
+@derive(Eq)
+pub struct Field { pub name: str, pub value: Bson }
+
+pub fn field(name: str, move value: Bson) -> Field { Field { name: name.clone(), value: move value } }
+
+/// How deep documents may nest, as in mongod.
+priv const MAX_DEPTH: u64 = 200
+
+priv fn bad_document(message: str) -> aiogram.Error { .Storage { name: "InvalidDocument", message: message.clone() } }
+priv fn bad_bson(message: str) -> aiogram.Error { .Storage { name: "InvalidBSON", message: message.clone() } }
+
+/// Appends the document. Fails when a name holds a NUL or the document nests too deep.
+pub fn push_document(fields: [Field], mut out: std.bytes.Bytes) fails { aiogram.Error } { push_doc(fields, mut out, 0)? }
+
+priv fn push_doc(fields: [Field], mut out: std.bytes.Bytes, depth: u64) fails { aiogram.Error } {
+    if depth > MAX_DEPTH { fail bad_document("the document nests too deep") }
+    let start = out.len()
+    out.push_u32_le(0)
+    for f in fields { push_element(f.name, f.value, mut out, depth)? }
+    close_doc(start, mut out)
+}
+priv fn close_doc(start: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(0)
+    set_u32(start, (out.len() - start).to_u32(), mut out)
+}
+priv fn set_u32(at: u64, n: u32, mut out: std.bytes.Bytes) {
+    let place = out.slice_mut(at, at + 4)
+    for i in 0..4 { place[i] = (n >> (8 * i.to_u32())).to_u8() }
+}
+
+priv fn push_element(name: str, value: Bson, mut out: std.bytes.Bytes, depth: u64) fails { aiogram.Error } {
+    out.push_byte(match value {
+        .Double(_) => 1, .Str(_) => 2, .Doc(_) => 3, .Array(_) => 4, .Bool(_) => 8, .Null => 10, .Int32(_) => 16, .Int64(_) => 18,
+        .Other { kind, .. } => kind,
+    })
+    if name.contains("\0") { fail bad_document("Invalid document: Key names must not contain the NULL byte") }
+    out.push_str(name)
+    out.push_byte(0)
+    match value {
+        .Null => {},
+        .Bool(b) => out.push_byte(if b { 1 } else { 0 }),
+        .Int32(n) => out.push_u32_le(n.to_u32()),
+        .Int64(n) => out.push_u64_le(n.to_u64()),
+        .Double(x) => out.push_u64_le(std.f64.to_bits(x)),
+        .Str(s) => {
+            out.push_u32_le((s.len() + 1).to_u32())
+            out.push_str(s)
+            out.push_byte(0)
+        },
+        .Doc(fields) => push_doc(fields, mut out, depth + 1)?,
+        .Array(items) => {
+            if depth >= MAX_DEPTH { fail bad_document("the document nests too deep") }
+            let start = out.len()
+            out.push_u32_le(0)
+            for i in 0..items.len() { push_element("$i", items[i], mut out, depth + 1)? }
+            close_doc(start, mut out)
+        },
+        .Other { bytes, .. } => out.push_bytes(bytes),
+    }
+}
+
+/// Reads the document at `at` and moves `at` past it.
+pub fn read_document(bytes: [u8], mut at: u64) -> Vec<Field> fails { aiogram.Error } { read_doc(bytes, mut at, 0)? }
+
+priv fn read_doc(bytes: [u8], mut at: u64, depth: u64) -> Vec<Field> fails { aiogram.Error } {
+    if depth > MAX_DEPTH { fail bad_bson("the document nests too deep") }
+    let start = at
+    let size = read_size(bytes, mut at)?
+    if size < 5 || size > bytes.len() - start { fail bad_bson("invalid document size") }
+    let end = start + size - 1
+    if bytes[end] != 0 { fail bad_bson("the document isn't terminated") }
+    let doc = bytes[start..end]
+    let pos: u64 = 4
+    let out: Vec<Field> = []
+    while pos < doc.len() {
+        let kind = doc[pos]
+        pos += 1
+        let name = read_cstring(doc, mut pos)?
+        out.push(Field { name: move name, value: read_value(kind, doc, mut pos, depth)? })
+    }
+    at = end + 1
+    move out
+}
+
+priv fn read_value(kind: u8, doc: [u8], mut at: u64, depth: u64) -> Bson fails { aiogram.Error } {
+    match kind {
+        1 => .Double(std.f64.from_bits(read_u64(doc, mut at)?)),
+        2 => .Str(read_string(doc, mut at)?),
+        3 => .Doc(read_doc(doc, mut at, depth + 1)?),
+        4 => {
+            let items: Vec<Bson> = []
+            for f in move read_doc(doc, mut at, depth + 1)? {
+                let Field { value, .. } = move f
+                items.push(move value)
+            }
+            .Array(move items)
+        },
+        8 => .Bool(take(doc, mut at, 1)?[0] != 0),
+        // `undefined` is long deprecated and reads as null, as in pymongo.
+        6 | 10 => .Null,
+        16 => .Int32(read_u32(doc, mut at)?.to_i32()),
+        18 => .Int64(read_u64(doc, mut at)?.to_i64()),
+        _ => {
+            let from = at
+            match kind {
+                // Binary: size, subtype, bytes.
+                5 => { let n = read_size(doc, mut at)?; let _ = take(doc, mut at, n + 1)? },
+                7 => { let _ = take(doc, mut at, 12)? },
+                9 | 17 => { let _ = take(doc, mut at, 8)? },
+                // Regular expression: pattern and flags.
+                11 => { let _ = read_cstring(doc, mut at)?; let _ = read_cstring(doc, mut at)? },
+                12 => { let _ = read_string(doc, mut at)?; let _ = take(doc, mut at, 12)? },
+                13 | 14 => { let _ = read_string(doc, mut at)? },
+                // Code with a scope: its size counts itself.
+                15 => {
+                    let n = read_size(doc, mut at)?
+                    if n < 4 { fail bad_bson("invalid size") }
+                    let _ = take(doc, mut at, n - 4)?
+                },
+                19 => { let _ = take(doc, mut at, 16)? },
+                127 | 255 => {},
+                _ => fail bad_bson("unknown type $kind"),
+            }
+            .Other { kind, bytes: doc[from..at].to_vec() }
+        },
+    }
+}
+
+priv fn take(bytes: [u8], mut at: u64, n: u64) -> [u8] from { bytes } fails { aiogram.Error } {
+    if n > bytes.len() - at { fail bad_bson("unexpected end of the document") }
+    let from = at
+    at += n
+    bytes[from..from + n]
+}
+priv fn read_u32(bytes: [u8], mut at: u64) -> u32 fails { aiogram.Error } { std.bytes.load_u32_le(take(bytes, mut at, 4)?, 0) }
+priv fn read_u64(bytes: [u8], mut at: u64) -> u64 fails { aiogram.Error } { std.bytes.load_u64_le(take(bytes, mut at, 8)?, 0) }
+priv fn read_size(bytes: [u8], mut at: u64) -> u64 fails { aiogram.Error } {
+    let n = read_u32(bytes, mut at)?
+    if n > 0x7fff_ffff { fail bad_bson("invalid size") }
+    n.to_u64()
+}
+priv fn read_string(bytes: [u8], mut at: u64) -> str fails { aiogram.Error } {
+    let n = read_size(bytes, mut at)?
+    if n == 0 { fail bad_bson("invalid string size") }
+    let text = take(bytes, mut at, n)?
+    if text[n - 1] != 0 { fail bad_bson("the string isn't terminated") }
+    std.text.from_utf8_slice(text[0..n - 1]) catch { _ => fail bad_bson("invalid UTF-8") }
+}
+priv fn read_cstring(bytes: [u8], mut at: u64) -> str fails { aiogram.Error } {
+    let end = at
+    while end < bytes.len() && bytes[end] != 0 { end += 1 }
+    if end == bytes.len() { fail bad_bson("the name isn't terminated") }
+    let from = at
+    at = end + 1
+    std.text.from_utf8_slice(bytes[from..end]) catch { _ => fail bad_bson("invalid UTF-8") }
+}
+
+/// JSON as BSON, with the types pymongo picks: whole numbers are `int32` when they fit and `int64`
+/// otherwise, numbers with a point or an exponent are doubles.
+///
+/// Objects that [[Bson.to_json]] makes for other types turn back into what they were.
+pub fn Bson.from_json(v: std.json.Value) -> Bson fails { aiogram.Error } {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Str(s) => .Str(s.clone()),
+        .Number(n) => {
+            if n.text.contains(".") || n.text.contains("e") || n.text.contains("E") {
+                return .Double(std.num.parse_f64(n.text) catch { _ => fail bad_document("invalid number ${n.text}") })
+            }
+            let i = std.num.parse_i64(n.text) catch { _ => fail .Storage { name: "OverflowError", message: "MongoDB can only handle up to 8-byte ints" } }
+            if i >= -2_147_483_648 && i <= 2_147_483_647 { .Int32(i.to_i32()) } else { .Int64(i) }
+        },
+        .List(items) => {
+            let out: Vec<Bson> = []
+            for i in 0..items.len() { out.push(Bson.from_json(items[i])?) }
+            .Array(move out)
+        },
+        .Object { keys, values } => {
+            if keys.len() == 1 && keys[0].starts_with("$") && special(keys[0], values[0]) is .Some(b) { return b.clone() }
+            let out: Vec<Field> = []
+            for i in 0..keys.len() { out.push(Field { name: keys[i].clone(), value: Bson.from_json(values[i])? }) }
+            .Doc(move out)
+        },
+    }
+}
+
+/// BSON as JSON. Types that JSON lacks become objects in the spirit of MongoDB's Extended JSON:
+/// `{"$date": {"$numberLong": "1700000000000"}}` in milliseconds, `{"$oid": "..."}`,
+/// `{"$binary": {"base64": "..", "subType": "00"}}`, `{"$numberDouble": "NaN"}`, and
+/// `{"$bson": {"type": 19, "base64": ".."}}` for the rest.
+pub fn Bson.to_json(b: Bson) -> std.json.Value {
+    match b {
+        .Null => .Null,
+        .Bool(x) => .Bool(x),
+        .Int32(n) => std.json.Value.from_i64(n.to_i64()),
+        .Int64(n) => std.json.Value.from_i64(n),
+        .Double(x) => {
+            let text = aiogram.fsm.python_float(x)
+            if std.f64.is_finite(x) { .Number(std.json.Number { text: move text }) } else { object("$$numberDouble", .Str(move text)) }
+        },
+        .Str(s) => .Str(s.clone()),
+        .Array(items) => {
+            let out: Vec<std.json.Value> = [ i.to_json() for i in items ]
+            .List(move out.items)
+        },
+        .Doc(fields) => {
+            let keys: Vec<str> = [ f.name.clone() for f in fields ]
+            let values: Vec<std.json.Value> = [ f.value.to_json() for f in fields ]
+            .Object { keys: move keys.items, values: move values.items }
+        },
+        .Other { kind, bytes } => match kind {
+            7 => object("$$oid", .Str(hex(bytes))),
+            9 => object("$$date", object("$$numberLong", .Str("${std.bytes.load_u64_le(bytes, 0).to_i64()}"))),
+            5 if bytes[4] != 2 => {
+                let keys: Vec<str> = ["base64", "subType"]
+                let values: Vec<std.json.Value> = [.Str(std.enc.base64_str(bytes[5..], .Standard)), .Str(hex(bytes[4..5]))]
+                object("$$binary", .Object { keys: move keys.items, values: move values.items })
+            },
+            _ => {
+                let keys: Vec<str> = ["type", "base64"]
+                let values: Vec<std.json.Value> = [std.json.Value.from_u64(kind.to_u64()), .Str(std.enc.base64_str(bytes, .Standard))]
+                object("$$bson", .Object { keys: move keys.items, values: move values.items })
+            },
+        },
+    }
+}
+priv fn object(name: str, move value: std.json.Value) -> std.json.Value {
+    let keys: Vec<str> = [name.clone()]
+    let values: Vec<std.json.Value> = [move value]
+    .Object { keys: move keys.items, values: move values.items }
+}
+priv fn hex(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes {
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    move out
+}
+
+/// The value behind an object of [[Bson.to_json]], `.None` when it is an ordinary object.
+priv fn special(name: str, v: std.json.Value) -> Option<Bson> {
+    match name {
+        "$$oid" => {
+            let bytes = (try std.enc.hex_decode_vec(v.as_str()?)).ok()?
+            if bytes.len() == 12 { .Some(.Other { kind: 7, bytes: move bytes }) } else { .None }
+        },
+        "$$date" => {
+            let ms = std.num.parse_i64(v.get_view("$$numberLong")?.as_str()?) catch { _ => return .None }
+            let out = std.bytes.Bytes.new()
+            out.push_u64_le(ms.to_u64())
+            .Some(.Other { kind: 9, bytes: out.into_vec() })
+        },
+        "$$binary" => {
+            let data = (try std.enc.base64_decode_vec(std.bytes.of_str(v.get_view("base64")?.as_str()?), .Standard)).ok()?
+            let subtype = (try std.enc.hex_decode_vec(v.get_view("subType")?.as_str()?)).ok()?
+            if subtype.len() != 1 { return .None }
+            let out = std.bytes.Bytes.new()
+            out.push_u32_le(data.len().to_u32())
+            out.push_byte(subtype[0])
+            out.push_bytes(data)
+            .Some(.Other { kind: 5, bytes: out.into_vec() })
+        },
+        "$$numberDouble" => match v.as_str()? {
+            "NaN" => .Some(.Double(std.f64.NAN)),
+            "Infinity" => .Some(.Double(std.f64.INFINITY)),
+            "-Infinity" => .Some(.Double(-std.f64.INFINITY)),
+            _ => .None,
+        },
+        "$$bson" => {
+            let kind = v.get_view("type")?.as_u64()?
+            let bytes = (try std.enc.base64_decode_vec(std.bytes.of_str(v.get_view("base64")?.as_str()?), .Standard)).ok()?
+            // Only what reads back as exactly one value may go into a document.
+            let at: u64 = 0
+            if kind > 255 { return .None }
+            let value = (try read_value(kind.to_u8(), bytes, mut at, 0)).ok()?
+            if at == bytes.len() && value is .Other { .. } { .Some(move value) } else { .None }
+        },
+        _ => .None,
+    }
+}

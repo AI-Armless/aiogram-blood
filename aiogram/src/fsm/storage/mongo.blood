@@ -1,0 +1,147 @@
+namespace aiogram.fsm
+
+/// Parameters of [[Storage.Mongo]], those of Python's `PyMongoStorage`.
+pub struct MongoOptions {
+    /// Names the records. Scenes need `DefaultKeyBuilder { with_destiny: true }`.
+    pub key_builder: DefaultKeyBuilder = DefaultKeyBuilder {},
+    pub db_name: str = "aiogram_fsm",
+    pub collection_name: str = "states_and_data",
+}
+
+/// Keeps states and data in MongoDB, a document for each key:
+/// `{"_id": <key>, "state": "Form:age", "data": {..}}` (`PyMongoStorage`, `MongoStorage`).
+///
+/// A document without a state and without data is deleted. As in Python, [[Storage.update_data]]
+/// sets `data.<name>` in the database itself, so a name with dots reaches into nested documents.
+pub layer Storage.Mongo(client: mongo.Client, options: MongoOptions): Storage needs { mongo.MongoHost } {
+    fn set_state(key: StorageKey, state: Option<str>) fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { mongo_set_state(client, options, key, state)? }
+    }
+    fn get_state(key: StorageKey) -> Option<str> fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { mongo_get_state(client, options, key)? }
+    }
+    fn set_data(key: StorageKey, data: Map<str, std.json.Value>) fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { mongo_set_data(client, options, key, data)? }
+    }
+    fn get_data(key: StorageKey) -> Map<str, std.json.Value> fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { mongo_get_data(client, options, key)? }
+    }
+    fn update_data(key: StorageKey, data: Map<str, std.json.Value>) -> Map<str, std.json.Value> fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { mongo_update_data(client, options, key, data)? }
+    }
+    fn close() { client.disconnect() }
+}
+/// [[Storage.Mongo]] with connections of its own (`PyMongoStorage.from_url`).
+pub layer Storage.MongoUrl(url: str, options: MongoOptions): Storage needs { mongo.MongoHost } fails { aiogram.Error } {
+    let client: mongo.Client = mongo.Client.from_url(url)?
+    defer mongo.Client.close(move client)
+
+    fn set_state(key: StorageKey, state: Option<str>) fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { mongo_set_state(client, options, key, state)? }
+    }
+    fn get_state(key: StorageKey) -> Option<str> fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { mongo_get_state(client, options, key)? }
+    }
+    fn set_data(key: StorageKey, data: Map<str, std.json.Value>) fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { mongo_set_data(client, options, key, data)? }
+    }
+    fn get_data(key: StorageKey) -> Map<str, std.json.Value> fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { mongo_get_data(client, options, key)? }
+    }
+    fn update_data(key: StorageKey, data: Map<str, std.json.Value>) -> Map<str, std.json.Value> fails { aiogram.Error } {
+        provide { RecordFormat.Default(options.key_builder) } { mongo_update_data(client, options, key, data)? }
+    }
+    fn close() { client.disconnect() }
+}
+/// [[Storage.Mongo]] whose documents are named by a [[RecordFormat]] of your own; its `dumps` and
+/// `loads` aren't used, and neither is `options.key_builder`.
+pub layer Storage.MongoWith(client: mongo.Client, options: MongoOptions): Storage needs { mongo.MongoHost, RecordFormat } {
+    fn set_state(key: StorageKey, state: Option<str>) fails { aiogram.Error } { mongo_set_state(client, options, key, state)? }
+    fn get_state(key: StorageKey) -> Option<str> fails { aiogram.Error } { mongo_get_state(client, options, key)? }
+    fn set_data(key: StorageKey, data: Map<str, std.json.Value>) fails { aiogram.Error } { mongo_set_data(client, options, key, data)? }
+    fn get_data(key: StorageKey) -> Map<str, std.json.Value> fails { aiogram.Error } { mongo_get_data(client, options, key)? }
+    fn update_data(key: StorageKey, data: Map<str, std.json.Value>) -> Map<str, std.json.Value> fails { aiogram.Error } { mongo_update_data(client, options, key, data)? }
+    fn close() { client.disconnect() }
+}
+
+priv fn mongo_set_state(c: mongo.Client, o: MongoOptions, key: StorageKey, state: Option<str>) needs { mongo.MongoHost, RecordFormat } fails { aiogram.Error } {
+    let id = RecordFormat.build(key, .None)?
+    match state {
+        .Some(text) => set_fields(c, o, id, [mongo.field("state", .Str(text.clone()))])?,
+        .None => unset_field(c, o, id, "state")?,
+    }
+}
+priv fn mongo_get_state(c: mongo.Client, o: MongoOptions, key: StorageKey) -> Option<str> needs { mongo.MongoHost, RecordFormat } fails { aiogram.Error } {
+    let found = find_record(c, o, RecordFormat.build(key, .None)?)?
+    match mongo.get(found, "state") { .Some(.Str(s)) => .Some(s.clone()), _ => .None }
+}
+priv fn mongo_set_data(c: mongo.Client, o: MongoOptions, key: StorageKey, data: Map<str, std.json.Value>) needs { mongo.MongoHost, RecordFormat } fails { aiogram.Error } {
+    let id = RecordFormat.build(key, .None)?
+    if data.len() == 0 { unset_field(c, o, id, "data")? } else { set_fields(c, o, id, [mongo.field("data", .Doc(as_fields(data, "")?))])? }
+}
+priv fn mongo_get_data(c: mongo.Client, o: MongoOptions, key: StorageKey) -> Map<str, std.json.Value> needs { mongo.MongoHost, RecordFormat } fails { aiogram.Error } {
+    data_of(find_record(c, o, RecordFormat.build(key, .None)?)?)
+}
+priv fn mongo_update_data(c: mongo.Client, o: MongoOptions, key: StorageKey, data: Map<str, std.json.Value>) -> Map<str, std.json.Value> needs { mongo.MongoHost, RecordFormat } fails { aiogram.Error } {
+    let id = RecordFormat.build(key, .None)?
+    let changed = find_and_modify(c, o, id, mongo.field("$$set", .Doc(as_fields(data, "data.")?)), true)?
+    match changed {
+        .Some(rest) if !rest.is_empty() => data_of(rest),
+        _ => {
+            delete_record(c, o, id)?
+            Map.new()
+        },
+    }
+}
+
+priv fn as_fields(data: Map<str, std.json.Value>, prefix: str) -> Vec<mongo.Field> fails { aiogram.Error } {
+    let out: Vec<mongo.Field> = []
+    for e in data.entries() { out.push(mongo.field("$prefix${e.0}", mongo.Bson.from_json(e.1)?)) }
+    move out
+}
+priv fn data_of(record: [mongo.Field]) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    if mongo.get(record, "data") is .Some(.Doc(fields)) { for f in fields { out.insert(f.name.clone(), f.value.to_json()) } }
+    move out
+}
+priv fn by_id(id: str) -> mongo.Bson { .Doc([mongo.field("_id", .Str(id.clone()))]) }
+
+// The commands below are written field by field as pymongo sends them.
+
+/// `find_one({"_id": id})`; empty when there is no such document.
+priv fn find_record(c: mongo.Client, o: MongoOptions, id: str) -> Vec<mongo.Field> needs { mongo.MongoHost } fails { aiogram.Error } {
+    let reply = c.command(o.db_name, [
+        mongo.field("find", .Str(o.collection_name.clone())), mongo.field("filter", by_id(id)), mongo.field("limit", .Int32(1)), mongo.field("singleBatch", .Bool(true)),
+    ], .None)?
+    if mongo.get(reply, "cursor") is .Some(.Doc(cursor)) && mongo.get(cursor, "firstBatch") is .Some(.Array(batch)) && batch.len() > 0 && batch[0] is .Doc(found) {
+        return found.clone()
+    }
+    []
+}
+/// `update_one({"_id": id}, {"$set": fields}, upsert=True)`.
+priv fn set_fields(c: mongo.Client, o: MongoOptions, id: str, move fields: Vec<mongo.Field>) needs { mongo.MongoHost } fails { aiogram.Error } {
+    let command = [mongo.field("update", .Str(o.collection_name.clone())), mongo.field("ordered", .Bool(true))]
+    let change = [
+        mongo.field("q", by_id(id)), mongo.field("u", .Doc([mongo.field("$$set", .Doc(move fields))])), mongo.field("multi", .Bool(false)), mongo.field("upsert", .Bool(true)),
+    ]
+    let _ = c.command(o.db_name, c.with_concern(command.to_vec()), .Some(mongo.Sequence { name: "updates", documents: [change.to_vec()] }))?
+}
+/// Drops one field, and the document when nothing is left of it.
+priv fn unset_field(c: mongo.Client, o: MongoOptions, id: str, name: str) needs { mongo.MongoHost } fails { aiogram.Error } {
+    let left = find_and_modify(c, o, id, mongo.field("$$unset", .Doc([mongo.field(name, .Int32(1))])), false)?
+    if left is .Some(rest) && rest.is_empty() { delete_record(c, o, id)? }
+}
+/// `find_one_and_update({"_id": id}, {update}, projection={"_id": 0}, return_document=True)`.
+priv fn find_and_modify(c: mongo.Client, o: MongoOptions, id: str, move update: mongo.Field, upsert: bool) -> Option<Vec<mongo.Field>> needs { mongo.MongoHost } fails { aiogram.Error } {
+    let reply = c.command(o.db_name, c.with_concern([
+        mongo.field("findAndModify", .Str(o.collection_name.clone())), mongo.field("query", by_id(id)), mongo.field("new", .Bool(true)),
+        mongo.field("update", .Doc([move update])), mongo.field("fields", .Doc([mongo.field("_id", .Int32(0))])), mongo.field("upsert", .Bool(upsert)),
+    ]), .None)?
+    match mongo.get(reply, "value") { .Some(.Doc(d)) => .Some(d.clone()), _ => .None }
+}
+/// `delete_one({"_id": id})`.
+priv fn delete_record(c: mongo.Client, o: MongoOptions, id: str) needs { mongo.MongoHost } fails { aiogram.Error } {
+    let command = [mongo.field("delete", .Str(o.collection_name.clone())), mongo.field("ordered", .Bool(true))]
+    let which = [mongo.field("q", by_id(id)), mongo.field("limit", .Int32(1))]
+    let _ = c.command(o.db_name, c.with_concern(command.to_vec()), .Some(mongo.Sequence { name: "deletes", documents: [which.to_vec()] }))?
+}
