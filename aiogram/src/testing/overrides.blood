@@ -1,0 +1,371 @@
+/// Declared answers, consulted before the modeled world: "make this call fail", "answer that one
+/// with this".
+///
+/// ```blood
+/// let override = on<aiogram.methods.SendMessage>().field("chat_id", alice)?.raises(.Forbidden)
+/// let handle = registry.declare(override)
+/// ```
+namespace aiogram.testing
+
+/// What Telegram answers when the addressee has blocked the bot.
+pub const BLOCKED_BY_USER: str = "Forbidden: bot was blocked by the user"
+
+/// Fields that name a chat and so accept `@username` as well as a number: a rule declared for one
+/// spelling also answers a call made with the other.
+pub const ADDRESSING_FIELDS: [str; 3] = ["chat_id", "from_chat_id", "sender_chat_id"]
+
+/// The methods a block stops that no prefix can derive: they act on a message in the chat with the
+/// user who blocked the bot. Deleting is left out on purpose, as a block is documented as stopping
+/// delivery, and so are the edits of ephemeral messages. A new `edit*`, `stop*`, `pin*` or reaction
+/// method has to be added here by hand.
+priv const BLOCKED_EXTRA_METHODS: [str; 14] = [
+    "DeleteAllMessageReactions", "DeleteMessageReaction", "EditMessageCaption", "EditMessageChecklist", "EditMessageLiveLocation",
+    "EditMessageMedia", "EditMessageReplyMarkup", "EditMessageText", "PinChatMessage", "SetMessageReaction", "StopMessageLiveLocation",
+    "StopPoll", "UnpinAllChatMessages", "UnpinChatMessage",
+]
+priv fn is_delivery(method: TypeEntry) -> bool {
+    method.kind == .Method && (method.name.starts_with("Send") || method.name.starts_with("Copy") || method.name.starts_with("Forward"))
+        && method.field("chat_id") is .Some(_)
+}
+/// The class names of the methods that deliver content into a chat named by `chat_id`, sorted.
+pub fn delivery_methods() -> Vec<str> { [t.name.clone() for t in SCHEMA_TYPES if is_delivery(t)] }
+/// The class names of every method [[OverrideRegistry.block_chat]] refuses, sorted: the deliveries
+/// and the calls that act on a message in the blocked chat.
+pub fn blocked_methods() -> Vec<str> { [t.name.clone() for t in SCHEMA_TYPES if is_delivery(t) || is_blocked_extra(t.name)] }
+priv fn is_blocked_extra(name: str) -> bool {
+    for extra in BLOCKED_EXTRA_METHODS { if extra == name { return true } }
+    false
+}
+
+// -- answers
+
+/// What a declared rule answers with.
+pub enum Answer {
+    /// The result the call returns, as JSON.
+    Result(std.json.Value),
+    /// An error of this kind, built for the call it refuses.
+    Refusal { kind: aiogram.ApiErrorKind, message: str },
+    /// Exactly this error.
+    Error(aiogram.Error),
+}
+/// A declared answer and how many calls it still has for.
+pub struct Outcome {
+    pub answer: Answer,
+    /// `.None` answers every matching call.
+    pub remaining: Option<i64> = .None,
+}
+priv fn Outcome.exhausted(o: Outcome) -> bool { match o.remaining { .Some(n) => n <= 0, .None => false } }
+
+/// The declared answer to `call`.
+pub fn Outcome.apply(o: Outcome, call: aiogram.client.Request) -> std.json.Value fails { aiogram.Error } {
+    match o.answer {
+        .Result(value) => value.clone(),
+        .Error(error) => fail error.clone(),
+        .Refusal { kind, message } => fail .Api(aiogram.ApiError { kind: kind.clone(), method: call.method.clone(), message: worded(kind, message, call) }),
+    }
+}
+/// The message the exception of this kind has in Python: a flood and a migration reword theirs.
+priv fn worded(kind: aiogram.ApiErrorKind, message: str, call: aiogram.client.Request) -> str {
+    let chat = call_field(call, "chat_id")
+    let named = !(chat.is_null() || chat.as_i64() == .Some(0))
+    match kind {
+        .RetryAfter { retry_after } => {
+            let place = if named { " in chat ${aiogram.client.form_value(chat)}" } else { "" }
+            "Flood control exceeded on method '${class_name(call.method)}'$place. Retry in $retry_after seconds.\nOriginal description: $message"
+        },
+        .MigrateToChat { migrate_to_chat_id } => {
+            let place = if named { " from ${aiogram.client.form_value(chat)}" } else { "" }
+            "The group has been migrated to a supergroup with id $migrate_to_chat_id$place\nOriginal description: $message"
+        },
+        _ => message.clone(),
+    }
+}
+/// What the session sends back for a successful call, modeled or declared.
+pub fn result_response(result: std.json.Value) -> aiogram.client.RawResponse {
+    aiogram.client.RawResponse { status: 200, body: "{\"ok\":true,\"result\":${std.json.encode(result)}}" }
+}
+
+/// The text an error declared without one gets: `test error` under the prefix its kind stands for.
+pub fn default_message(kind: aiogram.ApiErrorKind) -> str {
+    let prefix = match kind {
+        .Unauthorized => "Unauthorized", .Forbidden => "Forbidden", .NotFound => "Not Found", .Conflict => "Conflict",
+        .EntityTooLarge => "Request Entity Too Large", .Server | .Restarting => "Internal Server Error", _ => "Bad Request",
+    }
+    "$prefix: test error"
+}
+
+// -- matching
+
+/// What a call has to be like beyond the fields that equal something.
+pub enum Condition {
+    /// A test of your own on the call, which can't capture anything, with the name failure
+    /// messages use for it.
+    Test { name: str, passes: fn(aiogram.client.Request) -> bool },
+    /// A text field holds this.
+    Contains { field: str, text: str },
+    /// A field is one of these.
+    OneOf { field: str, values: Vec<std.json.Value> },
+}
+priv fn Condition.holds(c: Condition, call: aiogram.client.Request) -> bool {
+    match c {
+        .Test { passes, .. } => passes(call),
+        .Contains { field, text } => (call_field(call, field).as_str() ?? "").contains(text),
+        .OneOf { field, values } => {
+            let actual = call_field(call, field)
+            for v in values { if same_json(actual, v) { return true } }
+            false
+        },
+    }
+}
+priv fn Condition.describe(c: Condition) -> str {
+    match c {
+        .Test { name, .. } => name.clone(),
+        .Contains { field, text } => "$field contains ${quoted(text)}",
+        .OneOf { field, values } => "$field in ${listed([aiogram.utils.pyrepr.json(v) for v in values])}",
+    }
+}
+
+/// Which calls a declared answer is for: one method, field equalities and conditions, all of them.
+///
+/// Calls are compared as they are sent, with the bot's defaults filled in, so `parse_mode` `"HTML"`
+/// matches a call that inherited it.
+pub struct MethodMatcher {
+    /// Class name of the method, such as `SendMessage`.
+    pub method: str,
+    pub fields: Vec<(str, std.json.Value)> = [],
+    pub conditions: Vec<Condition> = [],
+}
+/// Whether this answers `call`. `resolve` canonicalizes what [[ADDRESSING_FIELDS]] hold, see
+/// [[World.resolve_addressing]]; an exact match never asks it.
+pub fn MethodMatcher.matches(m: MethodMatcher, call: aiogram.client.Request, resolve: (std.json.Value) -> std.json.Value) -> bool {
+    if class_name(call.method) != m.method { return false }
+    for f in m.fields {
+        let actual = call_field(call, f.0)
+        if same_json(actual, f.1) { continue }
+        let addressing = false
+        for name in ADDRESSING_FIELDS { if name == f.0 { addressing = true } }
+        if !addressing || !same_json(resolve(actual), resolve(f.1)) { return false }
+    }
+    for c in m.conditions { if !c.holds(call) { return false } }
+    true
+}
+/// How a failure message names the calls this answers.
+pub fn MethodMatcher.describe(m: MethodMatcher) -> str {
+    let parts: Vec<str> = ["${f.0}=${aiogram.utils.pyrepr.json(f.1)}" for f in m.fields]
+    for c in m.conditions { parts.push("where(${c.describe()})") }
+    if parts.is_empty() { m.method.clone() } else { "${m.method}(${std.text.join(parts, ", ")})" }
+}
+
+/// Equality of JSON as Python compares the values: numbers by value, objects whatever their order.
+/// A request leaves empty texts out, so a missing field is also an empty text.
+priv fn same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null() || b.as_str() == .Some(""),
+        .Bool(x) => b.as_bool() == .Some(x),
+        .Number(_) => if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) { x == y } else { b.is_number() && a.as_f64() == b.as_f64() },
+        .Str(x) => match b { .Str(y) => x == y, .Null => x.is_empty(), _ => false },
+        .List(items) => {
+            if !b.is_array() || b.len() != items.len() { return false }
+            for i in 0..items.len() {
+                let same = match b.at_view(i) { .Some(y) => same_json(items[i], y), .None => false }
+                if !same { return false }
+            }
+            true
+        },
+        .Object { keys, values } => {
+            if !b.is_object() || b.len() != keys.len() { return false }
+            for i in 0..keys.len() {
+                let same = match b.get_view(keys[i]) { .Some(y) => same_json(values[i], y), .None => false }
+                if !same { return false }
+            }
+            true
+        },
+    }
+}
+
+// -- rules
+
+/// One declared answer and the calls it is for, as the registry keeps them.
+pub struct OverrideRule {
+    /// What [[OverrideHandle]] knows it by.
+    pub id: u64,
+    pub matcher: MethodMatcher,
+    pub outcome: Outcome,
+    /// How many calls this rule has answered.
+    pub fired: u64 = 0,
+    /// Whether a test said it expects this to happen. A block is one simulation spelled as many
+    /// rules, most of which are supposed to sit there untouched.
+    pub expected: bool = true,
+}
+
+/// The rules of one environment, tried in the order they were declared: the first whose matcher
+/// accepts the call wins. A rule that doesn't match is skipped without using up its `times`.
+pub struct OverrideRegistry {
+    priv rules: Vec<OverrideRule> = [],
+    priv last_id: u64 = 0,
+}
+pub fn OverrideRegistry.new() -> OverrideRegistry { OverrideRegistry {} }
+
+pub fn OverrideRegistry.add(mut r: OverrideRegistry, move matcher: MethodMatcher, move outcome: Outcome, expected: bool = true) -> u64 {
+    r.last_id += 1
+    r.rules.push(OverrideRule { id: r.last_id, matcher: move matcher, outcome: move outcome, expected })
+    r.last_id
+}
+/// Takes a rule out if it is still in.
+pub fn OverrideRegistry.remove(mut r: OverrideRegistry, id: u64) {
+    for i in 0..r.rules.len() {
+        if r.rules[i].id == id {
+            let _ = try r.rules.remove(i)
+            return
+        }
+    }
+}
+/// The rules still standing, in the order they are tried.
+pub fn OverrideRegistry.standing(r: OverrideRegistry) -> [OverrideRule] { r.rules.view_of() }
+pub fn OverrideRegistry.clear(mut r: OverrideRegistry) { r.rules.clear() }
+
+/// The declared answer to `call`, if there is one, used up by one call.
+pub fn OverrideRegistry.take(mut r: OverrideRegistry, call: aiogram.client.Request, resolve: (std.json.Value) -> std.json.Value) -> Option<Outcome> {
+    r.rules.retain { rule => !rule.outcome.exhausted() }
+    for i in 0..r.rules.len() {
+        if !r.rules[i].matcher.matches(call, resolve) { continue }
+        r.rules[i].fired += 1
+        if r.rules[i].outcome.remaining is .Some(n) { r.rules[i].outcome.remaining = .Some(n - 1) }
+        let outcome = r.rules[i].outcome.clone()
+        if outcome.exhausted() { let _ = try r.rules.remove(i) }
+        return .Some(move outcome)
+    }
+    .None
+}
+
+/// The rules a test expected to fire and that never did. A rule leaves the registry only by being
+/// cancelled or used up, so what is still here unfired is a declaration nothing ever matched.
+pub fn OverrideRegistry.unfired(r: OverrideRegistry) -> Vec<str> {
+    [rule.matcher.describe() for rule in r.rules if rule.expected && rule.fired == 0]
+}
+/// A block naming the rules that never matched, or `""` when they all fired.
+pub fn OverrideRegistry.describe_unfired(r: OverrideRegistry) -> str {
+    let unfired = r.unfired()
+    if unfired.is_empty() { return "" }
+    "${unfired.len()} declared override(s) never matched a call, which is the usual reason a bot behaved as if they were not there:\n  ${std.text.join(unfired, "\n  ")}"
+}
+
+/// What a declaration hands back: the way to take it off again.
+pub struct OverrideHandle {
+    /// The ids of the rules it declared, whether or not they still stand.
+    pub rules: Vec<u64> = [],
+}
+/// Withdraws every rule a handle declared and no other; one that is already gone is fine.
+pub fn OverrideRegistry.cancel(mut r: OverrideRegistry, handle: OverrideHandle) { for id in handle.rules { r.remove(id) } }
+
+// -- declaring
+
+/// A declaration being written, see [[on]].
+pub struct OverrideBuilder {
+    priv matcher: MethodMatcher,
+    priv declared: Vec<(MethodMatcher, Outcome)> = [],
+}
+/// Starts an override of a method: `on<aiogram.methods.SendMessage>()` is for every `sendMessage`
+/// until [[OverrideBuilder.field]] and the conditions narrow it.
+///
+/// An answer keeps the matcher in force when it is declared, so a builder can be narrowed further
+/// between two of them. Nothing happens until [[OverrideRegistry.declare]].
+pub fn on<M: MethodType>() -> OverrideBuilder { OverrideBuilder { matcher: MethodMatcher { method: MethodType.class_name<M>() } } }
+
+/// Only calls whose `name` equals `value`. Fails for a field the method doesn't have, which would
+/// silently never match.
+pub fn OverrideBuilder.field<T: std.Json>(move b: OverrideBuilder, name: str, value: T) -> OverrideBuilder fails { DeclarationError } {
+    check_field(b.matcher.method, name)?
+    set_field(mut b.matcher.fields, name, to_value(value))
+    move b
+}
+priv fn set_field(mut fields: Vec<(str, std.json.Value)>, name: str, move value: std.json.Value) {
+    for i in 0..fields.len() {
+        if fields[i].0 == name {
+            fields[i].1 = move value
+            return
+        }
+    }
+    fields.push((name.clone(), move value))
+}
+priv fn check_field(method: str, name: str) fails { DeclarationError } {
+    let known: Vec<str> = match type_named(method) { .Some(t) => t.names(), .None => [] }
+    if known.contains(name) { return }
+    known.sort()
+    fail DeclarationError { message: "$method has no field(s) $name, so an override filtering on them would silently never match.\n  known fields: ${std.text.join(known, ", ")}\nUse `.when(name, test)` for anything that is not a field equality." }
+}
+/// Only calls `passes` accepts. It can't capture anything; `name` is how failure messages call it.
+pub fn OverrideBuilder.when(move b: OverrideBuilder, name: str, passes: fn(aiogram.client.Request) -> bool) -> OverrideBuilder {
+    b.matcher.conditions.push(.Test { name: name.clone(), passes })
+    move b
+}
+/// Only calls whose text field `field` holds `text`.
+pub fn OverrideBuilder.where_contains(move b: OverrideBuilder, field: str, text: str) -> OverrideBuilder fails { DeclarationError } {
+    check_field(b.matcher.method, field)?
+    b.matcher.conditions.push(.Contains { field: field.clone(), text: text.clone() })
+    move b
+}
+/// Only calls whose `field` is one of `values`.
+pub fn OverrideBuilder.where_one_of<T: std.Json>(move b: OverrideBuilder, field: str, values: [T]) -> OverrideBuilder fails { DeclarationError } {
+    check_field(b.matcher.method, field)?
+    b.matcher.conditions.push(.OneOf { field: field.clone(), values: [to_value(v) for v in values] })
+    move b
+}
+/// What this builder matches now.
+pub fn OverrideBuilder.matcher(b: OverrideBuilder) -> MethodMatcher { b.matcher.clone() }
+
+priv fn OverrideBuilder.answers(move b: OverrideBuilder, move answer: Answer, times: Option<i64>) -> OverrideBuilder {
+    b.declared.push((b.matcher.clone(), Outcome { answer: move answer, remaining: times }))
+    move b
+}
+/// The matched calls return `result`, which has to be what the method returns. `times` is how many
+/// of them; by default all.
+pub fn OverrideBuilder.returns<T: std.Json>(move b: OverrideBuilder, result: T, times: Option<i64> = .None) -> OverrideBuilder {
+    (move b).answers(.Result(to_value(result)), times)
+}
+/// The matched calls fail with an error of this kind.
+///
+/// Without a `message` the text is `test error` under the prefix the kind stands for, such as
+/// `Forbidden:`. The kind is the contract, the text is yours.
+pub fn OverrideBuilder.raises(move b: OverrideBuilder, kind: aiogram.ApiErrorKind = .BadRequest, message: Option<str> = .None, times: Option<i64> = .None) -> OverrideBuilder {
+    let text = match message { .Some(m) => m.clone(), .None => default_message(kind) }
+    (move b).answers(.Refusal { kind: kind.clone(), message: move text }, times)
+}
+/// The matched calls fail with exactly this error.
+pub fn OverrideBuilder.raises_error(move b: OverrideBuilder, error: aiogram.Error, times: Option<i64> = .None) -> OverrideBuilder {
+    (move b).answers(.Error(error.clone()), times)
+}
+
+/// Puts the declared answers in force, after those already there.
+pub fn OverrideRegistry.declare(mut r: OverrideRegistry, move b: OverrideBuilder) -> OverrideHandle {
+    let handle = OverrideHandle {}
+    let OverrideBuilder { declared, .. } = move b
+    for d in move declared {
+        let (matcher, outcome) = move d
+        handle.rules.push(r.add(move matcher, move outcome))
+    }
+    move handle
+}
+
+/// Makes every call addressed at `chat_id` fail the way a block makes it fail, until the handle is
+/// cancelled.
+///
+/// There is one rule per method in [[blocked_methods]], and a second one on a delivery that names
+/// its addressee by `user_id`, as `sendGift` may. Without a `message` the answer is the rejection
+/// `bot was blocked by the user`, perturbed when `perturbed` says so. None of the rules counts as
+/// one that never fired.
+pub fn OverrideRegistry.block_chat(mut r: OverrideRegistry, chat_id: i64, message: Option<str> = .None, perturbed: bool = false) -> OverrideHandle {
+    let blocked = rejections.BOT_BLOCKED.reject()
+    if perturbed { blocked.description = rejections.perturb(blocked.description) }
+    let text = match message { .Some(m) => m.clone(), .None => blocked.prefixed() }
+    let handle = OverrideHandle {}
+    for t in SCHEMA_TYPES {
+        if !is_delivery(t) && !is_blocked_extra(t.name) { continue }
+        for name in ["chat_id", "user_id"] {
+            if t.field(name) is .None || (name == "user_id" && !is_delivery(t)) { continue }
+            let matcher = MethodMatcher { method: t.name.clone(), fields: [(name.clone(), std.json.Value.from_i64(chat_id))] }
+            handle.rules.push(r.add(move matcher, Outcome { answer: .Refusal { kind: .Forbidden, message: text.clone() } }, false))
+        }
+    }
+    move handle
+}
