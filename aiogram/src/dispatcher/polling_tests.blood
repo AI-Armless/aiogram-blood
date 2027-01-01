@@ -396,6 +396,19 @@ test "allowed_updates: the used ones, a list, or Telegram's choice" {
     }
 }
 
+test "a bot without a time limit polls without one" {
+    provide { World, Session.Scripted(["[${text_update(1, "stop")}]"], 0, ME) } {
+        aiogram.Dispatcher.new().start_polling([aiogram.Bot.new("42:TEST", timeout: std.time.seconds(0))?])?
+        assert std.text.join(lines(), "\n").contains("wait=10 timeout=0")
+    }
+}
+
+test "the name of the bot is shown as Python shows it" {
+    provide { World, Session.Scripted(["[${text_update(1, "stop")}]"], 0, ME.replace("The \\\"bot\\\"", "👨\u{200d}💻 é")) } {
+        assert drive(aiogram.PollingOptions {})?.log.contains("Run polling for bot @tbot id=42 - '👨\\u200d💻 é'")
+    }
+}
+
 /// The same on operating system threads and the real clock.
 priv layer Threads = { std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Sim, std.sys.Signals.Test, aiogram.fsm.EventIsolation.Disabled, Storage.Nothing, App.Busy }
 

@@ -17,11 +17,13 @@ still find is in the testing toolkit only, with numbers near 2^63.
 - Shortcuts take the arguments of Python's in the same order (`tools/diff_shortcuts.py` compares the signatures, and the requests made with random
   arguments). Required ones are positional, optional ones are named: `query.answer(text: .Some("ok"))`. Extra `**kwargs` don't exist: change the
   returned request, or add fields as described below.
+- Objects aren't bound to a bot: `.bot`, `.as_(bot)` and `await message.answer(..)` are `message.answer(..).emit(bot)?`, so "This method is not mounted to a any bot instance" can't happen.
+  `UNSET_PARSE_MODE` and its like are `.Default`.
 - `extra="allow"`: unknown fields of an update stay available in `ctx.raw`, but typed objects don't keep them.
 - Enum members are constants (`aiogram.enums.ParseMode.HTML`) because the models store plain values (`use_enum_values`).
 - `attach://` names are `file0`, `file1`, ... instead of random tokens.
 - Updates, answers of Telegram and Web App data are read as pydantic reads them, with its conversions (`"5"`, `2.0`, `true` for an integer, dates as
-  text, ...) and its error texts: the strict decoder comes first, and what it refuses goes through `types.validate` (table made by `tools/gen_validate.py`).
+  text, ...) and its error texts (not for a text that isn't JSON at all): the strict decoder comes first, and what it refuses goes through `types.validate` (table made by `tools/gen_validate.py`).
   For JSON of your own that is `types.model_validate<Message>("Message", json)?`; `std.json.decode<Message>` alone is strict. `tools/diff_invalid.py`
   compares converted objects and whole error texts. Refused although Python takes them: integers beyond 64 bits, `NaN` and infinities, and durations
   where a date or a delay may stand. Only `model_validate` checks the constant `type`/`status`/`source` field of an object that is read on its own;
@@ -31,18 +33,32 @@ still find is in the testing toolkit only, with numbers near 2^63.
 
 ## client (session, server, defaults, downloads, proxies, errors)
 - `AiohttpSession` is `Session.Http` over the first-party HTTP client. `tools/diff_wire.py` makes the same calls from Python and from the port
-  against one local server: forms, multipart parts, file bytes, classes and texts of errors are equal, directly and through SOCKS4a, SOCKS5 (with and
-  without login), HTTP CONNECT and a chain of two proxies. TLS was tried against api.telegram.org with the AWS-LC backend.
+  against one local server: forms, multipart parts, file bytes, URLs and redirects are equal, directly and through SOCKS4a, SOCKS5 (with and
+  without login), HTTP CONNECT and a chain of two proxies; so are the classes and texts of its errors (a refusal, a missing file, a timeout). TLS was tried against api.telegram.org with the AWS-LC backend.
+- JSON inside a form has the same values, but no spaces and no `\uXXXX` escapes, and `1e-7` stands for `1e-07`. A file name with control characters is sent (line breaks as `%0D` and `%0A`); aiohttp raises `ValueError`.
 - Uploads are built in memory (Python streams them): the HTTP client of Blood 0.0.30 takes only a whole request body. Downloads are streamed.
-- Request middlewares see the prepared request (method name, fields, files), not the typed method object.
-- `BaseSession(json_loads, json_dumps)` has no counterpart: the JSON codec is fixed. `limit` is `ClientReactorConfig.max_conns_per_host`.
+- Request middlewares see the prepared request (method name, fields, files), not the typed method object. They are layers, so none can be added or removed while the program runs.
+- `BaseSession(json_loads, json_dumps)` has no counterpart: the JSON codec is fixed. `limit` (100 connections in all) is `ClientReactorConfig.max_conns_per_host`: for each host, and unlimited by default.
+- `http.ClientReactorConfig` refuses `http://` and private addresses unless it gets `allow_http` and `allow_private_ips`, and aiohttp takes both. This concerns a Bot API server of your own, and
+  every `URLInputFile` with such an address. TLS trusts the certificates of the system, not those of `certifi`.
+- URLs are written as yarl writes them (`%XX`, Punycode, `user:password@` as a header), but escapes that are there already stay as they are, and so does `..` in a path. Redirects are followed as aiohttp does, also to addresses with letters and spaces, up to nine in a row; the time limit counts
+  for each of them, not for all.
+- No `Accept-Encoding` is sent (aiohttp asks for gzip and deflate), and what a server compresses without being asked arrives compressed. Listing `http.Client.Decompress(max_bytes)` between the client and `Session.Http` gives both.
+- Downloads: `download_file` and `download` give the bytes instead of a `BytesIO`; with a path they are `download_file_to` and `download_to`; in place of a file object of your own (and `seek`) `bot.stream_file` hands each
+  chunk to a closure. `download` takes a `file_id`, not the object that has it. A file without `file_path` (too big for bots) is an `AssertionError` at once; Python asks for the path `None` and gets a 404.
+- Not there: `raise_for_status=False` of `stream_content`, and `URLInputFile(bot=..)`: the session that sends a file also downloads it.
 - Errors: `e.class_name()`, `e.to_text()` and `e.is_a("TelegramAPIError")` are `type(e).__name__`, `str(e)` and `isinstance`. An API error also has `label()`, `kind.url()` and the `fields` of
-  its request. What aiohttp raises is `.Raised` with the class `ClientResponseError`, `ClientError` or `TimeoutError`. When a file can't be read during an
+  its request. What aiohttp raises is `.Raised` with the class `ClientResponseError`, `ClientError` or `TimeoutError`; finer classes, such as `ClientConnectorError` or `ClientPayloadError`, are all `ClientError`. When a file can't be read during an
   upload, Python's `TelegramNetworkError` shows objects of aiohttp (`Connection<ConnectionKey(host=..)>`) behind its first words, and the port the reason.
+- Other texts than Python's: a lost or refused connection (`HTTP Client says - POST <url>: connect: Connection refused` for `HTTP Client says - ClientConnectorError: Cannot connect to host ..`), too many redirects,
+  and the reason of a `ClientDecodeError` for an answer that isn't JSON (pydantic's `Invalid JSON: ..`). `TelegramNetworkError.original` is missing, and `ClientDecodeError.original` is a text.
+- Answers: `ok` without `result` is a `ClientDecodeError` (Python returns `None`). Bytes that aren't UTF-8 become `\ufffd` (Python: `UnicodeDecodeError`), and so does half of a surrogate pair in JSON, with which Python
+  can't make a request. JSON nested more than 128 levels deep is refused; Python reads 200 levels of an answer and a few
+  thousand of an update that came by webhook.
 - Proxy credentials are sent as UTF-8 (Python: Latin-1), which differs only for non-ASCII logins.
 - `Bot.me()` can't cache by itself because a `Bot` is an immutable value: `Bot.connected` makes the one `getMe` and keeps it. Polling does this at the start, a
   webhook at the first command that mentions the bot. A handler that calls `ctx.bot.me()` itself asks each time under a webhook, unless it passes `bot.connected()?` to `RequestHandler`.
-- `async with Bot(...)`, `Bot.context()`, `auto_close`: connections belong to the layer and are closed when its `provide` block ends.
+- `async with Bot(...)`, `Bot.context()`, `auto_close`: connections belong to the layer and are closed when its `provide` block ends. Bots have no `==` and no hash: compare `bot.token()`.
 
 ## Hand-written methods of the types (`types/extras.blood`)
 | Python | Blood |
@@ -102,7 +118,7 @@ still find is in the testing toolkit only, with numbers near 2^63.
 - `AiogramWarning` and `Recommendation` are categories for Python's `warnings`, which has no counterpart.
 
 ## How these sections were checked
-`tools/diff_text.py [cases] [seed] [op ..]` sends random inputs through Python and the port (`diff_text/`), 22 kinds of them; `BREAK=1` spoils one answer of each kind to show that it is noticed. The signature check needs Python's `cryptography` (`PYLIB=dir`).
+`tools/diff_text.py [cases] [seed] [op ..]` sends random inputs through Python and the port (`diff_text/`), 25 kinds of them (three are of the client: redaction of tokens, URLs, paths of a local server); `BREAK=1` spoils one answer of each kind to show that it is noticed. The signature check needs Python's `cryptography` (`PYLIB=dir`).
 Classes and texts of errors are compared, except where only the class is: errors of loading catalogues, pydantic's errors outside of Web App data, and broken UTF-8. Plural forms that divide by zero are only known to fail. The row in "too long" is masked. Catalogues whose plural form divides by zero aren't generated, and a `c` format that gives half of a surrogate pair is expected to fail.
 
 Tests of `tests/test_utils` for these modules and of the hand-written methods are ported to `*_tests.blood`. Not ported: tests of `class_attrs_resolver` and `mixins`; of the keyboard those of wrong types; and checks of Python signatures and object identity.
@@ -224,6 +240,8 @@ Differences
 - `Withheld.reason` and the hints spell the port's functions (`deliver: false`, `rights: .Some(..)`).
 - An entity list set to `.Some([])` keeps a command unmarked; `None` in Python's `fields` can't be told from not setting the field.
 - `follow_deep_link`: a URL that Python's `urlsplit` raises `ValueError` for (`http://[`) isn't a Telegram link here.
+- What Python's environment has for its own use isn't a method here: `adopt`, `as_views`, `dispose`, `fail`, `rate_clock`, `resolve_addressing`, `synthesis_context`; so is `raise_api_error`. A refusal of your own is
+  `env.declare(on<SendMessage>().raises(..))`.
 - Nothing like `pytest_assertrepr_compare`: `assert a == b` shows both sides, and `chat.describe_messages()` lists a chat.
 
 Checked against Python with `tools/diff_actors.py LIVES SEED ACTS` (host: `diff_modeling.actors.main`): the same small bot on both sides, whose handlers do what a script in `data` says (calls, states,
@@ -283,6 +301,7 @@ Differences of `F`
 - Integers are `i64`: a larger result is an `OverflowError`, never a wrong number. A text or list repeated or padded beyond 100 MB is a `MemoryError`. JSON integers beyond `i64` become floats.
 - Ported: every operator, `%` with all its formats, `str()`, `repr` and `format` of all values and Telegram objects, arithmetic of dates and time spans, the methods of `str`, `bytes`,
   `list`, `dict`, `set`, `date`, `time`, `datetime`, `timedelta` and matches, and `mention_html`/`mention_markdown`. `magic.format_text(template, args)` is `str.format` for your own use.
+- `F.ilter(..)`, which makes a function for the `filter()` of Python, and the operator `@`, which no value of Telegram has, are missing.
 - These are errors (`NotImplementedError`), not silent rejections: complex powers, the text of an iterator or of a method, and methods that make a request or a URL (`F.answer()`, `F.get_url()`).
 - A method that changes a list, dictionary or set (`append`, `pop`, `update`, ..) works on a copy: its result is right, but a later step doesn't see the change in the event.
 - `is_`/`is_not` are exact for `None`, `True`, `False` and the integers CPython shares (-5..256); anything else is never the same object.
@@ -342,7 +361,8 @@ Differences
 - Values in `data` are JSON, so they are copied from level to level; a list that a handler changes doesn't change for the middleware around it.
   Exactly as in Python, what a middleware adds is seen by the other middlewares of its chain. A middleware that replaces `ctx.update` or `ctx.bot` puts them back itself.
 - Without an equivalent: `parent_router`, `chain_head`, `chain_tail`
-  (including a router moves it, so it can't be attached twice or in a circle), decorators, sync callbacks, inspection of keyword arguments.
+  (including a router moves it, so it can't be attached twice or in a circle), `include_routers(a, b)` (call `include_router` for each), decorators, sync callbacks, inspection of keyword arguments
+  (so no `UnsupportedKeywordArgument`).
 - Updates in log lines are JSON, not `repr`; records have no traceback. An update that can't be read gives Python's log line (number of errors, kind and path of the first) and its error event.
 - The warnings about an unknown update type and a slow webhook are log records, once per dispatcher or queue.
 - Polling ends with everything it started. Without `tasks_shutdown_timeout` the updates still being handled are cancelled after the shutdown callbacks,
@@ -353,7 +373,7 @@ Differences
 - Webhook: the `http` package doesn't tell the peer's address, so the IP filter needs `X-Forwarded-For` from a proxy and refuses requests without it.
   Requests that wait for handlers take `ServeOptions.workers`; one too many gets 503 and Telegram repeats it (aiohttp has no limit). Files in a response are
   read into memory first. Startup callbacks get a bot, so a server with token paths only needs `ServeOptions.bots` if it has such callbacks.
-  `{name:regex}` in paths and a custom `json_loads` don't exist.
+  `{name:regex}` in paths and a custom `json_loads` don't exist. The bodies of 404, 405 and 413 have other words.
 - `ChatActionSender.run` takes a body that doesn't fail (`{ try work() }?`); a failed request is logged as an error of `aiogram.utils.chat_action`.
 - Backoff jitter has the same distribution, not the same numbers.
 

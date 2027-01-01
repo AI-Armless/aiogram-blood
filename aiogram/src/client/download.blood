@@ -10,7 +10,7 @@ pub struct DownloadOptions {
 /// A server in local mode is read from disk.
 pub fn Bot.stream_file(bot: Bot, file_path: str, options: DownloadOptions, on_chunk: ([u8]) -> bool) needs { client.Session, std.sys.Fs } fails { Error } {
     if bot.server.is_local {
-        let path = bot.server.wrap_local_file.to_local(file_path) catch { e => fail .File { path: file_path.clone(), message: "$e" } }
+        let path = bot.server.wrap_local_file.to_local(file_path)?
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { e => fail os_error(e, path) }
         defer std.sys.Fs.close_quiet(move fd)
         let chunk = std.bytes.Bytes.new()

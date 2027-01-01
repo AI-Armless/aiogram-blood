@@ -39,6 +39,9 @@ test "history: push, overflow, pop, get, all, clear" {
         h.push(.Some("x"), object(d))?
         h.clear()?
         assert h.all()?.is_empty()
+        let endless = aiogram.fsm.HistoryManager.new(user(), aiogram.fsm.HISTORY_DESTINY, 0)
+        for s in ["one", "two", "three"] { endless.push(.Some(s.clone()), object(d))? }
+        assert endless.all()?.len() == 3
     }
 }
 test "history: snapshot and rollback" {

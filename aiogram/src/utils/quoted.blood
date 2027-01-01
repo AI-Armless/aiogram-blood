@@ -1,23 +1,4 @@
 namespace aiogram.utils
 
-/// Python's `repr` of a string. Characters outside of ASCII that Python finds unprintable are left as
-/// they are.
-pub fn quoted(s: str) -> str {
-    let mark = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
-    let out = mark.clone()
-    for c in s.chars() {
-        let code: u32 = c
-        match code {
-            '\\' => out.push("\\\\"),
-            '\n' => out.push("\\n"),
-            '\r' => out.push("\\r"),
-            '\t' => out.push("\\t"),
-            '\'' => out.push(if mark == "'" { "\\'" } else { "'" }),
-            _ => {
-                if code < ' ' || code == 127 { out.push("\\x${std.text.fmt_hex_u64(code.to_u64(), 2)}") } else { out.push_char(c) }
-            },
-        }
-    }
-    out.push(mark)
-    move out
-}
+/// Python's `repr` of a string.
+pub fn quoted(s: str) -> str { pyrepr.text(s) }

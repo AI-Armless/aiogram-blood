@@ -4,7 +4,7 @@ usage: diff_text.py [cases per op] [seed] [op ...]
 DIFF_TEXT names the host binary (target/diff_text). PYLIB is a directory with `cryptography`, which the
 signature check needs; without it that op is skipped, and said so. BREAK=1 spoils one answer per op.
 """
-import base64, datetime, hashlib, hmac, json, os, random, re, subprocess, sys, tempfile, urllib.parse
+import base64, datetime, hashlib, hmac, json, os, pathlib, random, re, subprocess, sys, tempfile, urllib.parse
 if os.environ.get("PYLIB"): sys.path.insert(0, os.environ["PYLIB"])
 H = os.path.dirname(os.path.abspath(__file__))
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 200
@@ -22,6 +22,9 @@ import aiogram.types as T, aiogram.utils.formatting as F, aiogram.utils.link as 
 from aiogram import Bot
 from aiogram.filters.callback_data import CallbackData
 from aiogram.client.default import Default, DefaultBotProperties
+from aiogram.client.session.aiohttp import _redact
+from aiogram.client.telegram import SimpleFilesPathWrapper
+from yarl import URL
 from aiogram.methods import SendMessage
 from aiogram.utils import auth_widget, keyboard, media_group, serialization, text_decorations as TD, web_app
 from pydantic import ValidationError
@@ -409,6 +412,16 @@ def gen_album():
 def gen_dump():
     o = obj(TYM["SendMessage"], 0, R.choice([.2, 1])); name = R.random() < .5
     return [o, name], lambda: serialization.deserialize_telegram_object_to_python(SendMessage.model_validate(o), DefaultBotProperties(parse_mode="HTML", link_preview_is_disabled=True), name)
+def gen_redact():
+    s = "".join(R.choice(["/bot", "bot", "/", "42", ":", "A" * 30, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_", "short", " ", "'", '"', "?", "#", "ж", "😀", "é", "٣", "_", "-", "\n", "\u00a0", "12345:"]) for _ in range(R.randrange(1, 9)))
+    return s, lambda: _redact(s)
+def gen_place():
+    a, b, c = ("".join(R.choice(["a", "/", "//", ".", "..", "/a/b", "a b", "ж", "'", "", "/srv", "./"]) for _ in range(R.randrange(1, 5))) for _ in range(3))
+    if R.random() < .6: c = a + R.choice(["/", ""]) + c
+    return [a, b, c], lambda: str(SimpleFilesPathWrapper(pathlib.Path(a), pathlib.Path(b)).to_local(c))
+def gen_address():
+    u = "http://" + R.choice(["h", "h:81", "пример.рф"]) + "/" + "".join(R.choice(["a", "/", "%20", "%zz", "%", "ж", "😀", " ", "+", "&", "=", "[", "]", "{", "|", "^", "`", "\\", "<", '"', "'", "?", "x=1", "~", "!", "(", ",", "$", "@", ":", "%D0", "\x01", "\t"]) for _ in range(R.randrange(8)))
+    return u, lambda: str(URL(u)), lambda v: str(URL(v))  # yarl also rewrites the escapes that are there already
 TYM = {m["name"]: m for m in G["D"]["methods"]}
 
 def num(v):  # 1.0 and 1 are the same JSON number; objects aren't ordered

@@ -49,6 +49,12 @@ priv fn calls(base: str, path: str) needs { aiogram.client.Session, std.sys.Cloc
     newer.fields.push(("new_field", std.json.Value.parse("{\"a\":[1,2]}") ?? .Null))
     newer.fields.push(("other", .Str { value: "x" }))
     let _ = bot.send_request<std.json.Value>(newer)?
+    let nameless = aiogram.types.InputFile.Buffered(aiogram.types.BufferedInputFile { data: std.bytes.of_str("nameless"), filename: "" })
+    let _ = bot.send_document(chat_id: .Some(.Id(9)), document: .File(move nameless))?
+    for place in ["moved", "deep/letters", "картинка 1.jpg?q=ж&b=a b", "a%20b%zz\"[1]\"", "two//slashes#part"] {
+        let file = aiogram.types.InputFile.Url(aiogram.types.URLInputFile { url: "$base/$place" })
+        let _ = bot.send_document(chat_id: .Some(.Id(9)), document: .File(move file))?
+    }
     let back = bot.download("FILEID")?
     std.sys.Stdio.eprintln("downloaded ${back.len()}")
     let refused = try bot.send_message(chat_id: .Some(.Id(403)), text: "no")

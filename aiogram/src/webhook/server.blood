@@ -137,7 +137,7 @@ priv fn multipart_answer(request: aiogram.client.Request) -> http.Response needs
     for f in request.fields { push_part(mut out, boundary, "text/plain; charset=utf-8", "name=\"${f.0}\"", aiogram.client.form_value(f.1)) }
     for a in request.files {
         let filename = ""
-        std.url.encode_component(mut filename, a.file.filename() ?? a.name)
+        std.url.encode_component(mut filename, a.filename())
         push_part(mut out, boundary, "application/octet-stream", "name=\"${a.name}\"; filename=\"$filename\"", read_file(a.file)?)
     }
     out.push_str("--$boundary--\r\n")

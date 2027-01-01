@@ -4,6 +4,8 @@ namespace aiogram.client
 pub const USER_AGENT: str = "Blood/0.0.30 aiogram/3.34.0"
 /// The largest API answer a session reads.
 pub const MAX_RESPONSE_BYTES: u64 = 268_435_456
+/// As aiohttp follows them: the tenth in a row is too much, and a step from HTTPS to HTTP is allowed.
+priv const REDIRECTS: http.RedirectConfig = http.RedirectConfig { max_redirects: 9, allow_https_downgrade: true }
 
 /// Sends requests with the provided `http.Client`. Provide it together with the client and a TLS
 /// backend:
@@ -28,6 +30,25 @@ priv fn timeouts(total: std.time.Duration) -> http.ClientTimeout {
     // Python has one limit for the whole request; a long poll spends nearly all of it waiting
     // for the headers.
     http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+}
+
+/// Rewrites the address that a redirect leads to as [[requoted]] does: servers send letters and spaces in it.
+layer Client.PlainLocation: http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let (status, headers, body) = http.OpenedResponse.into_parts(http.Client.open(req)?)
+        if headers.get_bytes("Location") is .Some(raw) {
+            let place = requoted(std.text.from_utf8_lossy(raw))
+            headers.set("Location", place) catch { _ => () }
+        }
+        http.OpenedResponse.new(status, move headers, move body)
+    }
+    ..
+}
+priv fn execute(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { http.ClientError } {
+    provide { Client.PlainLocation, http.Client.Redirects(REDIRECTS) } { http.Client.execute(req)? }
+}
+priv fn open(req: http.ClientRequest) -> http.OpenedResponse needs { http.Client } fails { http.ClientError } {
+    provide { Client.PlainLocation, http.Client.Redirects(REDIRECTS) } { http.Client.open(req)? }
 }
 
 priv fn network_error(request: Request, e: http.ClientError) -> aiogram.Error {
@@ -62,13 +83,14 @@ priv fn upload_error(request: Request, url: str, e: aiogram.Error) -> aiogram.Er
 }
 
 priv fn http_send(bot: aiogram.Bot, request: Request, timeout: std.time.Duration) -> RawResponse needs { http.Client, std.sys.Fs } fails { aiogram.Error } {
-    let url = bot.server.api_url(bot.token(), request.method)
+    let (url, login) = without_login(requoted(bot.server.api_url(bot.token(), request.method)))
     let base = http.ClientRequest.post(url).with_timeout(timeouts(timeout)).with_max_response_bytes(MAX_RESPONSE_BYTES)
     let base = with_header(move base, request.method, "User-Agent", USER_AGENT)?
+    if login is .Some(l) { base = with_header(move base, request.method, "Authorization", l)? }
     if request.files.is_empty() {
         let req = with_header(move base, request.method, "Content-Type", "application/x-www-form-urlencoded")?
         req.body = .Bytes(std.bytes.of_str(urlencoded(request)))
-        let answer = http.Client.execute(req) catch { e => fail network_error(request, e) }
+        let answer = execute(req) catch { e => fail network_error(request, e) }
         return RawResponse { status: answer.status, body: std.text.from_utf8_lossy(answer.bytes()) }
     }
     let boundary = multipart_boundary(request)
@@ -120,13 +142,13 @@ priv fn upload(request: Request, move req: http.ClientRequest, boundary: str) ->
     let form = std.bytes.Bytes.new()
     for f in request.fields { form.push_str(field_part(boundary, f.0, form_value(f.1))) }
     for a in request.files {
-        form.push_str(file_part_head(boundary, a.name, a.file.filename() ?? a.name.clone()))
+        form.push_str(file_part_head(boundary, a.name, a.filename()))
         read_file(a.file, mut form) catch { e => fail upload_error(request, req.url, e) }
         form.push_str("\r\n")
     }
     form.push_str("--$boundary--\r\n")
     req.body = .Bytes(form.into_vec())
-    let answer = http.Client.execute(req) catch { e => fail network_error(request, e) }
+    let answer = execute(req) catch { e => fail network_error(request, e) }
     RawResponse { status: answer.status, body: std.text.from_utf8_lossy(answer.bytes()) }
 }
 
@@ -142,16 +164,81 @@ priv fn read_file(file: aiogram.types.InputFile, mut out: std.bytes.Bytes) needs
 }
 priv fn chunk_or_default(n: u64) -> u64 { if n == 0 { aiogram.types.DEFAULT_CHUNK_SIZE } else { n } }
 
-/// Downloads `url`, failing on any status but 2xx (`raise_for_status=True`).
+/// `url` as it may stand in a request: what yarl does to a URL before aiohttp requests it. Letters outside of ASCII,
+/// spaces and the like become `%XX`, also in a name with such letters or a `%` that starts no escape, and the
+/// name of the host becomes Punycode. What is an escape already stays as it is.
+pub fn requoted(url: str) -> str {
+    let text = url.replace("\t", "").replace("\n", "").replace("\r", "").trim_start().clone()
+    // Without a host it is the address of a redirect.
+    let .Ok(scheme) = (try text.find("://")) else { return quoted_path(text) }
+    for i in 0..scheme { if !(is_word(text.byte(i)) || text.byte(i) is '+' | '-' | '.') { return quoted_path(text) } }
+    let from = scheme + 3
+    let end = from
+    while end < text.len() && !(text.byte(end) is '/' | '?' | '#') { end += 1 }
+    let host = ascii_host(text[from..end].clone())
+    let path = quoted_path(text[end..].clone())
+    "${text[..from]}$host$path"
+}
+priv fn quoted_path(text: str) -> str {
+    let out = ""
+    let in_query = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '#' { break }
+        if c == '?' { in_query = true }
+        if c == ' ' && in_query { out.push("+") }
+        else if stays(c) || (c == '%' && i + 2 < text.len() && is_hex(text.byte(i + 1)) && is_hex(text.byte(i + 2))) { std.text.push_scalar(mut out, c.to_u32()) }
+        else { out.push("%${std.text.ascii_upper_str(std.text.fmt_hex_u64(c.to_u64(), 2))}") }
+    }
+    move out
+}
+/// The URL without `user:password@`, and the `Authorization` they make.
+pub fn without_login(url: str) -> (str, Option<str>) {
+    let .Ok(scheme) = (try url.find("://")) else { return (url.clone(), .None) }
+    let from = scheme + 3
+    let end = from
+    while end < url.len() && !(url.byte(end) is '/' | '?' | '#') { end += 1 }
+    let at = end
+    while at > from && url.byte(at - 1) != '@' { at -= 1 }
+    if at == from { return (url.clone(), .None) }
+    let raw = url[from..at - 1].clone()
+    let colon = raw.find(":") ?? raw.len()
+    let user = ""
+    let password = ""
+    std.enc.push_percent_decode(mut user, raw[..colon].clone()) catch { _ => return (url.clone(), .None) }
+    if colon < raw.len() { std.enc.push_percent_decode(mut password, raw[colon + 1..].clone()) catch { _ => return (url.clone(), .None) } }
+    ("${url[..from]}${url[at..]}", .Some("Basic ${std.enc.base64_str("$user:$password", .Standard)}"))
+}
+/// `host:port`, maybe after `user:password@`, with the name of the host in Punycode.
+priv fn ascii_host(authority: str) -> str {
+    let from = authority.len()
+    while from > 0 && authority.byte(from - 1) != '@' { from -= 1 }
+    let end = authority.find_from(":", from) ?? authority.len()
+    let name = authority[from..end].clone()
+    for i in 0..name.len() {
+        if name.byte(i) < 128 { continue }
+        let host = std.url.domain_to_ascii(name) catch { _ => return authority.clone() }
+        return "${authority[..from]}$host${authority[end..]}"
+    }
+    authority.clone()
+}
+priv fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+priv fn stays(c: u8) -> bool {
+    is_word(c) || c is '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | '-' | '.' | '/' | ':' | ';' | '=' | '?' | '@' | '~'
+}
+
+/// Downloads `url`, failing on a status of 400 and more (`raise_for_status=True`).
 priv fn http_stream(url: str, headers: [(str, str)], timeout: std.time.Duration, chunk_size: u64, on_chunk: ([u8]) -> bool) needs { http.Client } fails { aiogram.Error } {
-    let req = http.ClientRequest.get(url).with_timeout(timeouts(timeout)).with_max_response_bytes(std.u64.MAX)
+    let (place, login) = without_login(requoted(url))
+    let req = http.ClientRequest.get(place).with_timeout(timeouts(timeout)).with_max_response_bytes(std.u64.MAX)
     let req = with_header(move req, "GET", "User-Agent", USER_AGENT)?
+    if login is .Some(l) { req = with_header(move req, "GET", "Authorization", l)? }
     for h in headers { req = with_header(move req, "GET", h.0, h.1)? }
-    let opened = http.Client.open(req) catch { e => fail stream_error(e) }
+    let opened = open(req) catch { e => fail stream_error(e) }
     let status = opened.status
     let (_, _, body) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move body)
-    if status < 200 || status >= 300 {
+    if status >= 400 {
         fail aiogram.raised("ClientResponseError", "$status, message='${http.reason(status)}', url='${redact(url)}'", ["ClientError"])
     }
     while true {
@@ -169,7 +256,8 @@ pub fn redact(text: str) -> str {
     let n = text.len()
     while i < n {
         let starts = is_digit(text.byte(i)) && (i == 0 || !is_word(text.byte(i - 1)))
-        let in_url = is_digit(text.byte(i)) && i >= 4 && text[i - 4..i] == "/bot"
+        // Byte by byte: a slice that starts inside of a letter of two bytes would end the program.
+        let in_url = is_digit(text.byte(i)) && i >= 4 && text.byte(i - 4) == '/' && text.byte(i - 3) == 'b' && text.byte(i - 2) == 'o' && text.byte(i - 1) == 't'
         if starts || in_url {
             let colon = i
             while colon < n && is_digit(text.byte(colon)) { colon += 1 }
