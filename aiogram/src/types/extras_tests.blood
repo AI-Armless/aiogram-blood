@@ -1,0 +1,331 @@
+// Ported from tests/test_api/test_types/{test_message,test_inaccessible_message,test_chat,test_user,test_contact,
+// test_message_entity}.py and tests/test_api/test_methods/test_get_url.py: the hand-written methods.
+namespace aiogram.types
+
+// Messages of every kind and the request that copies them, from test_message.py.
+priv const COPIES: [(str, str); 83] = [
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"text":"test"}"#, "sendMessage"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"audio":{"file_id":"file id","file_unique_id":"file id","duration":42}}"#, "sendAudio"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"animation":{"file_id":"file id","file_unique_id":"file id","width":42,"height":42,"duration":0}}"#, "sendAnimation"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"document":{"file_id":"file id","file_unique_id":"file id"}}"#, "sendDocument"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"game":{"title":"title","description":"description","photo":[{"file_id":"file id","file_unique_id":"file id","width":42,"height":42}]}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"photo":[{"file_id":"file id","file_unique_id":"file id","width":42,"height":42}]}"#, "sendPhoto"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"sticker":{"file_id":"file id","file_unique_id":"file id","type":"regular","width":42,"height":42,"is_animated":false,"is_video":false}}"#, "sendSticker"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"video":{"file_id":"file id","file_unique_id":"file id","width":42,"height":42,"duration":0}}"#, "sendVideo"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"video_note":{"file_id":"file id","file_unique_id":"file id","length":0,"duration":0}}"#, "sendVideoNote"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"voice":{"file_id":"file id","file_unique_id":"file id","duration":0}}"#, "sendVoice"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"checklist":{"title":"Test Checklist","tasks":[{"id":1,"text":"Task 1"},{"id":2,"text":"Task 2"}]}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"contact":{"phone_number":"911","first_name":"911"}}"#, "sendContact"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"venue":{"location":{"latitude":3.14,"longitude":3.14},"title":"Cupboard Under the Stairs","address":"Under the stairs, 4 Privet Drive, Little Whinging, Surrey, England, Great Britain"}}"#, "sendVenue"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"location":{"latitude":3.14,"longitude":3.14}}"#, "sendLocation"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"story":{"chat":{"id":42,"type":"private"},"id":42}}"#, "forwardMessage"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"new_chat_members":[{"id":42,"is_bot":false,"first_name":"Test"}]}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"left_chat_member":{"id":42,"is_bot":false,"first_name":"Test"}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"chat_owner_left":{"new_owner":{"id":43,"is_bot":false,"first_name":"NewOwner"}}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"chat_owner_changed":{"new_owner":{"id":43,"is_bot":false,"first_name":"NewOwner"}}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"invoice":{"title":"test","description":"test","start_parameter":"brilliant","currency":"BTC","total_amount":1}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"successful_payment":{"currency":"BTC","total_amount":42,"invoice_payload":"payload","telegram_payment_charge_id":"charge","provider_payment_charge_id":"payment"}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"connected_website":"token"}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"migrate_from_chat_id":42}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"migrate_to_chat_id":42}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"pinned_message":{"message_id":42,"date":1798796466,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"text":"pinned"}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"new_chat_title":"test"}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"new_chat_photo":[{"file_id":"file id","file_unique_id":"file id","width":42,"height":42}]}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"delete_chat_photo":true}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"group_chat_created":true}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":-10042,"type":"supergroup"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"supergroup_chat_created":true}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":-10042,"type":"channel"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"channel_chat_created":true}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"paid_media":{"star_count":100500,"paid_media":[{"type":"photo","photo":[{"file_id":"file id","file_unique_id":"file id","width":42,"height":42}]}]}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"passport_data":{"data":[],"credentials":{"data":"test","hash":"test","secret":"test"}}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"supergroup"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"proximity_alert_triggered":{"traveler":{"id":1,"is_bot":false,"first_name":"Traveler"},"watcher":{"id":2,"is_bot":false,"first_name":"Watcher"},"distance":42}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"poll":{"id":"QA","question":"Q","options":[{"persistent_id":"1","text":"A","voter_count":0},{"persistent_id":"2","text":"B","voter_count":0}],"total_voter_count":0,"is_closed":false,"is_anonymous":false,"type":"quiz","allows_multiple_answers":false,"allows_revoting":false,"members_only":false,"correct_option_id":1}}"#, "sendPoll"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"message_auto_delete_timer_changed":{"message_auto_delete_time":42}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"video_chat_started":{}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"video_chat_ended":{"duration":42}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"video_chat_participants_invited":{"users":[{"id":69,"is_bot":false,"first_name":"Test"}]}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"dice":{"emoji":"X","value":6}}"#, "sendDice"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"user_shared":{"request_id":42,"user_id":42}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"chat_shared":{"request_id":42,"chat_id":42}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"giveaway_completed":{"winner_count":10}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"web_app_data":{"data":"test","button_text":"Test"}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"forum_topic_created":{"name":"test","icon_color":16766590}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"forum_topic_edited":{"name":"test_edited","icon_color":16766590}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"forum_topic_closed":{}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"forum_topic_reopened":{}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"general_forum_topic_hidden":{}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"general_forum_topic_unhidden":{}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"giveaway_created":{"prize_star_count":42}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"users_shared":{"request_id":0,"users":[{"user_id":1},{"user_id":2}]}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"video_chat_scheduled":{"start_date":1798796466}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"write_access_allowed":{}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"giveaway":{"chats":[{"id":42,"type":"private"}],"winners_selection_date":1799401266,"winner_count":10}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"giveaway_winners":{"chat":{"id":77,"type":"private"},"giveaway_message_id":123,"winners_selection_date":1798796466,"winner_count":1,"winners":[{"id":42,"is_bot":false,"first_name":"Test"}]}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"User"},"boost_added":{"boost_count":1}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"User"},"chat_background_set":{"type":{"type":"fill","fill":{"type":"solid","color":0},"dark_theme_dimming":0}}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"checklist_tasks_done":{"marked_as_done_task_ids":[1,2]}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"checklist_tasks_added":{"tasks":[{"id":3,"text":"New Task"}]}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"direct_message_price_changed":{"are_direct_messages_enabled":true,"direct_message_star_count":50}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"User"},"refunded_payment":{"currency":"XTR","total_amount":42,"invoice_payload":"payload","telegram_payment_charge_id":"charge","provider_payment_charge_id":"payment"}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"gift":{"gift":{"id":"test_gift_id","sticker":{"file_id":"test_file_id","file_unique_id":"test_file_unique_id","type":"regular","width":512,"height":512,"is_animated":false,"is_video":false},"star_count":100},"owned_gift_id":"test_owned_gift_id","convert_star_count":50,"prepaid_upgrade_star_count":25,"can_be_upgraded":true,"text":"Test gift message","is_private":false}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"unique_gift":{"gift":{"gift_id":"test_gift_id","base_name":"test_gift","name":"test_unique_gift","number":1,"model":{"name":"test_model","sticker":{"file_id":"test_file_id","file_unique_id":"test_file_unique_id","type":"regular","width":512,"height":512,"is_animated":false,"is_video":false},"rarity_per_mille":100},"symbol":{"name":"test_symbol","sticker":{"file_id":"test_file_id","file_unique_id":"test_file_unique_id","type":"regular","width":512,"height":512,"is_animated":false,"is_video":false},"rarity_per_mille":100},"backdrop":{"name":"test_backdrop","colors":{"center_color":16777215,"edge_color":0,"symbol_color":16711680,"text_color":255},"rarity_per_mille":100}},"origin":"upgrade"}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"gift_upgrade_sent":{"gift":{"id":"test_gift_id","sticker":{"file_id":"test_file_id","file_unique_id":"test_file_unique_id","type":"regular","width":512,"height":512,"is_animated":false,"is_video":false},"star_count":100},"owned_gift_id":"test_owned_gift_id","convert_star_count":50,"prepaid_upgrade_star_count":25,"can_be_upgraded":true,"text":"Test gift message","is_private":false}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"paid_message_price_changed":{"paid_message_star_count":100}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"suggested_post_approved":{"send_date":1234567890}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"suggested_post_approval_failed":{"price":{"currency":"XTR","amount":100}}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"suggested_post_declined":{}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"suggested_post_paid":{"currency":"XTR"}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"suggested_post_refunded":{"reason":"post_deleted"}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"managed_bot_created":{"bot":{"id":100,"is_bot":true,"first_name":"ManagedBot"}}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"poll_option_added":{"option_persistent_id":"1","option_text":"New option"}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"poll_option_deleted":{"option_persistent_id":"1","option_text":"Deleted option"}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"live_photo":{"file_id":"file id","file_unique_id":"file unique id","width":640,"height":480,"duration":3,"photo":[{"file_id":"file id","file_unique_id":"file unique id","width":1,"height":1}]}}"#, "sendLivePhoto"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"rich_message":{"blocks":[{"type":"paragraph","text":"Test"}]}}"#, "sendRichMessage"),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"community_chat_added":{"community":{"id":42,"name":"Test community"}}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"community_chat_removed":{}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"community_chat_joined":{"community":{"id":42,"name":"Test community"}}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"widget":{"html":"<p>Test</p>"}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"ton_wallet_transfer":{"transaction_id":"tx","peer_address":"EQ_address","amount":"1000000000"}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"paid_messages_waived":{}}"#, ""),
+    (r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private"},"from":{"id":42,"is_bot":false,"first_name":"Test"}}"#, ""),
+]
+// (chat type, chat id, username, force_private, URL of message 10).
+priv const URLS: [(str, i64, Option<str>, bool, Option<str>); 12] = [
+    ("private", 123456, .Some("username"), false, .None),
+    ("group", -123456, .Some("username"), false, .None),
+    ("supergroup", -1001234567890, .None, false, .Some("https://t.me/c/1234567890/10")),
+    ("supergroup", -1001234567890, .None, true, .Some("https://t.me/c/1234567890/10")),
+    ("supergroup", -1001234567890, .Some("username"), false, .Some("https://t.me/username/10")),
+    ("supergroup", -1001234567890, .Some("username"), true, .Some("https://t.me/c/1234567890/10")),
+    ("channel", -1001234567890, .None, false, .Some("https://t.me/c/1234567890/10")),
+    ("channel", -1001234567890, .None, true, .Some("https://t.me/c/1234567890/10")),
+    ("channel", -1001234567890, .Some("username"), false, .Some("https://t.me/username/10")),
+    ("channel", -1001234567890, .Some("username"), true, .Some("https://t.me/c/1234567890/10")),
+    ("supergroup", -100123456789, .None, true, .Some("https://t.me/c/123456789/10")),
+    ("supergroup", -10012345678901, .None, true, .Some("https://t.me/c/12345678901/10")),
+]
+// (username, force_private, include_thread_id, thread, URL of message 10).
+priv const TOPIC_URLS: [(Option<str>, bool, bool, Option<i64>, str); 16] = [
+    (.None, false, false, .None, "https://t.me/c/1234567890/10"),
+    (.None, false, false, .Some(3), "https://t.me/c/1234567890/10"),
+    (.None, false, true, .None, "https://t.me/c/1234567890/10"),
+    (.None, false, true, .Some(3), "https://t.me/c/1234567890/3/10"),
+    (.None, true, false, .None, "https://t.me/c/1234567890/10"),
+    (.None, true, false, .Some(3), "https://t.me/c/1234567890/10"),
+    (.None, true, true, .None, "https://t.me/c/1234567890/10"),
+    (.None, true, true, .Some(3), "https://t.me/c/1234567890/3/10"),
+    (.Some("name"), false, false, .None, "https://t.me/name/10"),
+    (.Some("name"), false, false, .Some(3), "https://t.me/name/10"),
+    (.Some("name"), false, true, .None, "https://t.me/name/10"),
+    (.Some("name"), false, true, .Some(3), "https://t.me/name/3/10"),
+    (.Some("name"), true, false, .None, "https://t.me/c/1234567890/10"),
+    (.Some("name"), true, false, .Some(3), "https://t.me/c/1234567890/10"),
+    (.Some("name"), true, true, .None, "https://t.me/c/1234567890/10"),
+    (.Some("name"), true, true, .Some(3), "https://t.me/c/1234567890/3/10"),
+]
+
+priv fn message(json: str) -> Message fails { std.json.Bad } { std.json.decode(json)? }
+/// A message of a private chat with the given fields added.
+priv fn with_fields(fields: str) -> Message fails { std.json.Bad } { message("{\"message_id\":42,\"date\":1700000000,\"chat\":{\"id\":42,\"type\":\"private\"},$fields}")? }
+priv fn plain() -> Message { Message { message_id: 42, date: DateTime { unix: 1700000000 }, chat: Chat { id: 42, r#type: "private" } } }
+priv const EPHEMERAL: str = r#"{"message_id":0,"ephemeral_message_id":7,"date":1700000000,"chat":{"id":-42,"type":"supergroup"},"from":{"id":5,"is_bot":false,"first_name":"T"},"text":"test"}"#
+priv fn text_of<T>(r: Result<T, aiogram.Error>) -> str { match r { .Ok(_) => "no error", .Err(e) => e.to_text() } }
+
+test "as_reply_parameters addresses a message by chat and id" {
+    let m = plain()
+    assert m.as_reply_parameters() == ReplyParameters { message_id: .Some(42), chat_id: .Some(.Id(42)) }
+    let gone = InaccessibleMessage { message_id: 42, chat: Chat { id: 42, r#type: "private" } }
+    assert gone.as_reply_parameters() == ReplyParameters { message_id: .Some(42), chat_id: .Some(.Id(42)) }
+}
+test "as_reply_parameters takes a quote" {
+    let bold = MessageEntity { r#type: "bold", offset: 0, length: 1 }
+    let want = ReplyParameters {
+        message_id: .Some(42), chat_id: .Some(.Id(42)), allow_sending_without_reply: .Value(true), r#quote: .Some("q"), quote_parse_mode: .None,
+        quote_entities: .Some([bold.clone()]), quote_position: .Some(3),
+    }
+    assert plain().as_reply_parameters(allow_sending_without_reply: .Value(true), r#quote: .Some("q"), quote_parse_mode: .None, quote_entities: .Some([bold.clone()]), quote_position: .Some(3)) == want
+}
+test "a reply to an ephemeral message uses its own id and no chat" {
+    let m = message(EPHEMERAL)?
+    assert m.as_reply_parameters() == ReplyParameters { ephemeral_message_id: .Some(7) }
+    assert m.as_ephemeral_message_parameters() == .Some(Ref.new(EphemeralMessageParameters { receiver_user_id: .Some(5) }))
+    assert m.as_ephemeral_message_parameters(callback_query_id: .Some("q1"), replace_callback_query_message: .Some(true))
+        == .Some(Ref.new(EphemeralMessageParameters { receiver_user_id: .Some(5), callback_query_id: .Some("q1"), replace_callback_query_message: .Some(true) }))
+    let reply = m.reply("pong")
+    assert peek(reply.ephemeral_message_parameters) is .Some(p) && p.receiver_user_id == .Some(5)
+    assert peek(reply.reply_parameters) is .Some(p) && p.ephemeral_message_id == .Some(7)
+}
+test "chat_id is left out for business and direct messages" {
+    let business = Message { business_connection_id: .Some("test"), ..plain() }
+    assert business.as_reply_parameters() == ReplyParameters { message_id: .Some(42) }
+    let direct = Message { chat: Chat { id: -42, r#type: "supergroup", is_direct_messages: .Some(true) }, ..plain() }
+    assert direct.as_reply_parameters() == ReplyParameters { message_id: .Some(42) }
+}
+test "only an ephemeral message with a sender has ephemeral parameters" {
+    assert plain().as_ephemeral_message_parameters() is .None
+    assert Message { ephemeral_message_id: .Some(7), ..plain() }.as_ephemeral_message_parameters() is .None
+    assert plain().reply("pong").ephemeral_message_parameters is .None
+}
+
+test "send_copy chooses the method by the kind of the message" {
+    for c in COPIES {
+        let m = message(c.0)?
+        // Checklists need a business connection, which the next test covers.
+        let r = try m.send_copy(.Id(42))
+        let got = match r { .Ok(x) => aiogram.methods.TelegramMethod.api_method(x), .Err(e) => if e.to_text() == "This type of message can't be copied." { "" } else { e.to_text() } }
+        let want = if c.1 == "sendChecklist" { "Checklist messages can't be copied without business_connection_id: checklists can be sent only on behalf of a connected business account." } else { c.1.clone() }
+        assert got == want
+    }
+}
+test "send_copy uses no parse mode unless one is given" {
+    let m = with_fields(r#""text":"test""#)?
+    assert m.send_copy(.Id(42))? is .SendMessage(r) && r.parse_mode is .None
+    assert m.send_copy(.Id(42), parse_mode: .Some("HTML"))? is .SendMessage(r) && r.parse_mode == .Value("HTML")
+    let voice = with_fields(r#""voice":{"file_id":"f","file_unique_id":"f","duration":1},"caption":"hello","caption_entities":[{"type":"bold","offset":0,"length":5}]"#)?
+    assert voice.send_copy(.Id(42), parse_mode: .Some("MarkdownV2"))? is .SendVoice(r) && r.parse_mode == .Value("MarkdownV2") && r.caption == .Some("hello")
+        && r.caption_entities == .Some([MessageEntity { r#type: "bold", offset: 0, length: 5 }])
+}
+test "send_copy takes link preview options from the call, then from the message" {
+    let m = with_fields(r#""text":"test","link_preview_options":{"prefer_small_media":true}"#)?
+    assert m.send_copy(.Id(42))? is .SendMessage(r) && r.link_preview_options is .Value(o) && Ref.view(o).prefer_small_media == .Value(true)
+    let given = LinkPreviewOptions { is_disabled: .Value(true) }
+    assert m.send_copy(.Id(42), link_preview_options: .Some(Ref.new(given.clone())))? is .SendMessage(r) && r.link_preview_options == .Value(Ref.new(given.clone()))
+    assert with_fields(r#""text":"test""#)?.send_copy(.Id(42))? is .SendMessage(r) && r.link_preview_options is .None
+}
+priv const PHOTO: str = r#"[{"file_id":"small","file_unique_id":"small","width":1,"height":1},{"file_id":"big","file_unique_id":"big","width":2,"height":2}]"#
+priv const VIDEO: str = r#""file_id":"file id","file_unique_id":"file id","width":1,"height":1,"duration":1"#
+test "send_copy keeps spoilers and the place of the caption" {
+    assert with_fields("\"photo\":$PHOTO,\"has_media_spoiler\":true")?.send_copy(.Id(42))? is .SendPhoto(r) && r.photo == .Str("big")
+        && r.has_spoiler == .Some(true) && r.show_caption_above_media is .Default
+    assert with_fields("\"photo\":$PHOTO,\"show_caption_above_media\":true")?.send_copy(.Id(42))? is .SendPhoto(r) && r.has_spoiler is .None && r.show_caption_above_media == .Value(true)
+    assert with_fields("\"video\":{$VIDEO},\"has_media_spoiler\":true")?.send_copy(.Id(42))? is .SendVideo(r) && r.has_spoiler == .Some(true)
+    assert with_fields("\"animation\":{$VIDEO},\"document\":{\"file_id\":\"file id\",\"file_unique_id\":\"file id\"},\"has_media_spoiler\":true,\"show_caption_above_media\":true")?.send_copy(.Id(42))?
+        is .SendAnimation(r) && r.has_spoiler == .Some(true) && r.show_caption_above_media == .Value(true)
+    assert with_fields("\"live_photo\":{$VIDEO,\"photo\":$PHOTO},\"has_media_spoiler\":true")?.send_copy(.Id(42))? is .SendLivePhoto(r) && r.has_spoiler == .Some(true) && r.photo == .Str("big")
+}
+test "send_copy of a dice, a venue and a location" {
+    assert with_fields(r#""dice":{"emoji":"🎳","value":3}"#)?.send_copy(.Id(42))? is .SendDice(r) && r.emoji == .Some("🎳")
+    let venue = with_fields(r#""location":{"latitude":1.0,"longitude":2.0},"venue":{"location":{"latitude":1.0,"longitude":2.0},"title":"Cafe","address":"Street 1","google_place_id":"place","google_place_type":"cafe"}"#)?
+    assert venue.send_copy(.Id(42))? is .SendVenue(r) && r.google_place_id == .Some("place") && r.google_place_type == .Some("cafe")
+    let location = with_fields(r#""location":{"latitude":1.0,"longitude":2.0,"horizontal_accuracy":5.0,"live_period":60,"heading":90}"#)?
+    assert location.send_copy(.Id(42))? is .SendLocation(r) && r.horizontal_accuracy == .Some(5.0) && r.live_period is .None && r.heading is .None
+}
+priv fn poll(kind: str, more: str) -> Message fails { std.json.Bad } {
+    with_fields("\"poll\":{\"id\":\"1\",\"question\":\"ok?\",\"question_entities\":[{\"type\":\"bold\",\"offset\":0,\"length\":2}],\"options\":[{\"persistent_id\":\"0\",\"text\":\"yes\",\"text_entities\":[{\"type\":\"bold\",\"offset\":0,\"length\":3}],\"voter_count\":1},{\"persistent_id\":\"1\",\"text\":\"no\",\"voter_count\":0}],\"total_voter_count\":1,\"is_closed\":false,\"is_anonymous\":false,\"type\":\"$kind\",\"allows_multiple_answers\":true,\"allows_revoting\":true,\"members_only\":false,\"description\":\"about\",\"description_entities\":[{\"type\":\"italic\",\"offset\":0,\"length\":5}]$more}")?
+}
+test "send_copy of a poll" {
+    let entity = MessageEntity { r#type: "bold", offset: 0, length: 2 }
+    let about = MessageEntity { r#type: "italic", offset: 0, length: 5 }
+    let yes = InputPollOption { text: "yes", text_entities: .Some([MessageEntity { r#type: "bold", offset: 0, length: 3 }]), text_parse_mode: .None }
+    assert poll("regular", "")?.send_copy(.Id(42), direct_messages_topic_id: .Some(3))? == .SendPoll(aiogram.methods.SendPoll {
+        chat_id: .Id(42), question: "ok?", question_parse_mode: .None, question_entities: .Some([entity.clone()]),
+        options: [.InputPollOption(yes.clone()), .InputPollOption(InputPollOption { text: "no", text_parse_mode: .None })],
+        allows_multiple_answers: .Some(true), allows_revoting: .Some(true), description: .Some("about"), description_parse_mode: .None,
+        description_entities: .Some([about.clone()]), explanation_parse_mode: .None,
+    })
+    let why = ",\"explanation\":\"because\",\"explanation_entities\":[{\"type\":\"bold\",\"offset\":0,\"length\":7}]"
+    assert poll("quiz", "$why,\"correct_option_ids\":[0]")?.send_copy(.Id(42))? is .SendPoll(r) && r.r#type == .Some("quiz") && r.correct_option_ids == .Some([0])
+        && r.explanation == .Some("because") && r.explanation_entities is .Some(_) && r.is_anonymous is .None
+    // The correct options are unknown, so only a regular poll can be sent.
+    assert poll("quiz", why)?.send_copy(.Id(42))? is .SendPoll(r) && r.r#type is .None && r.correct_option_ids is .None && r.explanation is .None
+}
+test "send_copy of a checklist" {
+    let m = with_fields(r#""checklist":{"title":"Groceries","title_entities":[{"type":"bold","offset":0,"length":9}],"tasks":[{"id":1,"text":"milk","text_entities":[{"type":"italic","offset":0,"length":4}],"completion_date":1},{"id":2,"text":"bread"}],"others_can_add_tasks":true,"others_can_mark_tasks_as_done":false}"#)?
+    let italic = MessageEntity { r#type: "italic", offset: 0, length: 4 }
+    let title = MessageEntity { r#type: "bold", offset: 0, length: 9 }
+    assert m.send_copy(.Id(42), business_connection_id: .Some("bc"))? == .SendChecklist(aiogram.methods.SendChecklist {
+        business_connection_id: "bc", chat_id: .Id(42), checklist: InputChecklist {
+            title: "Groceries", parse_mode: .None, title_entities: .Some([title.clone()]), others_can_add_tasks: .Some(true), others_can_mark_tasks_as_done: .Some(false),
+            tasks: [InputChecklistTask { id: 1, text: "milk", parse_mode: .None, text_entities: .Some([italic.clone()]) }, InputChecklistTask { id: 2, text: "bread", parse_mode: .None }],
+        },
+    })
+    let keyboard: ReplyMarkupUnion = .ReplyKeyboardMarkup(ReplyKeyboardMarkup { keyboard: [] })
+    assert text_of(try m.send_copy(.Id(42), business_connection_id: .Some("bc"), reply_markup: .Some(Ref.new(move keyboard)))) == "reply_markup of a checklist can only be an InlineKeyboardMarkup"
+}
+test "send_copy of a rich message sends media by file_id" {
+    let m = with_fields("\"rich_message\":{\"is_rtl\":true,\"blocks\":[{\"type\":\"photo\",\"photo\":$PHOTO,\"has_spoiler\":true,\"caption\":{\"text\":\"caption\"}},{\"type\":\"details\",\"summary\":\"more\",\"blocks\":[{\"type\":\"video\",\"video\":{$VIDEO},\"has_spoiler\":false},{\"type\":\"animation\",\"animation\":{$VIDEO}},{\"type\":\"audio\",\"audio\":{\"file_id\":\"audio\",\"file_unique_id\":\"audio\",\"duration\":1}},{\"type\":\"document\",\"document\":{\"file_id\":\"doc\",\"file_unique_id\":\"doc\"}},{\"type\":\"list\",\"items\":[{\"label\":\"1.\",\"value\":1,\"type\":\"1\",\"blocks\":[{\"type\":\"voice_note\",\"voice_note\":{\"file_id\":\"voice\",\"file_unique_id\":\"voice\",\"duration\":1}},{\"type\":\"paragraph\",\"text\":{\"type\":\"bold\",\"text\":\"bold\"}}]}]}]}]}")?
+    let want = std.json.decode<InputRichMessage>(r#"{"is_rtl":true,"blocks":[{"type":"photo","photo":{"media":"big","has_spoiler":true},"caption":{"text":"caption"}},{"type":"details","summary":"more","blocks":[{"type":"video","video":{"media":"file id","has_spoiler":false}},{"type":"animation","animation":{"media":"file id"}},{"type":"audio","audio":{"media":"audio"}},{"type":"document","document":{"media":"doc"}},{"type":"list","items":[{"value":1,"type":"1","blocks":[{"type":"voice_note","voice_note":{"media":"voice"}},{"type":"paragraph","text":{"type":"bold","text":"bold"}}]}]}]}]}"#)?
+    assert m.send_copy(.Id(42))? is .SendRichMessage(r) && r.rich_message == want
+}
+test "send_copy into a direct messages chat" {
+    let post = SuggestedPostParameters { price: .Some(Ref.new(SuggestedPostPrice { currency: "XTR", amount: 10 })) }
+    let topic: i64 = 3
+    assert with_fields(r#""text":"test""#)?.send_copy(.Id(42), direct_messages_topic_id: .Some(topic), suggested_post_parameters: .Some(Ref.new(post.clone())))? is .SendMessage(r)
+        && r.direct_messages_topic_id == .Some(3) && r.suggested_post_parameters == .Some(Ref.new(post.clone()))
+    let story = with_fields(r#""story":{"chat":{"id":1,"type":"private"},"id":42}"#)?
+    assert story.send_copy(.Id(7), direct_messages_topic_id: .Some(topic))? is .ForwardMessage(r) && r.direct_messages_topic_id == .Some(3) && r.from_chat_id == .Id(42) && r.message_id == 42
+}
+test "send_copy replies by id or by parameters" {
+    let m = with_fields("\"live_photo\":{$VIDEO,\"photo\":$PHOTO}")?
+    assert m.send_copy(.Id(42), reply_to_message_id: .Some(7), allow_sending_without_reply: .Some(true))? is .SendLivePhoto(r)
+        && r.reply_parameters == .Some(Ref.new(ReplyParameters { message_id: .Some(7), allow_sending_without_reply: .Value(true) }))
+    let eight = ReplyParameters { message_id: .Some(8) }
+    assert with_fields(r#""text":"test""#)?.send_copy(.Id(42), reply_to_message_id: .Some(7), reply_parameters: .Some(Ref.new(eight.clone())))? is .SendMessage(r)
+        && r.reply_parameters == .Some(Ref.new(eight.clone()))
+}
+layer Session.Echo: aiogram.client.Session {
+    fn send(_bot: aiogram.Bot, request: aiogram.client.Request, _timeout: std.time.Duration) -> aiogram.client.RawResponse {
+        let text = match request.field("text") { .Some(.Str(s)) => s.clone(), _ => "?" }
+        aiogram.client.RawResponse { status: 200, body: "{\"ok\":true,\"result\":{\"message_id\":1,\"date\":1,\"chat\":{\"id\":1,\"type\":\"private\"},\"text\":\"${request.method} $text\"}}" }
+    }
+    fn stream(_url: str, _headers: [(str, str)], _timeout: std.time.Duration, _chunk_size: u64, _on_chunk: ([u8]) -> bool) {}
+}
+test "a copy is sent like any other request" {
+    provide { std.sys.Clock.Fixed, Session.Echo } {
+        let bot = aiogram.Bot.new("42:TEST")?
+        let m = with_fields(r#""text":"hi""#)?
+        assert m.send_copy(.Id(1))?.emit(bot)?.text == .Some("sendMessage hi")
+    }
+}
+
+test "get_url of a message outside a topic" {
+    for c in URLS {
+        let m = Message { message_id: 10, chat: Chat { id: c.1, username: c.2.clone(), r#type: c.0.clone() }, ..plain() }
+        assert m.get_url(c.3) == c.4 && m.get_url(c.3, true) == c.4
+    }
+}
+test "get_url of a message in a topic" {
+    for c in TOPIC_URLS {
+        let chat = Chat { id: -1001234567890, username: c.0.clone(), r#type: "supergroup", is_forum: .Some(true) }
+        let m = Message { message_id: 10, chat: move chat, is_topic_message: .Some(true), message_thread_id: c.3, ..plain() }
+        assert m.get_url(c.1, c.2) == .Some(c.4)
+    }
+}
+test "a message without an id has no url" {
+    let m = Message { message_id: 0, chat: Chat { id: -1001234567890, username: .Some("username"), r#type: "channel" }, ..plain() }
+    assert m.get_url() is .None && m.get_url(true, true) is .None
+}
+test "html_text and md_text take the text or the caption" {
+    let m = with_fields(r#""text":"test","entities":[{"type":"bold","offset":0,"length":4}]"#)?
+    assert m.html_text()? == "<b>test</b>" && m.md_text()? == "*test*"
+    let empty = with_fields(r#""text":"""#)?
+    assert empty.html_text()? == "" && empty.md_text()? == ""
+    let caption = with_fields(r#""caption":"a_b","caption_entities":[{"type":"italic","offset":0,"length":1}]"#)?
+    assert caption.html_text()? == "<i>a</i>_b" && caption.md_text()? == "_\ra_\r\\_b"
+}
+test "full_name of a chat" {
+    let chat = { first: Option<str>, last: Option<str>, title: Option<str> => Chat { id: 42, r#type: "x", first_name: first.clone(), last_name: last.clone(), title: title.clone() }.full_name() }
+    assert chat(.Some("First"), .None, .None) == "First" && chat(.Some("First"), .Some("Last"), .None) == "First Last" && chat(.None, .None, .Some("Title")) == "Title"
+}
+test "names and mentions of a user" {
+    for c in [("User", "", "bebra"), ("", "", "telegram"), (" ", "", "queue🤬"), ("User", "Name", "Alex"), ("User", " ", "aslo "), (" ", " ", "telebot")] {
+        let last: Option<str> = if c.1.len() > 0 { .Some(c.1.clone()) } else { .None }
+        let u = User { id: 42, is_bot: false, first_name: c.0.clone(), last_name: last.clone() }
+        let full = if c.1.len() > 0 { "${c.0} ${c.1}" } else { c.0.clone() }
+        assert u.full_name() == full && u.url() == "tg://user?id=42"
+        assert Contact { phone_number: "911", first_name: c.0.clone(), last_name: last.clone() }.full_name() == full
+        assert u.mention_markdown() == "[$full](tg://user?id=42)" && u.mention_markdown(.Some(c.2)) == "[${c.2}](tg://user?id=42)"
+        assert u.mention_html() == "<a href=\"tg://user?id=42\">$full</a>" && u.mention_html(.Some(c.2)) == "<a href=\"tg://user?id=42\">${c.2}</a>"
+    }
+}
+test "names and mentions of the bot" {
+    let b = std.json.decode<BotFullInfo>(r#"{"id":42,"is_bot":true,"first_name":"B_","can_join_groups":true,"can_read_all_group_messages":false,"supports_guest_queries":false,"supports_inline_queries":false,"needs_inline_query_location":false,"can_connect_to_business":false,"has_main_web_app":false,"has_topics_enabled":false,"allows_users_to_create_topics":false,"has_topic_sidebar":false,"can_manage_bots":false,"supports_join_request_queries":false}"#)?
+    assert b.full_name() == "B_" && b.url() == "tg://user?id=42" && b.mention_markdown() == "[B\\_](tg://user?id=42)"
+    assert b.mention_html() == r#"<a href="tg://user?id=42">B_</a>"# && b.mention_html(.Some("<x>")) == r#"<a href="tg://user?id=42">&lt;x&gt;</a>"#
+}
+test "extract_from counts UTF-16 code units" {
+    let e = MessageEntity { r#type: "hashtag", offset: 5, length: 4 }
+    assert e.extract_from("#foo #bar #baz")? == "#bar" && e.extract_from("😀 a #b😀")? == "#b😀"
+    // Positions below zero count from the end, as in a Python slice.
+    assert MessageEntity { r#type: "x", offset: -3, length: 2 }.extract_from("abcdef")? == "de"
+    assert text_of(try MessageEntity { r#type: "x", offset: 0, length: 1 }.extract_from("😀")) == "'utf-16-le' codec can't decode bytes in position 0-1: unexpected end of data"
+}

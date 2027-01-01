@@ -83,7 +83,7 @@ priv fn split_nul(bytes: [u8]) -> Vec<(u64, u64)> {
 priv fn decoded(bytes: [u8], charset: str) -> str fails { Corrupt } {
     match std.text.ascii_lower_str(charset).replace("_", "-") {
         "utf-8" | "utf8" => std.text.from_utf8_slice(bytes) catch { e => fail Corrupt { message: "'utf-8' codec can't decode byte in position ${e.at}" } },
-        "ascii" | "us-ascii" => {
+        "ascii" | "us-ascii" | "" => {
             for i in 0..bytes.len() { if bytes[i] >= 128 { fail Corrupt { message: "'ascii' codec can't decode byte in position $i: ordinal not in range(128)" } } }
             std.text.from_utf8_lossy(bytes)
         },
@@ -126,6 +126,7 @@ priv fn piece(s: str, sep: str, index: u64) -> str fails { Corrupt } {
     s.split(sep).get_cloned(index) ?? fail Corrupt { message: "list index out of range" }
 }
 
+// A form that can't be calculated (division by zero) is a missing one; Python raises at each lookup.
 priv fn Translations.form(t: Translations, id: str, n: i64) -> Option<view str> from { t } {
     let .Some(forms) = t.plurals.get_view(id) else { return .None }
     let i = t.plural.form(n) ?? -1
