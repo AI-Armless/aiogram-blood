@@ -48,9 +48,18 @@ priv fn calls(base: str, path: str) needs { aiogram.client.Session, std.sys.Cloc
     let back = bot.download("FILEID")?
     std.sys.Stdio.eprintln("downloaded ${back.len()}")
     let refused = try bot.send_message(chat_id: .Some(.Id(403)), text: "no")
-    if refused is .Err(e) { std.sys.Stdio.eprintln("$e") }
+    if refused is .Err(e) { tell(e) }
     let missing = try bot.download_file("missing")
-    if missing is .Err(e) { std.sys.Stdio.eprintln("$e") }
+    if missing is .Err(e) { tell(e) }
     let slow = try bot.call<aiogram.methods.GetMe, aiogram.types.BotFullInfo>(aiogram.methods.GetMe {}, .Some(std.time.millis(300)))
-    if slow is .Err(e) { std.sys.Stdio.eprintln("$e") }
+    if slow is .Err(e) { tell(e) }
+    for file in [
+        aiogram.types.InputFile.Fs(aiogram.types.FSInputFile { path: "/nowhere/x" }),
+        aiogram.types.InputFile.Url(aiogram.types.URLInputFile { url: "$base/missing", filename: .Some("u.jpg") }),
+    ] {
+        let sent = try bot.send_document(chat_id: .Some(.Id(1)), document: .File(file.clone()))
+        if sent is .Err(e) { tell(e) }
+    }
 }
+/// The class and the text of an error, as the Python side prints them.
+priv fn tell(e: aiogram.Error) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("${e.class_name()}: ${e.to_text()}") }
