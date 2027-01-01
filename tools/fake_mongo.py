@@ -23,7 +23,8 @@ class Partial(Failure):
 
 
 class FakeMongo:
-    def __init__(self, user=None, password=None, hello=None, mechanisms=("SCRAM-SHA-256",), iterations=4096):
+    def __init__(self, user=None, password=None, hello=None, mechanisms=("SCRAM-SHA-256",), iterations=4096, tls=None, skip_empty=False):
+        self.tls, self.skip_empty = tls, skip_empty  # servers since 4.4 skip the last, empty message when asked to
         self.user, self.password, self.extra, self.mechanisms, self.iterations = user, password, hello or {}, mechanisms, iterations
         self.data, self.log, self.fail_next, self.drop_next = {}, [], [], 0
         self.lock = threading.RLock(); self.connections = 0
@@ -37,6 +38,9 @@ class FakeMongo:
             try: s, _ = self.listener.accept()
             except OSError: return
             self.connections += 1
+            if self.tls:
+                try: s = self.tls.wrap_socket(s, server_side=True)
+                except OSError: continue
             threading.Thread(target=self.serve, args=(s,), daemon=True).start()
 
     def stop(self): self.listener.close()
@@ -135,7 +139,7 @@ class FakeMongo:
         bare = first[3:]; user, nonce = bare[2:].split(",r=")
         salt = os.urandom(28); full = nonce + base64.b64encode(os.urandom(18)).decode()
         server_first = f"r={full},s={base64.b64encode(salt).decode()},i={self.iterations}"
-        state["sasl"] = dict(user=user.replace("=2C", ",").replace("=3D", "="), salt=salt, bare=bare, server_first=server_first, nonce=full, db=cmd["$db"])
+        state["sasl"] = dict(user=user.replace("=2C", ",").replace("=3D", "="), salt=salt, bare=bare, server_first=server_first, nonce=full, db=cmd["$db"], skip=self.skip_empty and cmd.get("options", {}).get("skipEmptyExchange", False))
         return {"conversationId": 1, "done": False, "payload": server_first.encode(), "ok": 1.0}
 
     def sasl_continue(self, cmd, state):
@@ -150,7 +154,8 @@ class FakeMongo:
         want = bytes(a ^ b for a, b in zip(key, mac(hashlib.sha256(key).digest(), message)))
         if sasl["user"] != self.user or base64.b64decode(proof) != want: raise Failure(18, "AuthenticationFailed", "Authentication failed.")
         state["db"] = sasl["db"]; self.auth_db = sasl["db"]
-        return {"conversationId": 1, "done": False, "payload": b"v=" + base64.b64encode(mac(mac(salted, b"Server Key"), message)), "ok": 1.0}
+        if sasl["skip"]: state["authorized"] = True
+        return {"conversationId": 1, "done": sasl["skip"], "payload": b"v=" + base64.b64encode(mac(mac(salted, b"Server Key"), message)), "ok": 1.0}
 
 
 if __name__ == "__main__":

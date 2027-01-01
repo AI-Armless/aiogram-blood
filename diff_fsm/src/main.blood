@@ -5,7 +5,7 @@ pub fn main()
     needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { std.sys.IoError, std.Malformed }
 {
-    provide { tls.Disabled, crypto.Unaudited } {
+    provide { tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks } {
         let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
         let out = std.bytes.Bytes.new()
         for line in input.lines() {
@@ -20,6 +20,8 @@ pub fn main()
                     "group" => group(job),
                     "storage" => storage(job)?,
                     "lock" => lock(job)?,
+                    "count" => count(job)?,
+                    "cancel" => cancel(job)?,
                     "scene" => diff_fsm.scene.run(job)?,
                     "bson" => bson(job)?,
                     "unbson" => unbson(job)?,
@@ -115,14 +117,31 @@ fn storage(j: std.json.Value) -> str needs { aiogram.fsm.mongo.MongoHost } fails
         "memory" => provide { aiogram.fsm.Storage.Memory } { steps(j) },
         "redis" => {
             let options = aiogram.fsm.RedisOptions { key_builder: move keys, state_ttl: ttl, data_ttl: ttl }
+            if opt_text(j, "ca") is .Some(ca) {
+                let config = aiogram.fsm.RedisConfig.from_url(text(j, "url"))?
+                if !ca.is_empty() { config.roots = .Some(roots_of(ca)?) }
+                let pool = aiogram.fsm.RedisPool.new(move config)
+                defer pool.close()
+                return provide { aiogram.fsm.Storage.Redis(pool, options) } { steps(j) }
+            }
             provide { aiogram.fsm.Storage.RedisUrl(text(j, "url"), options) } { steps(j) }
         },
         "mongo" => {
             let options = aiogram.fsm.MongoOptions { key_builder: move keys, db_name: opt_text(j, "db") ?? "aiogram_fsm", collection_name: opt_text(j, "collection") ?? "states_and_data" }
+            if opt_text(j, "ca") is .Some(ca) {
+                let config = aiogram.fsm.mongo.Config.from_url(text(j, "url"))?
+                if !ca.is_empty() { config.roots = .Some(roots_of(ca)?) }
+                let client = aiogram.fsm.mongo.Client.new(move config)
+                defer client.close()
+                return provide { aiogram.fsm.Storage.Mongo(client, options) } { steps(j) }
+            }
             provide { aiogram.fsm.Storage.MongoUrl(text(j, "url"), options) } { steps(j) }
         },
         _ => "unknown storage",
     }
+}
+fn roots_of(pem: str) -> tls.TrustStore fails { aiogram.Error } {
+    tls.TrustStore.from_pem(std.bytes.of_str(pem)) catch { e => fail .Misuse { message: "$e" } }
 }
 /// Runs every step and lists what each one returned.
 fn steps(j: std.json.Value) -> str needs { aiogram.fsm.Storage } {
@@ -218,4 +237,51 @@ fn mongo_url(url: str) -> str fails { aiogram.Error } {
     let hosts = [ "${h.0}:${h.1}" for h in c.hosts ]
     let concern = std.json.encode(aiogram.fsm.mongo.Bson.Doc(c.write_concern.clone()).to_json())
     "${std.text.join(hosts, ",")}|${c.username}|${c.password}|${c.auth_source}|${c.replica_set}|${c.direct}|${c.tls}|${c.app_name}|${c.connect_timeout_ms}|${c.socket_timeout_ms}|${c.server_selection_timeout_ms}|${c.max_pool_size}|$concern"
+}
+
+/// Adds one to a number in Redis many times, reading and writing it in separate commands, each
+/// time under the lock of the same key.
+fn count(j: std.json.Value) -> str needs { aiogram.fsm.RedisHost } fails { aiogram.Error, std.json.Bad } {
+    let raw = r#"{"update_id":1}"#
+    let pool = aiogram.fsm.RedisPool.from_url(text(j, "url"))?
+    defer pool.close()
+    let options = aiogram.fsm.RedisIsolationOptions { lock: aiogram.fsm.RedisLockOptions { sleep: std.time.millis(2) } }
+    let failed: u64 = 0
+    provide { std.Log.Null, aiogram.fsm.EventIsolation.Redis(pool, options) } {
+        for _ in 0..int(j, "times") {
+            let ctx = aiogram.Context { bot: aiogram.Bot.new("42:TEST")?, update: std.json.decode(raw)?, raw: std.json.Value.parse(raw)?, event_type: "update" }
+            let _ = aiogram.fsm.EventIsolation.lock(aiogram.fsm.StorageKey { bot_id: 1, chat_id: 1, user_id: 1 }, mut ctx, { _ =>
+                let now = pool.with_client { mut c => try c.get_i64("total") } catch { _ => .None }
+                std.time.sleep(std.time.millis(1))
+                pool.with_client { mut c => try c.set("total", "${(now ?? 0) + 1}") } catch { _ => failed += 1 }
+                .Done
+            })?
+        }
+    }
+    "failed $failed"
+}
+
+fn hold(seen: std.sync.Atomic<u64>) needs { aiogram.fsm.EventIsolation, std.tasks.Tasks } {
+    let raw = r#"{"update_id":1}"#
+    try {
+        let ctx = aiogram.Context { bot: aiogram.Bot.new("42:TEST")?, update: std.json.decode(raw)?, raw: std.json.Value.parse(raw)?, event_type: "update" }
+        let _ = aiogram.fsm.EventIsolation.lock(aiogram.fsm.StorageKey { bot_id: 1, chat_id: 1, user_id: 1 }, mut ctx, { _ =>
+            seen.store(1, .SeqCst)
+            std.tasks.sleep(std.time.seconds(20)) catch { _ => seen.store(2, .SeqCst) }
+            .Done
+        })?
+        seen.store(3, .SeqCst)
+    } catch { _ => seen.store(9, .SeqCst) }
+}
+/// A handler whose task is cancelled while it holds the lock: 3 is "cancelled, and released without an error".
+fn cancel(j: std.json.Value) -> str needs { aiogram.fsm.RedisHost, std.tasks.Tasks } fails { aiogram.Error } {
+    let pool = aiogram.fsm.RedisPool.from_url(text(j, "url"))?
+    defer pool.close()
+    let seen = std.sync.Atomic.new<u64>(0)
+    provide { std.Log.Null, aiogram.fsm.EventIsolation.Redis(pool, .{}) } {
+        let timed: Result<(), std.tasks.Timeout> = try { with_timeout(std.time.millis(150)) { hold(seen) } }
+        let _ = timed
+    }
+    let left = pool.with_client { mut c => try c.get_str("fsm:1:1:lock") }? ?? "nothing"
+    "${seen.load(.SeqCst)} $left"
 }

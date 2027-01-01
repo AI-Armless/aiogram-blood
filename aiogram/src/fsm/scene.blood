@@ -16,11 +16,11 @@
 /// layer App.Quiz: aiogram.App needs { aiogram.fsm.Storage, std.Log, aiogram.client.Session, std.sys.Clock } {
 ///     fn routes(mut dp: aiogram.Router) { dp.message.register(quiz().as_handler(), [aiogram.filters.command("quiz")]) }
 ///     fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
-///         // The actions of other scenes run through the same layer, so it provides itself.
-///         provide { App.Quiz } { handle(name, mut ctx)? }
+///         // Moving between scenes runs their actions through this same layer, so it provides itself.
+///         provide { App.Quiz } { play(name, mut ctx)? }
 ///     }
 /// }
-/// fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome needs { aiogram.App, aiogram.fsm.Storage, std.Log, .. } fails { aiogram.Error } {
+/// fn play(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome needs { aiogram.App, aiogram.fsm.Storage, std.Log, .. } fails { aiogram.Error } {
 ///     match name {
 ///         "quiz.answer" => { aiogram.fsm.wizard.retake(mut ctx)?; .Done },
 ///         ..

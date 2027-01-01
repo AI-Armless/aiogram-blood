@@ -219,6 +219,7 @@ async def redis_cases(port):
             ttl = await r.ttl(k); out[k] = (await r.get(k), "no ttl" if ttl < 0 else "ttl>50000" if ttl > 50000 else "ttl")
         await r.aclose(); return out
     a, b = await snapshot(0), await snapshot(1)
+    if os.environ.get("BREAK"): a[next(iter(a))] = None
     diff = [k for k in a.keys() | b.keys() if a.get(k) != b.get(k)]
     print(f"redis database: {len(a)} records by Python, {len(b)} by the port, {len(diff)} differ in bytes")
     results["redis database"] = (len(a), len(diff))
@@ -451,7 +452,7 @@ async def mongo_connections():
     for i in range(max(10, N // 10)):
         ascii_ = [chr(c) for c in range(32, 127)]; letters = ascii_ + list("жЁйßéñüőΩ漢字かなハングル한글Ặ")
         user = "".join(R.choice(ascii_) for _ in range(R.randrange(1, 9))); password = "".join(R.choice(letters) for _ in range(R.randrange(1, 12))); source = R.choice(["admin", "users"])
-        f = FakeMongo(user, password, iterations=R.choice([4096, 15000])).start(); auth = f"{quote_plus(user)}:{quote_plus(password)}@127.0.0.1:{f.port}/?authSource={source}"
+        f = FakeMongo(user, password, iterations=R.choice([4096, 15000]), skip_empty=i % 2 == 0).start(); auth = f"{quote_plus(user)}:{quote_plus(password)}@127.0.0.1:{f.port}/?authSource={source}"
         st = PyMongoStorage.from_url("mongodb://" + auth); check("pymongo logs in", await perform(st, once) == good); await st.close()
         f.data.clear(); g = port("mongodb://" + auth, once); check("login", g == good and f.auth_db == source, user, password, g)
         g = port(f"mongodb://{quote_plus(user)}:{quote_plus(password + 'x')}@127.0.0.1:{f.port}/?authSource={source}", once); check("wrong password", g.count("!OperationFailure: Authentication failed.") == 2, g); f.stop()
@@ -488,18 +489,66 @@ async def mongo_connections():
     for w in wrong[:5]: print("  ", *w, sep="\n     ")
 
 
+def certificates(where):
+    """A CA and a certificate of `localhost` and 127.0.0.1 signed by it."""
+    def run_(*a): subprocess.run(["openssl", *a], cwd=where, check=True, capture_output=True)
+    open(f"{where}/ext", "w").write("subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n")
+    run_("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.crt", "-days", "2", "-subj", "/CN=test ca", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
+    run_("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "srv.key", "-out", "srv.csr", "-subj", "/CN=localhost")
+    run_("x509", "-req", "-in", "srv.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial", "-out", "srv.crt", "-days", "2", "-extfile", "ext")
+    return open(f"{where}/ca.crt").read()
+
+
+async def tls_and_contention(port, tls_port, ca, tmp):
+    import ssl
+    from redis.asyncio import Redis
+    from aiogram.fsm.storage.redis import RedisEventIsolation
+    from fake_mongo import FakeMongo
+    wrong = []; n = 0
+    def check(what, ok, *info):
+        nonlocal n; n += 1
+        if not ok: wrong.append((what, *info))
+    def port_(kind, url, ca, steps):
+        job = dict(op="storage", kind=kind, url=url, ca=ca, builder=dict(prefix="tls", separator=":", with_destiny=True), steps=steps)
+        return subprocess.run([HOST], input=(json.dumps(job) + "\n").encode(), capture_output=True).stdout.decode()[:-1]
+    k = storage_key("default"); big = {"big": "жЯ😀x" * 200_000, "n": list(range(5000))}
+    steps = [dict(do="set_state", key=k, state="x"), dict(do="set_data", key=k, data=big), dict(do="get_state", key=k), dict(do="get_data", key=k)]
+    good = f"ok{SEP}ok{SEP}state x{SEP}{json.dumps(big)}"
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(f"{tmp}/srv.crt", f"{tmp}/srv.key"); f = FakeMongo("u", "p", tls=ctx).start()
+    for kind, plain, secure, good_error in (("redis", f"redis://127.0.0.1:{port}/3", f"rediss://HOST:{tls_port}/3", "ConnectionError"),
+                                            ("mongo", f"mongodb://127.0.0.1:{FakeMongo().start().port}", f"mongodb://u:p@HOST:{f.port}/?tls=true&serverSelectionTimeoutMS=3000", "ServerSelectionTimeoutError")):
+        g = port_(kind, plain, "", steps); check(f"{kind}: 2 MB of data", g == good, g[:200])
+        for host in ("localhost", "127.0.0.1"): g = port_(kind, secure.replace("HOST", host), ca, steps); check(f"{kind}: TLS to {host}", g == good, g[:300])
+        g = port_(kind, secure.replace("HOST", "localhost").replace("3000", "50"), "", steps[:1]); check(f"{kind}: a certificate nobody vouches for", g.startswith("!" + good_error), g[:300])
+    started = time.time(); g = subprocess.run([HOST], input=(json.dumps(dict(op="cancel", url=f"redis://127.0.0.1:{port}/5")) + "\n").encode(), capture_output=True).stdout.decode().strip()
+    check("a cancelled handler gives the lock back", g == "3 nothing" and time.time() - started < 10, g)
+    # Four processes and three Python tasks add to one number under one lock.
+    r = Redis(port=port, db=4); times, procs = 40, [subprocess.Popen([HOST], stdin=subprocess.PIPE, stdout=subprocess.PIPE) for _ in range(4)]
+    for p in procs: p.stdin.write((json.dumps(dict(op="count", url=f"redis://127.0.0.1:{port}/4", times=times)) + "\n").encode()); p.stdin.close()
+    iso = RedisEventIsolation(r, lock_kwargs=dict(timeout=60, sleep=.002))
+    async def python():
+        for _ in range(times):
+            async with iso.lock(StorageKey(1, 1, 1)):
+                v = int(await r.get("total") or 0); await asyncio.sleep(.001); await r.set("total", v + 1)
+    await asyncio.gather(*(python() for _ in range(3)))
+    said = [(await asyncio.to_thread(p.stdout.read)).decode().strip() for p in procs]; total = int(await r.get("total"))
+    check("one lock for 4 processes of the port and 3 Python tasks", total == 7 * times and said == ["failed 0"] * 4, total, said); await r.aclose()
+    results["tls and contention"] = (n, len(wrong)); print(f"tls, large data and contention: {n} checks, {len(wrong)} failed")
+    for w in wrong: print("  ", *w, sep="\n     ")
+
+
 async def main():
     bson_cases(); mongo_urls(); await mongo_cases(); await mongo_connections()
     keys(); strategies(); dumps(); groups(); redis_urls()
     jobs, want = await memory(); run("memory storage", jobs, want)
     if shutil.which("redis-server"):
-        port = free_port(); tmp = tempfile.mkdtemp(prefix="diff_fsm_")
-        server = subprocess.Popen(["redis-server", "--port", str(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--dir", tmp], stdout=subprocess.DEVNULL)
+        port = free_port(); tmp = tempfile.mkdtemp(prefix="diff_fsm_"); tls_port = free_port(); ca = certificates(tmp)
+        server = subprocess.Popen(["redis-server", "--port", str(port), "--tls-port", str(tls_port), "--tls-cert-file", f"{tmp}/srv.crt", "--tls-key-file", f"{tmp}/srv.key", "--tls-ca-cert-file", f"{tmp}/ca.crt", "--tls-auth-clients", "no", "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--dir", tmp], stdout=subprocess.DEVNULL)
         try:
             for _ in range(100):
                 try: socket.create_connection(("127.0.0.1", port), .2).close(); break
                 except OSError: time.sleep(.05)
-            await redis_cases(port); await redis_locks(port)
+            await redis_cases(port); await redis_locks(port); await tls_and_contention(port, tls_port, ca, tmp)
         finally: server.terminate(); server.wait(); shutil.rmtree(tmp, ignore_errors=True)
     else: print("redis-server is not installed: Redis was NOT checked"); results["redis"] = (0, 1)
     wrong = {k: v for k, v in results.items() if v[1]}
