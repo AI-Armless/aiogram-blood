@@ -1,14 +1,14 @@
 /// Typed data of inline buttons (Python's `CallbackData`).
 ///
 /// ```blood
-/// @derive(std.Json, aiogram.filters.CallbackData)
+/// @derive(aiogram.filters.CallbackData)
 /// @aiogram.filters.CallbackData(prefix: "vote")
 /// pub struct Vote { pub post: i64, pub up: bool, pub note: Option<str> = .None }
 ///
 /// let data = aiogram.filters.pack(Vote { post: 7, up: true })?   // "vote:7:1:"
 /// dp.callback_query.register("voted", [aiogram.filters.callback_data<Vote>()])
 /// // in the handler:
-/// let vote: Option<Vote> = ctx.get("callback_data")
+/// let vote = aiogram.filters.unpacked<Vote>(ctx)?
 /// ```
 namespace aiogram.filters
 
@@ -28,7 +28,7 @@ pub struct CallbackPart { pub name: str, pub text: str, pub value: aiogram.magic
 /// Why a part can't be read.
 pub struct BadPart { pub message: str }
 
-/// Data that fits into a button. Derive it, and [[std.Json]] as well to read it in the handler.
+/// Data that fits into a button: derive it and name its prefix.
 @deriver(
     aiogram.filters.derive_callback_data,
     attrs: aiogram.filters.CallbackDataAttrs,
@@ -103,28 +103,30 @@ priv fn check_class<T: CallbackData>() fails { aiogram.Error } {
 priv fn value_error(message: str) -> aiogram.Error { .Raised { class: "ValueError", message: message.clone() } }
 priv fn quote_text(s: str) -> str { aiogram.magic.text_repr(s) }
 
-/// Passes for buttons whose data is a `T`, and puts it into `ctx.data` as `callback_data`. `rule` is a
-/// magic filter over its fields: `callback_data<Vote>(.Some(magic.F.path("up").eq(true)))`.
-pub fn callback_data<T: CallbackData + std.Json>(move rule: Option<aiogram.magic.F> = .None) -> aiogram.Filter {
-    .CallbackData(CallbackQueryFilter { type_name: CallbackData.type_name<T>(), read: { s => read_data<T>(s) }, rule: move rule })
+/// Passes for buttons whose data is a `T`; the handler reads it with [[unpacked]]. `rule` is a magic
+/// filter over its fields: `callback_data<Vote>(.Some(magic.F.path("up").eq(true)))`.
+///
+/// The fields also go into `ctx.data` as `callback_data`, for filters that run later.
+pub fn callback_data<T: CallbackData>(move rule: Option<aiogram.magic.F> = .None) -> aiogram.Filter {
+    .CallbackData(CallbackQueryFilter { type_name: T.type_name(), read: { s => read_data<T>(s) }, rule: move rule })
 }
-/// What a [[CallbackQueryFilter]] reads from a button.
-pub struct CallbackValue { pub json: std.json.Value, pub fields: aiogram.magic.Py }
-priv fn read_data<T: CallbackData + std.Json>(data: str) -> Option<CallbackValue> {
+/// The data of the pressed button: what Python's handler gets as `callback_data`.
+pub fn unpacked<T: CallbackData>(ctx: aiogram.Context) -> T fails { aiogram.Error } { unpack<T>(ctx.callback_query()?.data.clone() ?? "")? }
+priv fn read_data<T: CallbackData>(data: str) -> Option<aiogram.magic.Py> {
     let x: T = unpack<T>(data) catch { _ => return .None }
     let fields: Vec<(str, aiogram.magic.Py)> = []
-    for p in move CallbackData.to_parts<T>(x) {
+    for p in move T.to_parts(x) {
         let CallbackPart { name, value, .. } = move p
         fields.push((move name, move value))
     }
-    .Some(CallbackValue { json: std.json.Value.parse(std.json.encode(x)) ?? .Null, fields: aiogram.magic.Py.attr_dict(move fields) })
+    .Some(aiogram.magic.Py.attr_dict(move fields))
 }
 
 /// Made by [[callback_data]].
 pub struct CallbackQueryFilter {
     pub type_name: str,
-    /// Reads the data of a button; `.None` when it isn't of this type.
-    pub read: fn(str) -> Option<CallbackValue>,
+    /// The fields of a button's data; `.None` when it isn't of this type.
+    pub read: fn(str) -> Option<aiogram.magic.Py>,
     pub rule: Option<aiogram.magic.F>,
 }
 pub fn CallbackQueryFilter.check(f: CallbackQueryFilter, mut ctx: aiogram.Context) -> bool fails { aiogram.Error } {
@@ -132,8 +134,8 @@ pub fn CallbackQueryFilter.check(f: CallbackQueryFilter, mut ctx: aiogram.Contex
     if data.is_empty() { return false }
     let read = f.read
     let .Some(found) = read(data) else { return false }
-    if f.rule is .Some(rule) && !rule.resolve_value(found.fields)?.is_truthy() { return false }
-    ctx.data.insert("callback_data", found.json.clone())
+    if f.rule is .Some(rule) && !rule.resolve_value(found)?.is_truthy() { return false }
+    ctx.data.insert("callback_data", found.to_json())
     true
 }
 

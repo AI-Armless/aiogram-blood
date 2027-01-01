@@ -1,0 +1,8 @@
+/// Runs the filters of aiogram-blood on inputs from tools/diff_filters.py, one JSON document per line.
+Package {
+    name: "diff_filters"
+    version: "0.1.0"
+    src: "src"
+    entry: "diff_filters.main"
+    deps: [Dep { name: "aiogram" }, Dep { name: "decimal", source: .Blood }]
+}

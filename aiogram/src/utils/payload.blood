@@ -47,13 +47,7 @@ priv fn decode_bytes(payload: str) -> Vec<u8> fails { aiogram.Error } {
     let letters: u64 = 0
     for i in 0..total {
         let c: u8 = if i < data.len() { data[i] } else { '=' }
-        if c == '=' {
-            if quad >= 2 {
-                pads += 1
-                if quad + pads >= 4 { return move out }
-            }
-            continue
-        }
+        if c == '=' { pads += 1; continue }
         let v: u8 = if c >= 'A' && c <= 'Z' { c - 'A' } else if c >= 'a' && c <= 'z' { c - 'a' + 26 } else if c >= '0' && c <= '9' { c - '0' + 52 }
             else if c == '-' || c == '+' { 62 } else if c == '_' || c == '/' { 63 } else { continue }
         pads = 0
@@ -66,6 +60,7 @@ priv fn decode_bytes(payload: str) -> Vec<u8> fails { aiogram.Error } {
         }
     }
     if quad == 1 { fail .Raised { class: "binascii.Error", message: "Invalid base64-encoded string: number of data characters ($letters) cannot be 1 more than a multiple of 4", bases: ["ValueError"] } }
-    if quad != 0 { fail .Raised { class: "binascii.Error", message: "Incorrect padding", bases: ["ValueError"] } }
+    // Letters after a padding go on as if it weren't there; only the last one counts.
+    if quad != 0 && quad + pads < 4 { fail .Raised { class: "binascii.Error", message: "Incorrect padding", bases: ["ValueError"] } }
     move out
 }

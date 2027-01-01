@@ -71,7 +71,7 @@ pub struct Matcher {
     pub pattern: Pattern,
     pub mode: RegexpMode,
     priv first: regex.PcreMatcher,
-    /// Finds the next match after one that ended where this search starts: it may not be empty there.
+    /// Finds the next match after an empty one: it may not be empty where the search starts.
     priv next: Option<regex.PcreMatcher>,
 }
 pub fn Matcher.new(move pattern: Pattern, mode: RegexpMode) -> Matcher fails { PatternError } {
@@ -132,8 +132,13 @@ pub fn Matcher.find_all(m: Matcher, text: str) -> Vec<Match> fails { PatternErro
     let caps = m.run(m.first, text, 0)?
     while caps is .Some(found) {
         out.push(m.to_match(text, found))
-        if found[0] is .Some(whole) { at = whole.hi }
-        caps = match m.next { .Some(n) => m.run(n, text, at)?, .None => .None }
+        let empty = false
+        if found[0] is .Some(whole) {
+            at = whole.hi
+            empty = whole.lo == whole.hi
+        }
+        // After an empty match the next one may not be empty at the same place.
+        caps = match m.next { .Some(n) => m.run(if empty { n } else { m.first }, text, at)?, .None => .None }
     }
     move out
 }

@@ -359,7 +359,7 @@ priv fn resolve_at(f: F, start: Place, named: (str, std.json.Value) -> Result<st
 /// `MagicFilter._resolve`.
 priv fn run(ops: [Op], start: Place, named: (str, std.json.Value) -> Result<std.json.Value, aiogram.Error>) -> Py fails { Raised, aiogram.Error } {
     // Attributes at the beginning are followed without copying what they pass.
-    let (first, begin) = follow(ops, start)
+    let (first, begin) = follow(ops, start)?
     let rejected = first is .None
     let value: Py = match move first { .Some(v) => move v, .None => .None }
     let i = begin
@@ -381,16 +381,17 @@ priv fn run(ops: [Op], start: Place, named: (str, std.json.Value) -> Result<std.
     move value
 }
 /// The value after the leading attributes, `.None` when one is missing, and the index of the next step.
-priv fn follow(ops: [Op], start: Place) -> (Option<Py>, u64) {
+priv fn follow(ops: [Op], start: Place) -> (Option<Py>, u64) fails { Raised } {
     if ops.len() == 0 { return (.Some(load_place(start)), 0) }
     let .Attr(name) = ops[0] else { return (.Some(load_place(start)), 0) }
     match attr_of(start, name) {
         .Place(p) => {
-            let (v, n) = follow(ops[1..], p)
+            let (v, n) = follow(ops[1..], p)?
             (move v, n + 1)
         },
         .Value(v) => (.Some(move v), 1),
         .Missing => (.None, 1),
+        .Method => fail no_method(load_place(start), name),
     }
 }
 priv fn resolved(a: Arg, start: Place, named: (str, std.json.Value) -> Result<std.json.Value, aiogram.Error>) -> Py fails { Raised, aiogram.Error } {
@@ -399,7 +400,7 @@ priv fn resolved(a: Arg, start: Place, named: (str, std.json.Value) -> Result<st
 
 priv fn step(op: Op, value: Py, start: Place, named: (str, std.json.Value) -> Result<std.json.Value, aiogram.Error>) -> Py fails { Raised, Rejected, aiogram.Error } {
     match op {
-        .Attr(name) => match attr_of(place_of(value), name) { .Place(p) => load_place(p), .Value(v) => move v, .Missing => fail Rejected {} },
+        .Attr(name) => match attr_of(place_of(value), name) { .Place(p) => load_place(p), .Value(v) => move v, .Missing => fail Rejected {}, .Method => fail no_method(value, name) },
         .Item(key) => item(value, key)?,
         .Slice { start: from, stop, step } => slice(value, from, stop, step)?,
         // Not an iterable: nothing has an item `...` or `[:]`.

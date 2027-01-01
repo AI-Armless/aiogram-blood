@@ -1,25 +1,25 @@
 /// Calling methods of values: `F.text.lower()`.
 namespace aiogram.magic
 
-/// Methods Python has and this port doesn't: calling one is an error instead of a silent rejection.
-priv const STR_MISSING: [str; 6] = ["encode", "expandtabs", "format", "format_map", "isidentifier", "translate"]
-priv const LIST_MISSING: [str; 8] = ["append", "clear", "extend", "insert", "pop", "remove", "reverse", "sort"]
-priv const DICT_MISSING: [str; 6] = ["clear", "pop", "popitem", "setdefault", "update", "copy"]
-priv const DATE_MISSING: [str; 13] = ["astimezone", "combine", "ctime", "date", "dst", "isocalendar", "replace", "strftime", "time", "timetuple", "timetz", "toordinal", "utcoffset"]
-priv const SET_MISSING: [str; 6] = ["difference", "intersection", "isdisjoint", "issubset", "issuperset", "union"]
-priv fn listed(names: [str], name: str) -> bool {
-    for n in names { if n == name { return true } }
+/// Whether Python's type of the value has a method of that name.
+priv fn is_builtin_method(p: Py, name: str) -> bool {
+    let type_name: str = if p is .Dict { .. } { "dict" } else { p.type_name() }
+    for i in 0..BUILTINS.len() { if BUILTINS[i].1 == name && BUILTINS[i].0 == type_name { return true } }
     false
 }
+priv fn no_method(p: Py, name: str) -> Raised { not_ported("`$name` of a ${p.type_name()}") }
 
 /// `getattr(value, name)(*args)`. A missing method rejects the chain; what the method itself raises is an
-/// error, as in Python.
+/// error, as in Python. A method Python has and this port doesn't is an error too.
 priv fn call_method(p: Py, name: str, args: [Py]) -> Py fails { Raised, Rejected } {
+    run_method(p, name, args) catch {
+        Rejected {} => if is_builtin_method(p, name) { fail no_method(p, name) } else { fail Rejected {} },
+        _ => ?,
+    }
+}
+priv fn run_method(p: Py, name: str, args: [Py]) -> Py fails { Raised, Rejected } {
     match p {
-        .Str(s) => {
-            if listed(STR_MISSING, name) { fail not_ported("str.$name()") }
-            str_method(s, name, args)?
-        },
+        .Str(s) => str_method(s, name, args)?,
         .Seq { kind, items } => match kind {
             .List | .Tuple => match name {
                 "count" => {
@@ -35,15 +35,9 @@ priv fn call_method(p: Py, name: str, args: [Py]) -> Py fails { Raised, Rejected
                     fail raise("ValueError", "${repr(args[0], false)?} is not in list")
                 },
                 "copy" if kind == .List => { arity(name, args, 0, 0)?; p.clone() },
-                _ => {
-                    if kind == .List && listed(LIST_MISSING, name) { fail not_ported("list.$name()") }
-                    fail Rejected {}
-                },
+                _ => fail Rejected {},
             },
-            _ => {
-                if kind == .Set && listed(SET_MISSING, name) { fail not_ported("set.$name()") }
-                fail Rejected {}
-            },
+            _ => fail Rejected {},
         },
         .Dict { keys, values, .. } => match name {
             "get" => {
@@ -51,13 +45,9 @@ priv fn call_method(p: Py, name: str, args: [Py]) -> Py fails { Raised, Rejected
                 match dict_get(p, args[0]) { .Some(v) => v.to_owned(), .None => if args.len() > 1 { args[1].clone() } else { .None } }
             },
             "keys" => { arity(name, args, 0, 0)?; .Seq { kind: .Keys, items: keys.clone() } },
-            // Views of values and items compare by identity in Python; here they are lists.
-            "values" => { arity(name, args, 0, 0)?; .Seq { kind: .List, items: values.clone() } },
-            "items" => { arity(name, args, 0, 0)?; .Seq { kind: .List, items: [Py.Seq { kind: .Tuple, items: [keys[i].clone(), values[i].clone()] } for i in 0..keys.len()] } },
-            _ => {
-                if listed(DICT_MISSING, name) { fail not_ported("dict.$name()") }
-                fail Rejected {}
-            },
+            "values" => { arity(name, args, 0, 0)?; .Seq { kind: .Values, items: values.clone() } },
+            "items" => { arity(name, args, 0, 0)?; .Seq { kind: .Items, items: [Py.Seq { kind: .Tuple, items: [keys[i].clone(), values[i].clone()] } for i in 0..keys.len()] } },
+            _ => fail Rejected {},
         },
         .Match(m) => match_method(m, name, args)?,
         .DateTime(us) => match name {
@@ -66,16 +56,13 @@ priv fn call_method(p: Py, name: str, args: [Py]) -> Py fails { Raised, Rejected
             // 1970-01-01 was a Thursday.
             "weekday" => { arity(name, args, 0, 0)?; .Int(std.i64.rem_floor(std.i64.div_floor(us, 86_400_000_000) + 3, 7)) },
             "isoweekday" => { arity(name, args, 0, 0)?; .Int(std.i64.rem_floor(std.i64.div_floor(us, 86_400_000_000) + 3, 7) + 1) },
-            _ => {
-                if listed(DATE_MISSING, name) { fail not_ported("datetime.$name()") }
-                fail Rejected {}
-            },
+            _ => fail Rejected {},
         },
         .Delta(us) if name == "total_seconds" => { arity(name, args, 0, 0)?; .Float(us.to_f64() / 1_000_000.0) },
         .Float(f) if name == "is_integer" => { arity(name, args, 0, 0)?; .Bool(std.f64.is_finite(f) && std.f64.trunc(f) == f) },
         .Int(_) | .Bool(_) if name == "is_integer" => { arity(name, args, 0, 0)?; .Bool(true) },
-        // A field isn't callable, and a bound method of a model can't run here.
-        .Object { .. } => if attr_of(place_of(p), name) is .Missing { fail not_ported("calling $name() of a ${p.type_name()}") } else { fail Rejected {} },
+        // A field isn't callable, and a method of a model can't run here.
+        .Object { .. } => if attr_of(place_of(p), name) is .Method { fail no_method(p, name) } else { fail Rejected {} },
         _ => fail Rejected {},
     }
 }
@@ -228,7 +215,6 @@ priv fn match_method(m: Match, name: str, args: [Py]) -> Py fails { Raised, Reje
             let (a, b): (i64, i64) = match m.span(i) { .Some(s) => (s.start.to_i64(), s.end.to_i64()), .None => (-1, -1) }
             match name { "start" => .Int(a), "end" => .Int(b), _ => .Seq { kind: .Tuple, items: [.Int(a), .Int(b)] } }
         },
-        "expand" => fail not_ported("Match.expand()"),
         _ => fail Rejected {},
     }
 }

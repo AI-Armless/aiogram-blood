@@ -35,13 +35,13 @@ pub fn binary(a: Py, op: BinaryOp, b: Py) -> Py fails { Raised } {
         (.Str(_), _) if op == .Mod => fail not_ported("formatting with %"),
         (.Str(x), .Int(_) | .Bool(_)) if op == .Mul => return .Str(x.repeat(times(b))),
         (.Int(_) | .Bool(_), .Str(y)) if op == .Mul => return .Str(y.repeat(times(a))),
-        (.Seq { kind: k1, items: x }, .Seq { kind: k2, items: y }) if k1 == k2 => {
-            if op == .Add && (k1 == .List || k1 == .Tuple) {
+        (.Seq { kind: k1, items: x }, .Seq { kind: k2, items: y }) => {
+            if op == .Add && k1 == k2 && (k1 == .List || k1 == .Tuple) {
                 let out = x.clone()
                 for i in y { out.push(i.clone()) }
                 return .Seq { kind: k1, items: move out }
             }
-            if k1 == .Set || k1 == .Keys {
+            if k1.is_setlike() && k2.is_setlike() {
                 let out: Vec<Py> = []
                 match op {
                     .BitAnd => { for i in x { if contains(y, i) { out.push(i.clone()) } } },

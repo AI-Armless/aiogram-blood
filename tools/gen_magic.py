@@ -1,5 +1,7 @@
 """Generate the tables the magic filter needs: what Python's models look like, and Python's character classes.
 
+Run it with the Python that has aiogram: methods and character classes come from the live objects.
+
     python tools/gen_magic.py            # magic/schema.blood and magic/unicode.blood
 """
 import json, os, sys
@@ -73,6 +75,19 @@ def schema():
     o += "/// `(field, content type)` in the order `Message.content_type` asks.\n"
     o += arr("CONTENT_TYPES", "(str, str)", [f"({q(f)}, {q(values[c])})" for f, c in D["content_types"]], "Python's `Message.content_type`.")
     o += arr("EVENTS", "str", [q(e) for e in D["events"]], "Python's `Update.event_type`, in its order.")
+    # What the live classes have besides fields and the properties the port computes.
+    import aiogram.types as T
+    computed = {"full_name", "url", "shifted_id", "content_type", "html_text", "md_text", "event_type", "event"}
+    public = lambda c: {n for n in dir(c) if not n.startswith("_")}
+    base = public(T.TelegramObject)
+    extra = [(16 + i, m) for i, n in enumerate(order) for m in sorted(public(getattr(T, n)) - base - set(getattr(T, n).model_fields) - computed)]
+    o += arr("MODEL_MEMBERS", "str", [q(n) for n in sorted(base)], "Methods and properties every model has in Python; the magic filter refuses them.")
+    o += arr("METHODS", "(u32, str)", [f"({k}, {q(m)})" for k, m in extra], "Methods of single types, by kind.")
+    import datetime, re
+    types_ = [("NoneType", type(None)), ("bool", bool), ("int", int), ("float", float), ("str", str), ("list", list), ("tuple", tuple), ("set", set), ("dict", dict),
+              ("datetime.datetime", datetime.datetime), ("datetime.timedelta", datetime.timedelta), ("re.Match", re.Match), ("dict_keys", type({}.keys())), ("dict_items", type({}.items())), ("dict_values", type({}.values()))]
+    methods = [(n, m) for n, c in types_ for m in sorted(public(c)) if callable(getattr(c, m)) and not isinstance(getattr(c, m), c)]
+    o += arr("BUILTINS", "(str, str)", [f"({q(n)}, {q(m)})" for n, m in methods], "Methods of Python's own types.")
     open(os.path.join(OUT, "schema.blood"), "w").write(o.rstrip() + "\n")
     print(len(types), "types,", len(fields), "fields,", len(table), "unions")
 

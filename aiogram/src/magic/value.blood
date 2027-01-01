@@ -33,9 +33,16 @@ pub enum SeqKind {
     Set,
     /// `dict.keys()`.
     Keys,
+    /// `dict.items()`.
+    Items,
+    /// `dict.values()`.
+    Values,
     /// What `finditer` gives: always truthy, and without an index.
     Iter,
 }
+
+/// Whether Python compares and combines it like a set.
+pub fn SeqKind.is_setlike(k: SeqKind) -> bool { k is .Set | .Keys | .Items }
 
 /// A Python exception raised while a filter ran.
 pub struct Raised { pub class: str, pub message: str }
@@ -191,7 +198,7 @@ priv fn key_text(k: Py) -> str { match k { .Str(s) => s.clone(), _ => text(k) ??
 pub fn Py.type_name(p: Py) -> str {
     match p {
         .None => "NoneType", .Bool(_) => "bool", .Int(_) => "int", .Float(_) => "float", .Str(_) => "str",
-        .Seq { kind, .. } => match kind { .List => "list", .Tuple => "tuple", .Set => "set", .Keys => "dict_keys", .Iter => "callable_iterator" },
+        .Seq { kind, .. } => match kind { .List => "list", .Tuple => "tuple", .Set => "set", .Keys => "dict_keys", .Items => "dict_items", .Values => "dict_values", .Iter => "callable_iterator" },
         .Dict { attrs, .. } => if attrs { "AttrDict" } else { "dict" },
         .Object { kind, .. } => name_of(kind),
         .DateTime(_) => "datetime.datetime", .Delta(_) => "datetime.timedelta", .Match(_) => "re.Match", .Default(_) => "Default", .Error { .. } => "Exception",
@@ -252,7 +259,13 @@ priv fn extras(kind: u32, v: std.json.Value) -> Vec<(str, Py)> {
 /// A value inside another one, not copied yet.
 priv enum Place { Json(view std.json.Value, u32), Own(view Py) }
 /// What `getattr` found.
-priv enum Found { Place(Place), Value(Py), Missing }
+priv enum Found {
+    Place(Place),
+    Value(Py),
+    Missing,
+    /// Python has a method or a property of that name on the value, which this port can't give.
+    Method,
+}
 
 /// The place of a value in hand; an object's fields are looked up in its JSON.
 priv fn place_of(p: Py) -> Place from { p } { match p { .Object { kind, value } => .Json(value, kind), _ => .Own(p) } }
@@ -262,10 +275,13 @@ priv fn load_place(p: Place) -> Py { match p { .Json(v, k) => load(v, k), .Own(v
 priv fn attr_of(p: Place, name: str) -> Found from { p } {
     match p {
         .Json(v, kind) => {
-            if !(v is .Object { .. }) { return .Missing }
+            if !(v is .Object { .. }) {
+                let whole = load(v, kind)
+                return match plain_attr(whole, name) { .Some(x) => .Value(move x), .None => if is_builtin_method(whole, name) { .Method } else { .Missing } }
+            }
             let k = member_kind(kind, v)
             if k == DYNAMIC { return match v.get_view(name) { .Some(x) => .Place(.Json(x, DYNAMIC)), .None => .Missing } }
-            if k < FIRST_TYPE { return .Missing }
+            if k < FIRST_TYPE { return if is_builtin_method(load(v, kind), name) { .Method } else { .Missing } }
             object_attr(v, k, name)
         },
         .Own(v) => own_attr(v, name),
@@ -275,10 +291,10 @@ priv fn own_attr(v: Py, name: str) -> Found from { v } {
     match v {
         .Dict { keys, values, attrs } => {
             let at: Option<u64> = if attrs { keys.find_index({ k => k is .Str(s) && s == name }) } else { .None }
-            match at { .Some(i) => .Place(.Own(values[i])), .None => .Missing }
+            match at { .Some(i) => .Place(.Own(values[i])), .None => if is_builtin_method(v, name) { .Method } else { .Missing } }
         },
         .Error { names, values, .. } => match names.find_index({ n => n == name }) { .Some(i) => .Place(.Own(values[i])), .None => .Missing },
-        _ => match plain_attr(v, name) { .Some(x) => .Value(move x), .None => .Missing },
+        _ => match plain_attr(v, name) { .Some(x) => .Value(move x), .None => if is_builtin_method(v, name) { .Method } else { .Missing } },
     }
 }
 /// Attributes that are computed from a value.
@@ -316,7 +332,13 @@ priv fn object_attr(v: std.json.Value, kind: u32, name: str) -> Found from { v }
     // An unknown member is an attribute, unless a field took it (`from` is `from_user`).
     let t = fields_of(kind)
     for i in t.start..t.end { if FIELDS[i].wire == name { return .Missing } }
-    match v.get_view(name) { .Some(x) => .Place(.Json(x, PLAIN)), .None => .Missing }
+    if v.get_view(name) is .Some(x) { return .Place(.Json(x, PLAIN)) }
+    if has_method(kind, name) { .Method } else { .Missing }
+}
+priv fn has_method(kind: u32, name: str) -> bool {
+    for i in 0..MODEL_MEMBERS.len() { if MODEL_MEMBERS[i] == name { return true } }
+    for i in 0..METHODS.len() { if METHODS[i].0 == kind && METHODS[i].1 == name { return true } }
+    false
 }
 /// What a field that isn't in the JSON holds.
 priv fn field_default(f: u64) -> Py {
@@ -455,8 +477,8 @@ pub fn Py.equals(a: Py, b: Py) -> bool {
         (.None, .None) => true,
         (.Str(x), .Str(y)) => x == y,
         (.Seq { kind: k1, items: x }, .Seq { kind: k2, items: y }) => {
-            if k1 != k2 || k1 == .Iter { return false }
-            if k1 == .Set || k1 == .Keys { return x.len() == y.len() && is_subset(x, y) }
+            if k1.is_setlike() && k2.is_setlike() { return x.len() == y.len() && is_subset(x, y) }
+            if k1 != k2 || k1 == .Iter || k1 == .Values { return false }
             if x.len() != y.len() { return false }
             for i in 0..x.len() { if !x[i].equals(y[i]) { return false } }
             true
@@ -498,10 +520,11 @@ priv fn dict_get(d: Py, key: Py) -> Option<view Py> from { d } {
 /// Whether Python could look it up in a set or a dict.
 priv fn is_hashable(p: Py) -> bool {
     match p {
-        .Seq { kind, items } => match kind { .Tuple => items.find_index({ i => !is_hashable(i) }) is .None, .Iter => true, .List | .Set | .Keys => false },
+        .Seq { kind, items } => match kind { .Tuple => items.find_index({ i => !is_hashable(i) }) is .None, .Iter | .Values => true, .List | .Set | .Keys | .Items => false },
         .Dict { .. } => false,
-        // Models are frozen: hashable when their fields are.
+        // Models are frozen: hashable when their fields are. An update hashes its id only.
         .Object { kind, value } => {
+            if is_type(kind, "Update") { return true }
             let t = fields_of(kind)
             for i in t.start..t.end { if !is_hashable(field_value(value, i)) { return false } }
             true
@@ -529,7 +552,7 @@ pub fn compare(a: Py, op: CompareOp, b: Py) -> bool fails { Raised } {
                 for i in 0..std.num.min<u64>(x.len(), y.len()) { if !x[i].equals(y[i]) { return compare(x[i], op, y[i])? } }
                 return op.holds(x.len().cmp(y.len()))
             }
-            if k1 == k2 && (k1 == .Set || k1 == .Keys) {
+            if k1.is_setlike() && k2.is_setlike() {
                 return match op {
                     .Le => is_subset(x, y),
                     .Lt => is_subset(x, y) && x.len() < y.len(),
@@ -547,7 +570,7 @@ priv fn is_in(x: Py, container: Py) -> bool fails { Raised } {
     match container {
         .Str(s) => match x { .Str(t) => s.contains(t), _ => fail type_error("'in <string>' requires string as left operand, not ${x.type_name()}") },
         .Seq { kind, items } => {
-            if (kind == .Set || kind == .Keys) && !is_hashable(x) { fail type_error("unhashable type: '${x.type_name()}'") }
+            if kind.is_setlike() && kind != .Items && !is_hashable(x) { fail type_error("unhashable type: '${x.type_name()}'") }
             contains(items, x)
         },
         .Dict { keys, .. } => {
@@ -580,6 +603,8 @@ priv fn repr(p: Py, outer: bool) -> str fails { Raised } {
                 .Tuple => if items.len() == 1 { "($joined,)" } else { "($joined)" },
                 .Set => if items.is_empty() { "set()" } else { "{$joined}" },
                 .Keys => "dict_keys([$joined])",
+                .Items => "dict_items([$joined])",
+                .Values => "dict_values([$joined])",
                 .Iter => fail not_ported("the text of an iterator"),
             }
         },

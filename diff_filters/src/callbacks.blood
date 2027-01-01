@@ -1,0 +1,60 @@
+namespace diff_filters
+
+@derive(std.Json, Eq, aiogram.filters.CallbackField)
+pub enum Color {
+    @aiogram.filters.CallbackField(value: "red")
+    Red,
+    Green,
+    @aiogram.filters.CallbackField(value: "3")
+    Blue,
+}
+
+@derive(std.Json, aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "one")
+pub struct One { pub s: str, pub i: i64, pub f: f64, pub b: bool }
+@derive(aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "two", sep: "|")
+pub struct Two { pub u: std.Uuid, pub d: decimal.Decimal, pub c: Color, pub m: aiogram.filters.Either<i64, f64>, pub n: aiogram.filters.Either<i64, str> }
+@derive(std.Json, aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "opt")
+pub struct Opt { pub a: Option<i64>, pub b: Option<str> = .None, pub c: Option<i64> = .Some(5), pub d: Option<str> = .Some(""), pub e: str = "x", pub g: i64 = 7, pub h: Option<bool> = .Some(true), pub j: str = "" }
+@derive(std.Json, aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "w", sep: "--")
+pub struct Wide { pub note: str, pub n: i64, pub tail: str }
+
+fn pack_job(job: std.json.Value) -> str fails { aiogram.Error, std.json.Bad } {
+    let value = job.get_view("value") ?? job
+    let json = std.json.encode(value)
+    show_str(match text(job, "class") {
+        "One" => aiogram.filters.pack(std.json.decode<One>(json)?)?,
+        "Two" => aiogram.filters.pack(two(value)?)?,
+        "Opt" => aiogram.filters.pack(opt(value))?,
+        _ => aiogram.filters.pack(std.json.decode<Wide>(json)?)?,
+    })
+}
+fn two(v: std.json.Value) -> Two fails { aiogram.Error } {
+    let bad: aiogram.Error = .Raised { class: "BadJob", message: "bad job" }
+    let m: aiogram.filters.Either<i64, f64> = match v.get_view("m") { .Some(x) => match x.as_i64() { .Some(i) => .First(i), .None => .Second(x.as_f64() ?? 0.0) }, .None => .First(0) }
+    let n: aiogram.filters.Either<i64, str> = match v.get_view("n") { .Some(x) => match x.as_i64() { .Some(i) => .First(i), .None => .Second(x.as_str() ?? "") }, .None => .First(0) }
+    Two {
+        u: std.Uuid.parse(text(v, "u")) catch { _ => fail bad }, d: decimal.Decimal.parse_exact(text(v, "d")) catch { _ => fail bad },
+        c: match text(v, "c") { "red" => .Red, "Green" => .Green, _ => .Blue }, m: move m, n: move n,
+    }
+}
+fn num(v: std.json.Value, key: str) -> Option<i64> { match v.get_view(key) { .Some(x) => x.as_i64(), .None => .None } }
+fn opt(v: std.json.Value) -> Opt {
+    Opt { a: num(v, "a"), b: opt_text(v, "b"), c: num(v, "c"), d: opt_text(v, "d"), e: text(v, "e"), g: num(v, "g") ?? 0, h: opt_bool(v, "h"), j: text(v, "j") }
+}
+
+fn unpack_job(job: std.json.Value) -> str fails { aiogram.Error } {
+    let data = text(job, "text")
+    match text(job, "class") {
+        "One" => fields(aiogram.filters.unpack<One>(data)?),
+        "Two" => fields(aiogram.filters.unpack<Two>(data)?),
+        "Opt" => fields(aiogram.filters.unpack<Opt>(data)?),
+        _ => fields(aiogram.filters.unpack<Wide>(data)?),
+    }
+}
+fn fields<T: aiogram.filters.CallbackData>(x: T) -> str {
+    "[${std.text.join([show(p.value) for p in T.to_parts(x)], ",")}]"
+}
