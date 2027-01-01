@@ -26,6 +26,7 @@ One section per module: what maps to what, and every difference. Filled in by wh
 - `AiohttpSession` is `Session.Http` over the first-party HTTP client. `tools/diff_wire.py` makes the same calls from Python and from the port
   against one local server: forms, multipart parts, file bytes, URLs and redirects are equal, directly and through SOCKS4a, SOCKS5 (with and
   without login), HTTP CONNECT and a chain of two proxies; so are the classes and texts of its errors (a refusal, a missing file, a timeout). TLS was tried against api.telegram.org with the AWS-LC backend.
+- JSON inside a form has the same values, but no spaces and no `\uXXXX` escapes, and `1e-7` stands for `1e-07`. A file name with control characters is sent (line breaks as `%0D` and `%0A`); aiohttp raises `ValueError`.
 - Uploads are built in memory (Python streams them): the HTTP client of Blood 0.0.30 takes only a whole request body. Downloads are streamed.
 - Request middlewares see the prepared request (method name, fields, files), not the typed method object. They are layers, so none can be added or removed while the program runs.
 - `BaseSession(json_loads, json_dumps)` has no counterpart: the JSON codec is fixed. `limit` (100 connections in all) is `ClientReactorConfig.max_conns_per_host`: for each host, and unlimited by default.
