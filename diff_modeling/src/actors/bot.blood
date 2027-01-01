@@ -1,0 +1,111 @@
+/// The bot both sides run. What a handler does is a script that comes with the trigger.
+namespace diff_modeling.actors
+
+/// One thing a handler does.
+@derive(std.Json)
+pub struct Do {
+    /// `call`, `state`, `put`, `fail`, `skip`, `cancel` or `value`.
+    pub kind: str,
+    pub name: str = "",
+    pub text: str = "",
+    pub value: std.json.Value = .Null,
+    /// Whether the handler takes the Bot API's refusal.
+    pub catch_it: bool = false,
+}
+
+/// The updates the bot saw, whole.
+pub shareable service Seen {
+    fn add(raw: std.json.Value)
+    fn drain() -> Vec<std.json.Value>
+}
+pub layer Seen.InMemory: Seen {
+    let all: std.sync.Mutex<Vec<std.json.Value>> = std.sync.Mutex.new([])
+    fn add(raw: std.json.Value) { all.with { v => v.push(raw.clone()) } }
+    fn drain() -> Vec<std.json.Value> {
+        let out: Vec<std.json.Value> = []
+        all.with { v =>
+            out = v.clone()
+            v.clear()
+        }
+        move out
+    }
+}
+
+priv fn text() -> aiogram.magic.F { aiogram.magic.F.path("text") }
+
+pub layer App.Scripted: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage, std.sys.Clock, Seen } {
+    fn routes(mut dp: aiogram.Router) {
+        dp.message.register("command", [.Magic(text().startswith("/"))])
+        dp.message.register("picture", [.Magic(aiogram.magic.F.path("photo"))])
+        dp.message.middleware("mw.root")
+        let inner = aiogram.Router.new("inner")
+        inner.message.middleware("mw.inner")
+        inner.message.register("first", [.Magic(text())])
+        inner.message.register("second", [.Magic(text())])
+        inner.error.register("on_error", [.ExceptionType(aiogram.filters.ExceptionTypeFilter.new(["ValueError"]))])
+        let other = aiogram.Router.new("other")
+        other.edited_message.register("on_edited_message")
+        other.channel_post.register("on_channel_post")
+        other.inline_query.register("on_inline_query")
+        other.chosen_inline_result.register("on_chosen_inline_result")
+        other.callback_query.register("on_callback_query")
+        other.shipping_query.register("on_shipping_query")
+        other.pre_checkout_query.register("on_pre_checkout_query")
+        other.poll.register("on_poll")
+        other.poll_answer.register("on_poll_answer")
+        other.my_chat_member.register("on_my_chat_member")
+        other.chat_member.register("on_chat_member")
+        other.chat_join_request.register("on_chat_join_request")
+        other.message_reaction.register("on_message_reaction")
+        other.chat_boost.register("on_chat_boost")
+        other.business_connection.register("on_business_connection")
+        other.business_message.register("on_business_message")
+        other.edited_business_message.register("on_edited_business_message")
+        other.deleted_business_messages.register("on_deleted_business_messages")
+        other.purchased_paid_media.register("on_purchased_paid_media")
+        other.guest_message.register("on_guest_message")
+        other.subscription.register("on_subscription")
+        other.stopped_message_generation.register("on_stopped_message_generation")
+        dp.include_router(move inner)
+        dp.include_router(move other)
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        if name == "on_error" { return .Done }
+        for step in ctx.get<Vec<Do>>("script") ?? [] {
+            match step.kind {
+                "call" => {
+                    let result = try diff_modeling.perform(ctx.bot, step.name, std.json.encode(step.value))
+                    if result is .Err(e) { if !(step.catch_it && e is .Api(_)) { fail e.clone() } }
+                },
+                "state" => { if ctx.state is .Some(state) { state.set_raw_state(.Some(step.text.clone()))? } },
+                "put" => { if ctx.state is .Some(state) { state.put("n", step.value)? } },
+                "fail" => fail .Raised { class: step.name.clone(), message: step.text.clone() },
+                "skip" => return .Skip,
+                "cancel" => return .Cancel,
+                _ => return .Value(step.value.clone()),
+            }
+        }
+        .Done
+    }
+    fn around(name: str, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome {
+        if name == "mw.update" {
+            Seen.add(ctx.raw)
+            if ctx.get<bool>("lost") == .Some(true) { return .Done }
+        }
+        let text = match ctx.event_value().get_view("text") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if name == "mw.root" && text.contains("swallow root") { return .Done }
+        if name == "mw.inner" && text.contains("swallow inner") { return .Done }
+        let result = next(mut ctx)
+        move result
+    }
+}
+/// The dispatcher under test, as its `main` would make it.
+pub fn dispatcher(strategy: str, disabled: bool) -> aiogram.Dispatcher needs { aiogram.App } {
+    let config = aiogram.FsmConfig {
+        disabled,
+        strategy: match strategy { "CHAT" => .Chat, "GLOBAL_USER" => .GlobalUser, "USER_IN_TOPIC" => .UserInTopic, "CHAT_TOPIC" => .ChatTopic, _ => .UserInChat },
+    }
+    let dp = aiogram.Dispatcher.new(aiogram.DispatcherOptions { name: "root", fsm: move config })
+    dp.update.outer_middleware("mw.update")
+    move dp
+}

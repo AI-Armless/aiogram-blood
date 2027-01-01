@@ -72,13 +72,13 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
 priv fn limit_of(l: Option<(u64, f64)>) -> Option<aiogram.testing.RateLimit> {
     match l { .Some((messages, seconds)) => .Some(aiogram.testing.RateLimit { messages, seconds }), .None => .None }
 }
-priv fn Life.options(life: Life) -> aiogram.testing.EnvironmentOptions {
+pub fn Life.options(life: Life) -> aiogram.testing.EnvironmentOptions {
     aiogram.testing.EnvironmentOptions {
         enforce_bot_rights: life.enforce, perturb_rejection_descriptions: life.perturb,
         rate_limits: if life.limited { .Some(aiogram.testing.RateLimits { per_chat: limit_of(life.per_chat), per_group: limit_of(life.per_group) }) } else { .None },
     }
 }
-priv fn Life.defaults(life: Life) -> aiogram.client.DefaultBotProperties {
+pub fn Life.defaults(life: Life) -> aiogram.client.DefaultBotProperties {
     aiogram.client.DefaultBotProperties {
         parse_mode: life.parse_mode.clone(), protect_content: life.protect_content, show_caption_above_media: life.show_caption_above_media,
         allow_sending_without_reply: life.allow_sending_without_reply,
@@ -100,7 +100,7 @@ priv fn step(bot: aiogram.Bot, s: Step, mut seen: Map<str, str>) -> Played needs
     }
     Played { answer: move answer, call: move call, changed: changed(mut seen) }
 }
-priv fn described(e: aiogram.Error) -> str {
+pub fn described(e: aiogram.Error) -> str {
     match e {
         .Api(api) => "!${api.kind.class_name()} ${api.message}",
         .Raised { class, message, .. } => if class == "WorldLookupError" { "?$message" } else { "#$class: $message" },
@@ -160,7 +160,7 @@ priv fn attached(v: std.json.Value, first: u64, mut files: Vec<aiogram.types.Att
     }
 }
 /// A recorded call with its files spelled as [[run]] takes them.
-priv fn recorded(call: aiogram.client.Request) -> std.json.Value { detached(aiogram.testing.call_object(call), call) }
+pub fn recorded(call: aiogram.client.Request) -> std.json.Value { detached(aiogram.testing.call_object(call), call) }
 priv fn detached(v: std.json.Value, call: aiogram.client.Request) -> std.json.Value {
     match v {
         .Str(text) => match aiogram.testing.uploaded_file(call, text) {

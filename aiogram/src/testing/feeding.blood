@@ -221,9 +221,5 @@ pub fn BotTestEnvironment.advance_time(env: BotTestEnvironment, by: std.time.Dur
 /// The update of the next thing that falls due until `target`, with the clock at its moment. Without one
 /// its number is 0.
 priv fn next_event(mut e: Environment, target: std.time.Timestamp) -> aiogram.types.Update fails { aiogram.Error } {
-    let event = e.advance_to(target) catch {
-        WorldLookupError { message } => fail setup_gap(message),
-        ApiRejection { description, .. } => fail raised("ApiRejection", description, ["Exception"]),
-    }
-    match move event { .Some(update) => update, .None => aiogram.types.Update { update_id: 0 } }
+    match move found(try e.advance_to(target))? { .Some(update) => update, .None => aiogram.types.Update { update_id: 0 } }
 }

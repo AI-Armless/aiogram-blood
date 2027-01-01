@@ -141,7 +141,8 @@ pub fn BotTestEnvironment.wait_for_message_in(
     let done = poll_until(timeout, options.interval) { =>
         all = Map.new()
         for w in views { if newest_in(w, matches) is .Some(m) { all.insert(w.chat_id(), m.clone()) } }
-        if all.len() == views.len() { Option.Some(true) } else { .None }
+        // No chats at all is a list the test got wrong, and not a wait that is over.
+        if views.len() > 0 && all.len() == views.len() { Option.Some(true) } else { .None }
     }
     if done is .Some(_) { return move all }
     let missing = [w for w in views if newest_in(w, matches) is .None]

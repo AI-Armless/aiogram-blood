@@ -153,7 +153,6 @@ pub fn BotTestEnvironment.state(env: BotTestEnvironment, user_id: i64, options: 
     let chat_id = options.chat ?? user_id
     let thread_id: Option<i64> = match options.topic { .Some(id) => env.topic(chat_id, .Some(id))?.message_thread_id, .None => .None }
     let connection: Option<str> = match options.business_connection { .Some(id) => .Some(env.business_connection(id)?.id), .None => .None }
-    if env.fsm.disabled { fail explained(raised("RuntimeError", "FSM is disabled on this dispatcher", ["Exception"])) }
     let key = env.fsm.resolve_key(env.base.id(), .Some(chat_id), .Some(user_id), thread_id, connection)
     match move key { .Some(k) => aiogram.fsm.FSMContext { key: k }, .None => fail explained(raised("RuntimeError", "FSM is disabled on this dispatcher", ["Exception"])) }
 }
