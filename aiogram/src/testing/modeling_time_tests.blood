@@ -182,3 +182,19 @@ test "when a date means forever" {
     }
     assert normalize_until(w, .Some(.Unix(0))) is .None && normalize_until(w, .None) is .None
 }
+
+test "what falls due happens in order, each at its moment" {
+    let s = stage()?
+    let later = send_poll(mut s.e, aiogram.methods.SendPoll { open_period: .Some(60), ..poll_to(s.team) })?
+    let sooner = send_poll(mut s.e, aiogram.methods.SendPoll { open_period: .Some(30), ..poll_to(s.team) })?
+    let target = std.time.Timestamp { ns: BASE_TIME.ns + 100 * 1_000_000_000 }
+    // The clock stops at each event whose update has to be handled at that moment.
+    for case in [(sooner.1.clone(), 30i64), (later.1.clone(), 60)] {
+        let update = s.e.advance_to(target)?
+        assert match update { .Some(u) => match aiogram.types.peek(u.poll) { .Some(poll) => poll.id == case.0 && poll.is_closed, .None => false }, .None => false }
+        assert s.e.world.now.ns == BASE_TIME.ns + case.1 * 1_000_000_000
+    }
+    assert s.e.advance_to(target)? is .None && s.e.world.now == target && s.e.due_events().is_empty()
+    // Time doesn't go back.
+    assert s.e.advance_to(BASE_TIME)? is .None && s.e.world.now == target
+}

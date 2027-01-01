@@ -257,6 +257,8 @@ test "who is listed and counted" {
     run(mut e, ban(team, helper))?
     let after: i64 = ask(mut e, aiogram.methods.GetChatMemberCount { chat_id: .Id(team) })?
     assert before == 4 && after == 3
+    assert refusal(mut e, aiogram.methods.GetChatMemberCount { chat_id: .Id(-99) })?.contains("not declared in the blueprint") && refusal(mut e, aiogram.methods.GetChatAdministrators { chat_id: .Id(-99) })?.contains("not declared in the blueprint")
+    assert refusal(mut e, aiogram.methods.CreateChatInviteLink { chat_id: .Id(-99) })?.contains("not declared in the blueprint")
 }
 
 // -- restrictions
