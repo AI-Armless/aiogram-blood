@@ -91,4 +91,5 @@ async def main():
         if not ok: bad.setdefault(j["op"] + " " + j["name"], []).append((j["text"][:600], json.dumps(w, ensure_ascii=False)[:600], g[:600]))
     print(f"{len(jobs)} cases, {len(jobs) - sum(map(len, bad.values()))} equal ({both_refuse} refused by both), {sum(map(len, bad.values()))} differ in {len(bad)} names; answered {len(lines) - 1}")
     for k, v in list(bad.items())[:int(os.environ.get("SHOW", 6))]: print("--", k, len(v)); print("  in  ", v[0][0]); print("  want", v[0][1]); print("  got ", v[0][2])
-asyncio.run(main())
+    return bool(bad) or len(lines) - 1 != len(jobs)
+sys.exit(asyncio.run(main()))

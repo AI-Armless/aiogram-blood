@@ -103,12 +103,14 @@ async def main():
     bad = [(i, w, g) for i, (w, g) in enumerate(zip(want, got)) if w != g]
     print(f"{len(want)} requests by Python, {len(got)} by the port, {len(bad)} differ")
     for i, w, g in bad[:4]: print(i, str(w)[:700]); print(" ", str(g)[:700])
+    failed = code or bad or a != b or len(want) != len(got)
     for name, chain, login in [("socks5", ["socks5://{}"], None), ("socks5+login", ["socks5://us%40er:p%3Aw@{}"], ("us@er", "p:w")), ("socks4", ["socks4://{}"], None), ("http", ["http://a:b@{}"], None), ("chain", ["http://{}", "socks5://{}"], None)]:
         proxies = [Proxy(login) for _ in chain]; urls = []
         for pr, u in zip(proxies, chain):
             s = await asyncio.start_server(pr.handle, "127.0.0.1", 0); urls.append(u.format("127.0.0.1:%d" % s.sockets[0].getsockname()[1]))
         LOG.clear(); code, b = await port(f"http://bot.api.test:{n}", f.name, ",".join(urls)); same = sum(g[1:] == w[1:] for w, g in zip(want, LOG))
         print(f"proxy {name}: exit {code}, {same}/{len(want)} requests equal, seen {[p.seen[0] if p.seen else None for p in proxies]}", "" if same == len(want) else b)
+        failed = failed or code or same != len(want)
         if same != len(want): print("  python:", [w[1] for w in want]); print("  blood: ", [g[1] for g in LOG])
-    await run.cleanup(); os.unlink(f.name)
-asyncio.run(main())
+    await run.cleanup(); os.unlink(f.name); return bool(failed)
+sys.exit(asyncio.run(main()))

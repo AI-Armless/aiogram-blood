@@ -9,7 +9,7 @@ refuse more than Python, never less.
 import collections, json, os, random, re, subprocess, sys
 SEED = int(sys.argv[1]) if len(sys.argv) > 1 else 5
 sys.argv = [sys.argv[0], "0", str(SEED)]
-H = os.path.dirname(os.path.abspath(__file__)); src = open(os.path.join(H, "diff_api.py")).read().rsplit("asyncio.run(main())", 1)[0]; exec(src)
+H = os.path.dirname(os.path.abspath(__file__)); src = open(os.path.join(H, "diff_api.py")).read().rsplit("sys.exit(asyncio.run(main()))", 1)[0]; exec(src)
 import pydantic
 from aiogram.methods.base import Response
 R.seed(SEED)
