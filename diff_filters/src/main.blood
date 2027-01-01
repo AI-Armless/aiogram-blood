@@ -92,6 +92,7 @@ fn show(p: aiogram.magic.Py) -> str {
         .Delta(us) => "{\"td\":$us}",
         .Match(m) => show_match(m),
         .Default(name) => "{\"default\":\"$name\"}",
+        .Date(_) | .Time(_) | .Bytes(_) => "{\"${p.type_name()}\":${show_str(aiogram.magic.text(p) ?? "?")}}",
         .Instance(_) => "{\"instance\":${show_str(p.type_name())}}",
     }
 }
@@ -200,8 +201,18 @@ fn magic_job(job: std.json.Value) -> str fails { aiogram.Error } {
     let value = job.get_view("value") ?? job
     let type_name = text(job, "type")
     let f = build(job.get_view("expr") ?? job)
+    // `["rcall", template]` at the end is `template.format(value)`.
+    let steps = items(job.get_view("expr") ?? job)
+    let template: Option<str> = if steps.is_empty() { .None } else { let l = items(steps[steps.len() - 1]); if l[0].as_str() == .Some("rcall") { l[1].as_str() } else { .None } }
     let start: Option<aiogram.magic.Py> = if type_name == "" { .Some(aiogram.magic.Py.from_json(value)) } else { aiogram.magic.Py.from_object(type_name, value) }
-    match start { .Some(v) => show(f.resolve_with(v, { n, x => named(n, x) })?), .None => "unknown type $type_name" }
+    match start {
+        .Some(v) => {
+            let out = f.resolve_with(v, { n, x => named(n, x) })?
+            let .Some(t) = template else { return show(out) }
+            show_str(aiogram.magic.format_text(t, [move out]) catch { e => fail aiogram.raised(e.class, e.message) })
+        },
+        .None => "unknown type $type_name",
+    }
 }
 fn regex_job(job: std.json.Value) -> str fails { aiogram.magic.PatternError } {
     let m = aiogram.magic.Matcher.new(aiogram.magic.Pattern.compile(text(job, "pattern"), flags_named(text(job, "flags")))?, mode_named(text(job, "mode")))?

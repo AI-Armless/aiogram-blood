@@ -1773,24 +1773,18 @@ priv const EVENTS: [str; 29] = [
     "shared_widget_query",
 ]
 
-// Methods and properties every model has in Python; the magic filter refuses them.
-priv const MODEL_MEMBERS: [str; 30] = [
+// Methods every model has in Python.
+priv const MODEL_MEMBERS: [str; 24] = [
     "as_",
-    "bot",
     "construct",
     "copy",
     "dict",
     "from_orm",
     "json",
-    "model_computed_fields",
-    "model_config",
     "model_construct",
     "model_copy",
     "model_dump",
     "model_dump_json",
-    "model_extra",
-    "model_fields",
-    "model_fields_set",
     "model_json_schema",
     "model_parametrized_name",
     "model_post_init",
@@ -1806,6 +1800,9 @@ priv const MODEL_MEMBERS: [str; 30] = [
     "update_forward_refs",
     "validate",
 ]
+
+// What else every model has; the magic filter refuses these.
+priv const MODEL_PROPERTIES: str = " bot model_computed_fields model_config model_extra model_fields model_fields_set "
 
 // Methods of single types, by kind.
 priv const METHODS: [(u32, str); 228] = [

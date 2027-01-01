@@ -80,8 +80,12 @@ def schema():
     computed = {"full_name", "url", "shifted_id", "content_type", "html_text", "md_text", "event_type", "event"}
     public = lambda c: {n for n in dir(c) if not n.startswith("_")}
     base = public(T.TelegramObject)
+    called = lambda c, m: callable(getattr(c, m))
     extra = [(16 + i, m) for i, n in enumerate(order) for m in sorted(public(getattr(T, n)) - base - set(getattr(T, n).model_fields) - computed)]
-    o += arr("MODEL_MEMBERS", "str", [q(n) for n in sorted(base)], "Methods and properties every model has in Python; the magic filter refuses them.")
+    other = [m for k, m in extra if not called(getattr(T, order[k - 16]), m)]
+    assert not other, other
+    o += arr("MODEL_MEMBERS", "str", [q(n) for n in sorted(base) if called(T.TelegramObject, n)], "Methods every model has in Python.")
+    o += "// What else every model has; the magic filter refuses these.\npriv const MODEL_PROPERTIES: str = " + q(" " + " ".join(sorted(n for n in base if not called(T.TelegramObject, n))) + " ") + "\n\n"
     o += arr("METHODS", "(u32, str)", [f"({k}, {q(m)})" for k, m in extra], "Methods of single types, by kind.")
     import datetime, re
     types_ = [("NoneType", type(None)), ("bool", bool), ("int", int), ("float", float), ("str", str), ("list", list), ("tuple", tuple), ("set", set), ("dict", dict),
@@ -126,6 +130,8 @@ def unicode():
         # `istitle` of one character is true for upper and title case; a title case character isn't `isupper`.
         pred = (lambda ch: ch.istitle() and not ch.isupper()) if name == "TITLE" else fn
         o += table(name, ranges(pred), f"Ranges, both ends included, of `str.{fn.__name__}`" + (" without `isupper`." if name == "TITLE" else "."))
+    o += table("ID_START", ranges(str.isidentifier), "Characters an identifier can start with.")
+    o += table("ID_CONTINUE", ranges(lambda c: ("a" + c).isidentifier()), "Characters an identifier can go on with.")
     cs = [c for c in range(0x110000) if not 0xD800 <= c < 0xE000]
     def mapping(name, rows, doc):
         return (f"// {doc}\npriv const {name}_FROM: [u32; {len(rows)}] = [\n" + "".join("    " + ", ".join(str(c) for c, _ in rows[i:i + 16]) + ",\n" for i in range(0, len(rows), 16)) + "]\n"
