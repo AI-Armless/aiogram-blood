@@ -263,6 +263,7 @@ priv fn drop_topic(mut e: Environment, a: UserActor, topic: Option<i64>) fails {
     allowed(try e.world.delete_topic(c, t))?
 }
 
+@derive(Copy)
 priv enum GeneralMove { Hide, Unhide, Close, Reopen }
 /// Hides the General topic, which closes it, and feeds `general_forum_topic_hidden`.
 pub fn UserActor.hide_general_topic(a: UserActor, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } { move_general(a, .Hide, options)? }

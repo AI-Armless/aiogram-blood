@@ -43,7 +43,7 @@ priv fn BackgroundTasks.collect(mut b: BackgroundTasks, mut failures: Vec<str>) 
             i += 1
             continue
         }
-        let NamedTask { name, task } = b.tasks.remove(i) catch { _ => break }
+        let NamedTask { name, task } = b.tasks.remove(i) catch { std.NotFound {} => break }
         if std.tasks.Task.join(move task) is .Err(e) { failures.push("  $name: ${aiogram.error_class(e)}: ${e.to_text()}") }
         done += 1
     }
@@ -86,8 +86,8 @@ pub fn BotTestEnvironment.drain(_env: BotTestEnvironment, mut tasks: BackgroundT
     let failures: Vec<str> = []
     let _ = tasks.collect(mut failures)
     let running = tasks.tasks.len()
-    while tasks.tasks.len() > 0 {
-        let NamedTask { name: _, task } = tasks.tasks.remove(0) catch { _ => break }
+    loop {
+        let NamedTask { name: _, task } = tasks.tasks.pop() catch { std.NotFound {} => break }
         std.tasks.Task.cancel(move task)
     }
     if failures.len() > 0 { fail explained(raised("DrainedTaskError", failed_tasks(failures), ["BackgroundTaskError", "AssertionError", "Exception"])) }

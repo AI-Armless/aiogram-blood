@@ -4,13 +4,13 @@ namespace aiogram.testing.toolkit_tests
 layer Simulated = { aiogram.testing.FakeTelegram.Simulated, Notes.InMemory, App.Listener }
 
 fn write(env: aiogram.testing.BotTestEnvironment, chat: i64, text: str, thread: Option<i64> = .None) -> i64
-    needs { aiogram.testing.Env, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error }
+    needs { aiogram.testing.FakeTelegram, std.sys.Clock } fails { aiogram.Error }
 {
     env.bot().send_message(chat_id: .Some(.Id(chat)), text: text.clone(), message_thread_id: thread)?.message_id
 }
 /// What a timer of the program does: it waits and then writes.
 fn write_later(env: aiogram.testing.BotTestEnvironment, chat: i64, seconds: i64, text: str)
-    needs { aiogram.testing.Env, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error }
+    needs { aiogram.testing.FakeTelegram, std.sys.Clock } fails { aiogram.Error }
 {
     std.sys.Clock.sleep(std.time.seconds(seconds))
     let _ = write(env, chat, text)?

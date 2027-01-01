@@ -315,3 +315,29 @@ test "opening a private chat by hand" {
         next.env.world() { w => assert w.users.len() == 1 && w.chats.len() == 2 }
     }
 }
+
+test "what the bot posts can be acted on" {
+    provide { Bench, App.Listener } {
+        let (b, alice, team, _) = declared()?
+        b.set_member(team, b.bot.id, status: .Some("administrator"))?
+        let env = aiogram.testing.build_environment(mut b)?
+        let bot = env.bot()
+        bot.send_invoice(
+            chat_id: .Id(alice), title: "Tea", description: "Green", payload: "tea", currency: "XTR", prices: [aiogram.types.LabeledPrice { label: "Tea", amount: 1 }],
+            reply_markup: .Some(aiogram.types.Ref.new(inline("Pay", "pay"))),
+        )?
+        env.user(alice).click("pay")?
+        assert saw("callback_query", "data") == "pay"
+        // A message that was waited for is a message as any other.
+        env.user(alice).send("ping")?
+        let ping = env.wait_for_message(.Chat(alice), "the ping") { m => m.text == .Some("ping") }?
+        let _ = ping.answer("pong").emit(bot)?
+        assert env.last_text(alice)? == "pong"
+        // What the bot changes in a chat is told there, and not to the bot.
+        let member = env.user(alice).in_(team)
+        member.send("before")?
+        bot.set_chat_title(chat_id: .Id(team), title: "Renamed")?
+        member.send("after")?
+        assert std.text.join([m.new_chat_title.clone() ?? "-" for m in env.chat(team)?.messages], ", ") == "-, Renamed, -" && saw("message", "text") == "ping, before, after"
+    }
+}

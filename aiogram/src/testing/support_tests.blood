@@ -87,7 +87,7 @@ struct Stage {
     team: i64,
     connection: str,
 }
-fn declared() -> (aiogram.testing.Blueprint, i64, i64, str) fails { aiogram.testing.DeclarationError, aiogram.testing.WorldLookupError } {
+fn declared() -> (aiogram.testing.Blueprint, i64, i64, str) fails { aiogram.testing.DeclarationError } {
     let b = aiogram.testing.Blueprint.new()
     let alice = b.add_user("Alice", username: .Some("alice"))?
     b.add_private_chat(alice)?
@@ -96,7 +96,7 @@ fn declared() -> (aiogram.testing.Blueprint, i64, i64, str) fails { aiogram.test
     (move b, alice, team, move connection)
 }
 fn stage(move options: aiogram.testing.BuildOptions = aiogram.testing.BuildOptions {}) -> Stage
-    needs { aiogram.testing.Env, aiogram.testing.UnderTest, aiogram.App, std.sys.Clock } fails { aiogram.Error, aiogram.testing.DeclarationError, aiogram.testing.WorldLookupError }
+    needs { aiogram.testing.Env, aiogram.testing.UnderTest, aiogram.App, std.sys.Clock } fails { aiogram.Error, aiogram.testing.DeclarationError }
 {
     let (b, alice, team, connection) = declared()?
     let env = aiogram.testing.build_environment(mut b, move options)?

@@ -121,7 +121,7 @@ test "restrictions and bans outlive joining" {
 struct Crowd { env: aiogram.testing.BotTestEnvironment, chat: i64, thread: i64, channel: i64, alice: i64, other: i64, admin: i64, owner: i64 }
 struct CrowdOptions { ours: bool = false, theirs: bool = false, privacy: bool = true, status: str = "member", service: bool = true }
 fn crowd(options: CrowdOptions = CrowdOptions {}) -> Crowd
-    needs { aiogram.testing.Env, aiogram.testing.UnderTest, aiogram.App, std.sys.Clock } fails { aiogram.Error, aiogram.testing.DeclarationError, aiogram.testing.WorldLookupError }
+    needs { aiogram.testing.Env, aiogram.testing.UnderTest, aiogram.App, std.sys.Clock } fails { aiogram.Error, aiogram.testing.DeclarationError }
 {
     let b = aiogram.testing.Blueprint.new(bot_to_bot_mode: options.ours, bot_group_privacy: options.privacy)
     let alice = b.add_user("Alice")?

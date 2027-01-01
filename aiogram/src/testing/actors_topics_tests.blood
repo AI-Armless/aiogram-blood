@@ -4,7 +4,7 @@ namespace aiogram.testing.toolkit_tests
 struct Forum { env: aiogram.testing.BotTestEnvironment, chat: i64, thread: i64, owner: i64, manager: i64, limited: i64, member: i64 }
 /// Only administrators with the right may work with topics here. The topic Game is the bot's own.
 fn forum(move options: aiogram.testing.BuildOptions = aiogram.testing.BuildOptions {}) -> Forum
-    needs { aiogram.testing.Env, aiogram.testing.UnderTest, aiogram.App, std.sys.Clock } fails { aiogram.Error, aiogram.testing.DeclarationError, aiogram.testing.WorldLookupError }
+    needs { aiogram.testing.Env, aiogram.testing.UnderTest, aiogram.App, std.sys.Clock } fails { aiogram.Error, aiogram.testing.DeclarationError }
 {
     let b = aiogram.testing.Blueprint.new()
     let owner = b.add_user("Owner")?
