@@ -1,0 +1,295 @@
+/// What the bot may do in a group, a supergroup or a channel.
+///
+/// The right a method takes is one table, [[right_rule]], read once per call, after the parse modes
+/// and before the model. Only what depends on the call's content is checked in the models: what a
+/// message carries ([[Environment.require_send_permission]]) and whose message is deleted
+/// ([[Environment.bot_may_delete]]).
+///
+/// The refusals are Telegram's words, so they carry no hint. The fix is to declare the bot's
+/// standing: `bot_status:` of [[Blueprint.add_group]] and its siblings, or [[Blueprint.set_member]]
+/// for a single right. [[EnvironmentOptions.enforce_bot_rights]] turns the checks off.
+namespace aiogram.testing
+
+priv fn is_administrator(status: str) -> bool { status is "creator" | "administrator" }
+
+/// The place of a user's settled membership, if the chat knows the user.
+priv fn World.known_member(mut w: World, chat: u64, user_id: i64) -> Option<u64> {
+    if w.chats[chat].find_member(user_id) is .None { return .None }
+    .Some(w.member_at(chat, user_id))
+}
+/// Whether a user holds an administrator's `right`, such as `can_pin_messages`, in the chat at
+/// `chat`.
+///
+/// The owner holds every right. An administrator holds what its rights grant, unless the right
+/// doesn't exist in the chat's type. No one else holds any.
+pub fn World.holds_right(mut w: World, chat: u64, user_id: i64, right: str) -> bool {
+    let .Some(m) = w.known_member(chat, user_id) else { return false }
+    let member = w.chats[chat].members[m].clone()
+    if member.status == "creator" { return true }
+    if member.status != "administrator" || !right_exists_in(right, w.chats[chat].r#type) { return false }
+    flag(member.rights ?? administrator_rights(), right) ?? false
+}
+/// Whether the bot holds the administrator's `right`; with `enforce_bot_rights` off it holds all.
+pub fn Environment.bot_has_right(mut e: Environment, chat: u64, right: str) -> bool {
+    !e.enforce_bot_rights || e.world.holds_right(chat, e.world.bot_user.id, right)
+}
+
+/// Refuses a call into a chat the bot was removed from or left: the Bot API server answers a 403
+/// before anything else. A bot whose membership isn't declared at all counts as a member.
+pub fn Environment.require_standing(mut e: Environment, chat: u64) fails { ApiRejection } {
+    let noun = e.world.chats[chat].r#type.clone()
+    if noun == "private" || !e.enforce_bot_rights { return }
+    let .Some(m) = e.world.known_member(chat, e.world.bot_user.id) else { return }
+    if e.world.chats[chat].members[m].is_present() { return }
+    let kicked = e.world.chats[chat].members[m].status == "kicked"
+    let refusal = if kicked { rejections.BOT_KICKED } else { rejections.BOT_NOT_A_MEMBER }
+    fail refusal.with([("noun", move noun)])
+}
+
+// -- the table
+
+/// What runs before a rule looks at the bot's rights: it may refuse, as Telegram refuses some calls
+/// earlier, or let the call through without the right.
+@derive(Copy, Eq)
+priv enum Precheck {
+    Nothing,
+    /// A business account pins its own chats; no right is needed.
+    OnBehalfOfBusiness,
+    /// Outside a basic group TDLib refuses touching the owner before it reads the rights.
+    OwnerFirst,
+    /// With `only_if_banned`, a user who isn't banned needs nothing.
+    UnbanFirst,
+    /// A forum method is refused in a chat that isn't one first.
+    ForumFirst,
+    /// The creator of a topic needs no right for it, and neither does a call naming a topic TDLib
+    /// doesn't hold, which the server answers.
+    OpenedByBot,
+}
+/// The administrator right one kind of call takes, and Telegram's refusal without it.
+priv struct RightRule {
+    right: str,
+    /// The right it takes in a channel, where that is another one.
+    in_channel: Option<str> = .None,
+    rejection: rejections.Rejection,
+    /// The refusal in a basic group, where that is another one.
+    in_group: Option<rejections.Rejection> = .None,
+    /// The chat types the rule holds in.
+    chat_types: Vec<str> = ["group", "supergroup", "channel"],
+    before: Precheck = .Nothing,
+}
+
+/// The right the bot needs to call a method in a group, a supergroup or a channel.
+priv fn right_rule(method: str) -> Option<RightRule> {
+    let pinning = RightRule { right: "can_pin_messages", in_channel: .Some("can_edit_messages"), rejection: rejections.NO_RIGHTS_TO_PIN, before: .OnBehalfOfBusiness }
+    // TDLib has no check of its own in a basic group, so the server's error comes back.
+    let restricting = RightRule { right: "can_restrict_members", rejection: rejections.NO_RIGHTS_TO_RESTRICT, in_group: .Some(rejections.CHAT_ADMIN_REQUIRED), before: .OwnerFirst }
+    let not_in_groups: Vec<str> = ["supergroup", "channel"]
+    let toggling = RightRule { right: "can_manage_topics", rejection: rejections.NO_RIGHTS_TO_TOGGLE_TOPIC, chat_types: ["supergroup"], before: .ForumFirst }
+    .Some(match method {
+        "pinChatMessage" | "unpinChatMessage" | "unpinAllChatMessages" => pinning,
+        // The rights first; the topic is the model's to look up.
+        "unpinAllForumTopicMessages" | "unpinAllGeneralForumTopicMessages" => RightRule { before: .ForumFirst, ..pinning },
+        "banChatMember" => restricting,
+        "unbanChatMember" => RightRule { right: "can_restrict_members", rejection: rejections.NO_RIGHTS_TO_RESTRICT, chat_types: not_in_groups, before: .UnbanFirst },
+        // Restricting is for supergroups only; the model refuses the rest.
+        "restrictChatMember" => RightRule { chat_types: ["supergroup"], ..restricting },
+        "promoteChatMember" => RightRule { right: "can_promote_members", rejection: rejections.NO_RIGHTS_TO_PROMOTE, chat_types: not_in_groups, before: .OwnerFirst },
+        "setChatPermissions" => RightRule { right: "can_restrict_members", rejection: rejections.NO_RIGHTS_TO_CHANGE_PERMISSIONS },
+        "setChatStickerSet" | "deleteChatStickerSet" => RightRule { right: "can_change_info", rejection: rejections.NO_RIGHTS_TO_CHANGE_STICKER_SET },
+        "banChatSenderChat" | "unbanChatSenderChat" => RightRule { right: "can_restrict_members", rejection: rejections.NO_RIGHTS_TO_RESTRICT, chat_types: not_in_groups },
+        // TDLib leaves the check to the server, whose answer isn't in the open source; this is its
+        // usual one.
+        "setChatMemberTag" => RightRule { right: "can_manage_tags", rejection: rejections.CHAT_ADMIN_REQUIRED },
+        // The toolkit has no direct messages chat of a channel, so the right is read off the chat
+        // that is named.
+        "approveSuggestedPost" | "declineSuggestedPost" => RightRule { right: "can_post_messages", rejection: rejections.SUGGESTED_POST_UNUSABLE, chat_types: ["channel"] },
+        "setChatTitle" => RightRule { right: "can_change_info", rejection: rejections.NO_RIGHTS_TO_CHANGE_TITLE },
+        "setChatDescription" => RightRule { right: "can_change_info", rejection: rejections.NO_RIGHTS_TO_CHANGE_DESCRIPTION },
+        "setChatPhoto" | "deleteChatPhoto" => RightRule { right: "can_change_info", rejection: rejections.NO_RIGHTS_TO_CHANGE_PHOTO },
+        "createChatInviteLink" | "createChatSubscriptionInviteLink" | "editChatInviteLink" | "editChatSubscriptionInviteLink" | "revokeChatInviteLink" | "exportChatInviteLink" =>
+            RightRule { right: "can_invite_users", rejection: rejections.NO_RIGHTS_TO_MANAGE_INVITE_LINKS },
+        "approveChatJoinRequest" | "declineChatJoinRequest" => RightRule { right: "can_invite_users", rejection: rejections.NO_RIGHTS_TO_MANAGE_JOIN_REQUESTS },
+        "createForumTopic" => RightRule { rejection: rejections.NO_RIGHTS_TO_CREATE_TOPIC, ..toggling },
+        "editForumTopic" => RightRule { rejection: rejections.NO_RIGHTS_TO_EDIT_TOPIC, before: .OpenedByBot, ..toggling },
+        "editGeneralForumTopic" => RightRule { rejection: rejections.NO_RIGHTS_TO_EDIT_TOPIC, ..toggling },
+        "closeForumTopic" | "reopenForumTopic" => RightRule { before: .OpenedByBot, ..toggling },
+        "closeGeneralForumTopic" | "reopenGeneralForumTopic" | "hideGeneralForumTopic" | "unhideGeneralForumTopic" => toggling,
+        "deleteForumTopic" => RightRule { right: "can_delete_messages", rejection: rejections.NO_RIGHTS_TO_DELETE_TOPIC, before: .OpenedByBot, ..toggling },
+        _ => return .None,
+    })
+}
+
+/// Refuses a call the bot's standing in its chat doesn't allow.
+///
+/// A chat the world doesn't have is left to the model, which says how to declare it, and a method
+/// with no model is still checked.
+priv fn check_bot_rights(mut e: Environment, call: aiogram.client.Request) fails { ApiRejection, WorldLookupError } {
+    if !e.enforce_bot_rights { return }
+    let .Some(rule) = right_rule(call.method) else { return }
+    let .Some(named) = chat_named_by(call) else { return }
+    let .Some(c) = e.world.known_chat(named) else { return }
+    let chat_type = e.world.chats[c].r#type.clone()
+    if chat_type == "private" { return }
+    e.require_standing(c)?
+    if !rule.chat_types.contains(chat_type) { return }
+    if precheck(mut e.world, rule.before, c, call)? { return }
+    let right = if chat_type == "channel" { rule.in_channel ?? rule.right } else { rule.right.clone() }
+    if e.world.holds_right(c, e.world.bot_user.id, right) { return }
+    fail (if chat_type == "group" { rule.in_group ?? rule.rejection } else { rule.rejection.clone() }).reject()
+}
+priv fn precheck(mut w: World, before: Precheck, c: u64, call: aiogram.client.Request) -> bool fails { ApiRejection, WorldLookupError } {
+    let user_id = call_field(call, "user_id").as_i64() ?? 0
+    match before {
+        .Nothing => false,
+        .OnBehalfOfBusiness => call.field("business_connection_id") is .Some(_),
+        .OwnerFirst => {
+            if w.chats[c].r#type != "group" { let _ = not_the_owner(mut w, c, user_id)? }
+            false
+        },
+        .UnbanFirst => {
+            if call_field(call, "only_if_banned").as_bool() == .Some(true) && w.chats[c].members[w.member_at(c, user_id)].status != "kicked" { return true }
+            precheck(mut w, .OwnerFirst, c, call)?
+        },
+        .ForumFirst => {
+            require_forum(w, c)?
+            false
+        },
+        .OpenedByBot => {
+            require_forum(w, c)?
+            match w.chats[c].find_topic(.Some(call_field(call, "message_thread_id").as_i64() ?? 0)) {
+                .Some(t) => w.chats[c].topics[t].creator_id == .Some(w.bot_user.id),
+                .None => true,
+            }
+        },
+    }
+}
+
+// -- what a message carries
+
+/// Message content, the permissions sending it takes, and how Telegram's refusal names it. Anything
+/// else is a text message.
+priv const SEND_PERMISSIONS: [(str, str, str); 20] = [
+    ("animation", "can_send_other_messages", "animations"),
+    ("audio", "can_send_audios", "music"),
+    ("checklist", "can_send_polls", "checklists"),
+    ("contact", "can_send_messages", "contacts"),
+    ("dice", "can_send_other_messages", "dice"),
+    ("document", "can_send_documents", "documents"),
+    ("game", "can_send_other_messages", "games"),
+    ("invoice", "can_send_messages", "invoice messages"),
+    ("live_photo", "can_send_photos", "photos"),
+    ("live_location", "can_send_messages", "live locations"),
+    ("location", "can_send_messages", "locations"),
+    // Two permissions, and only for a forward or a copy: a bot's own send of paid media takes none
+    // in TDLib.
+    ("paid_media", "can_send_photos can_send_videos", "paid media"),
+    ("photo", "can_send_photos", "photos"),
+    ("poll", "can_send_polls", "polls"),
+    ("rich_message", "can_send_messages", "the rich message"),
+    ("sticker", "can_send_other_messages", "stickers"),
+    ("venue", "can_send_messages", "venues"),
+    ("video", "can_send_videos", "videos"),
+    ("video_note", "can_send_video_notes", "video notes"),
+    ("voice", "can_send_voice_notes", "voice notes"),
+]
+/// What a message carries, as [[Environment.require_send_permission]] takes it: `photo`, `poll`,
+/// `live_location`, or `text` for anything that isn't listed.
+pub fn content_kind(m: aiogram.types.Message) -> str {
+    let fields = to_value(m)
+    for row in SEND_PERMISSIONS {
+        if !(fields.get_view(row.0) is .Some(_)) { continue }
+        let live = match aiogram.types.peek(m.location) { .Some(place) => (place.live_period ?? 0) != 0, .None => false }
+        return if row.0 == "location" && live { "live_location" } else { row.0.clone() }
+    }
+    "text"
+}
+
+/// Whether a member who is no administrator has `permission`: what the chat's permissions allow,
+/// narrowed by the member's own restriction.
+///
+/// Chat permissions that were never set allow everything; a restriction allows only what it granted.
+pub fn ChatState.member_may(c: ChatState, member: Option<MemberState>, permission: str) -> bool {
+    let allowed = match c.permissions { .Some(p) => flag(p, permission) ?? false, .None => true }
+    if member is .Some(m) && m.status == "restricted" {
+        return allowed && (match m.permissions { .Some(p) => flag(p, permission) ?? false, .None => false })
+    }
+    allowed
+}
+/// Whether a user, not the bot, may open a topic in the chat at `chat`.
+///
+/// It takes the `can_manage_topics` right, or the chat permission of that name, which binds
+/// administrators who aren't bots as much as members.
+pub fn World.may_create_topics(mut w: World, chat: u64, user_id: i64) -> bool {
+    if w.holds_right(chat, user_id, "can_manage_topics") { return true }
+    let .Some(m) = w.known_member(chat, user_id) else { return false }
+    let member = w.chats[chat].members[m].clone()
+    member.is_present() && w.chats[chat].member_may(.Some(member), "can_manage_topics")
+}
+
+/// Refuses a message of `kind` the bot may not send into the chat at `chat`; see [[content_kind]].
+///
+/// The owner and administrators send anything in a group, and in a channel only they may post at
+/// all, with `can_post_messages`. Anyone else sends what [[ChatState.member_may]] allows. Paid media
+/// is checked only when `forwarded`, as TDLib checks it.
+pub fn Environment.require_send_permission(mut e: Environment, chat: u64, kind: str, forwarded: bool = false) fails { ApiRejection } {
+    let chat_type = e.world.chats[chat].r#type.clone()
+    if chat_type == "private" || !e.enforce_bot_rights { return }
+    if chat_type == "channel" {
+        if !e.bot_has_right(chat, "can_post_messages") { fail rejections.NO_RIGHTS_TO_POST_IN_CHANNEL.reject() }
+        return
+    }
+    let member: Option<MemberState> = match e.world.known_member(chat, e.world.bot_user.id) { .Some(m) => .Some(e.world.chats[chat].members[m].clone()), .None => .None }
+    if member is .Some(m) && is_administrator(m.status) { return }
+    if kind == "paid_media" && !forwarded { return }
+    let needed = "can_send_messages"
+    let noun = "text messages"
+    for row in SEND_PERMISSIONS {
+        if row.0 == kind {
+            needed = row.1.clone()
+            noun = row.2.clone()
+        }
+    }
+    for permission in needed.split(" ") {
+        if !e.world.chats[chat].member_may(member, permission) { fail rejections.NO_RIGHTS_TO_SEND.with([("noun", move noun)]) }
+    }
+}
+
+/// Whether the bot's standing lets it delete a message of the chat at `chat`.
+///
+/// Its own messages are always its to delete outside channels. In a basic group any administrator
+/// deletes the others', and in a supergroup one holding `can_delete_messages`. In a channel that
+/// right deletes any post, and `can_post_messages` the bot's own. A post with no signature is read
+/// as the bot's, since only an actor signs one here.
+pub fn Environment.bot_may_delete(mut e: Environment, chat: u64, message: aiogram.types.Message) -> bool {
+    let chat_type = e.world.chats[chat].r#type.clone()
+    if chat_type == "private" || !e.enforce_bot_rights { return true }
+    let bot_id = e.world.bot_user.id
+    if chat_type == "channel" {
+        let posted = match aiogram.types.peek(message.sender_chat) { .Some(c) => c.id == e.world.chats[chat].id, .None => false }
+        return e.bot_has_right(chat, "can_delete_messages") || (posted && message.author_signature is .None && e.bot_has_right(chat, "can_post_messages"))
+    }
+    if aiogram.types.peek(message.from_user) is .Some(sender) && sender.id == bot_id { return true }
+    if chat_type == "group" {
+        return match e.world.known_member(chat, bot_id) { .Some(m) => is_administrator(e.world.chats[chat].members[m].status), .None => false }
+    }
+    e.bot_has_right(chat, "can_delete_messages")
+}
+
+/// The place of the topic a message the bot sends lands in, once it may post there.
+///
+/// `.None` outside a forum and a private chat's topics. A closed topic, or a closed or hidden
+/// General topic, takes messages only from someone who may manage topics or from the topic's
+/// creator.
+pub fn Environment.posting_topic(mut e: Environment, chat: u64, thread_id: Option<i64>) -> Option<u64> fails { ApiRejection } {
+    if e.world.chats[chat].r#type == "private" {
+        // The server looks up any thread a private chat is sent.
+        return if thread_id is .None { .None } else { .Some(e.world.chats[chat].topic_for_call(thread_id, true)?) }
+    }
+    if !e.world.chats[chat].is_forum { return .None }
+    let t = e.world.chats[chat].topic_for_call(thread_id, true)?
+    let topic = e.world.chats[chat].topics[t].clone()
+    let closed = topic.is_closed || (topic.is_general() && topic.is_hidden)
+    let opened = topic.creator_id == .Some(e.world.bot_user.id)
+    if closed && !opened && !e.bot_has_right(chat, "can_manage_topics") { fail rejections.TOPIC_CLOSED.reject() }
+    .Some(t)
+}

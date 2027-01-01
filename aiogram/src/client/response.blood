@@ -15,6 +15,13 @@ pub fn request_fields(move v: std.json.Value) -> Vec<(str, std.json.Value)> {
     move out
 }
 
+/// The names of the object's fields that hold an empty text, which [[request_fields]] drops.
+pub fn empty_fields(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { if values[i].as_str_view() is .Some(s) && s.len() == 0 { out.push(keys[i].clone()) } } }
+    move out
+}
+
 priv fn prune(v: std.json.Value) -> std.json.Value {
     match v {
         .List(items) => {

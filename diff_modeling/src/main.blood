@@ -1,0 +1,183 @@
+/// Answers one JSON line per JSON line of lives, for tools/diff_modeling.py.
+namespace diff_modeling
+
+/// How a fake Telegram starts.
+@derive(std.Json)
+pub struct Life {
+    pub start: i64,
+    pub enforce: bool = true,
+    pub perturb: bool = false,
+    pub per_chat: Option<(u64, f64)> = .None,
+    pub per_group: Option<(u64, f64)> = .None,
+    pub limited: bool = false,
+    pub parse_mode: Option<str> = .None,
+    pub protect_content: Option<bool> = .None,
+    pub show_caption_above_media: Option<bool> = .None,
+    pub allow_sending_without_reply: Option<bool> = .None,
+    pub declare: Vec<Step>,
+    pub steps: Vec<Step>,
+}
+/// One declaration, change of the scene or call; which fields matter depends on `op`.
+@derive(std.Json)
+pub struct Step {
+    pub op: str,
+    pub chat: i64 = 0,
+    pub user: i64 = 0,
+    pub id: i64 = 0,
+    pub n: i64 = 0,
+    pub text: str = "",
+    pub name: str = "",
+    pub flag: bool = false,
+    pub some: Option<i64> = .None,
+    pub word: Option<str> = .None,
+    pub words: Vec<str> = [],
+    pub ids: Option<Vec<i64>> = .None,
+    pub pairs: Vec<(i64, str)> = [],
+    pub value: std.json.Value = .Null,
+}
+/// What one step answered, the call as it was recorded, and the parts of the state it changed.
+@derive(std.Json)
+pub struct Played { pub answer: std.json.Value, pub call: std.json.Value, pub changed: Map<str, std.json.Value> }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    for line in input.lines() {
+        if line.is_empty() { continue }
+        let life = std.json.decode<Life>(line) catch {
+            e => {
+                std.sys.Stdio.write_out("\"!job ${e.format_in(line)}\"\n")?
+                continue
+            }
+        }
+        let log: Vec<std.json.Value> = []
+        let b = aiogram.testing.Blueprint.new()
+        for s in life.declare { log.push(declare(mut b, s)) }
+        let world = b.build_at(std.time.Timestamp { ns: life.start }) catch { _ => return }
+        let bot = aiogram.Bot.new(b.token, aiogram.BotOptions { default: life.defaults() }) catch { _ => return }
+        provide {
+            std.sys.Clock.Fixed, aiogram.testing.Env.Of(aiogram.testing.Environment.new(move world, life.options())),
+            aiogram.testing.Conditions.None, aiogram.testing.Session.Fake,
+        } {
+            let seen: Map<str, str> = Map.new()
+            log.push(to_value(Played { answer: .Null, call: .Null, changed: changed(mut seen) }))
+            for s in life.steps { log.push(to_value(step(bot, s, mut seen))) }
+        }
+        std.sys.Stdio.write_out("${std.json.encode(log)}\n")?
+    }
+}
+
+priv fn limit_of(l: Option<(u64, f64)>) -> Option<aiogram.testing.RateLimit> {
+    match l { .Some((messages, seconds)) => .Some(aiogram.testing.RateLimit { messages, seconds }), .None => .None }
+}
+priv fn Life.options(life: Life) -> aiogram.testing.EnvironmentOptions {
+    aiogram.testing.EnvironmentOptions {
+        enforce_bot_rights: life.enforce, perturb_rejection_descriptions: life.perturb,
+        rate_limits: if life.limited { .Some(aiogram.testing.RateLimits { per_chat: limit_of(life.per_chat), per_group: limit_of(life.per_group) }) } else { .None },
+    }
+}
+priv fn Life.defaults(life: Life) -> aiogram.client.DefaultBotProperties {
+    aiogram.client.DefaultBotProperties {
+        parse_mode: life.parse_mode.clone(), protect_content: life.protect_content, show_caption_above_media: life.show_caption_above_media,
+        allow_sending_without_reply: life.allow_sending_without_reply,
+    }
+}
+pub fn to_value<T: std.Json>(x: T) -> std.json.Value { aiogram.testing.to_value(x) }
+
+priv fn step(bot: aiogram.Bot, s: Step, mut seen: Map<str, str>) -> Played needs { aiogram.testing.Env, aiogram.client.Session, std.sys.Clock } {
+    let call: std.json.Value = .Null
+    let answer: std.json.Value = .Null
+    if s.op == "call" {
+        answer = perform(bot, s.name, std.json.encode(s.value)) catch { e => .Str(described(e)) }
+        aiogram.testing.Env.with { e =>
+            let calls = e.calls.entries()
+            call = recorded(calls[calls.len() - 1])
+        }
+    } else {
+        aiogram.testing.Env.with { e => answer = scene(mut e, s) }
+    }
+    Played { answer: move answer, call: move call, changed: changed(mut seen) }
+}
+priv fn described(e: aiogram.Error) -> str {
+    match e {
+        .Api(api) => "!${api.kind.class_name()} ${api.message}",
+        .Raised { class, message, .. } => if class == "WorldLookupError" { "?$message" } else { "#$class: $message" },
+        other => "#${other.to_text()}",
+    }
+}
+
+// -- calls
+
+/// Sends a method through the bot's own path. A text `upload:NAME:DATA` in it is a file with those
+/// bytes, and `remote:URL` one nobody reads.
+pub fn sent<M: aiogram.methods.TelegramMethod + std.Json + std.Storable>(bot: aiogram.Bot, text: str) -> Sent needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let method = std.json.decode<M>(text) catch { e => fail .Misuse { message: "job: ${e.format_in(text)}" } }
+    let request = aiogram.Bot.build_request<M>(bot, move method)?
+    for f in mut request.files {
+        let name: str = match f.file { .Buffered(data) => data.filename.clone(), _ => "" }
+        if upload(name) is .Some(file) { f.file = move file }
+    }
+    let files: Vec<aiogram.types.Attachment> = []
+    let first = request.files.len()
+    for f in mut request.fields { f.1 = attached(f.1, first, mut files) }
+    for f in move files { request.files.push(move f) }
+    let raw = aiogram.client.Session.send(bot, request, bot.timeout)?
+    Sent { request: move request, raw: move raw }
+}
+/// A request and its raw answer.
+pub struct Sent { pub request: aiogram.client.Request, pub raw: aiogram.client.RawResponse }
+/// What the bot's code gets, as JSON.
+pub fn received<R: std.Json>(s: Sent) -> R fails { aiogram.Error } { aiogram.client.check_response<R>(s.request, s.raw)? }
+priv fn upload(text: str) -> Option<aiogram.types.InputFile> {
+    if text.starts_with("remote:") { return .Some(.Url(aiogram.types.URLInputFile { url: text[7..].clone() })) }
+    if !text.starts_with("upload:") { return .None }
+    let parts = text.split(":")
+    .Some(.Buffered(aiogram.types.BufferedInputFile { data: std.bytes.of_str(parts[2]), filename: parts[1].clone() }))
+}
+priv fn attached(v: std.json.Value, first: u64, mut files: Vec<aiogram.types.Attachment>) -> std.json.Value {
+    match v {
+        .Str(text) => match upload(text) {
+            .Some(file) => {
+                let name = "file${first + files.len()}"
+                files.push(aiogram.types.Attachment { name: name.clone(), file: file.clone() })
+                .Str("attach://$name")
+            },
+            .None => .Str(text.clone()),
+        },
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(attached(items[i], first, mut files)) }
+            .List(move out.items)
+        },
+        .Object { keys, values } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..values.len() { out.push(attached(values[i], first, mut files)) }
+            .Object { keys: keys.clone(), values: move out.items }
+        },
+        _ => v.clone(),
+    }
+}
+/// A recorded call with its files spelled as [[run]] takes them.
+priv fn recorded(call: aiogram.client.Request) -> std.json.Value { detached(aiogram.testing.call_object(call), call) }
+priv fn detached(v: std.json.Value, call: aiogram.client.Request) -> std.json.Value {
+    match v {
+        .Str(text) => match aiogram.testing.uploaded_file(call, text) {
+            .Some(file) => .Str(match file {
+                .Buffered(content) => "upload:${content.filename}:${std.text.from_utf8_lossy(content.data)}",
+                .Url(remote) => "remote:${remote.url}",
+                .Fs(local) => local.path.clone(),
+            }),
+            .None => .Str(text.clone()),
+        },
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(detached(items[i], call)) }
+            .List(move out.items)
+        },
+        .Object { keys, values } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..values.len() { out.push(detached(values[i], call)) }
+            .Object { keys: keys.clone(), values: move out.items }
+        },
+        _ => v.clone(),
+    }
+}

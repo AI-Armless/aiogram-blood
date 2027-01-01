@@ -1,0 +1,10 @@
+/// Plays the lives of fake Telegrams written by tools/diff_modeling.py: every call goes through a real `Bot`.
+Package {
+    name: "diff_modeling"
+    version: "0.1.0"
+    src: "src"
+    entry: "diff_modeling.main"
+    deps: [
+        Dep { name: "aiogram", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

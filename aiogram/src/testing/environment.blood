@@ -1,0 +1,164 @@
+/// One fake Telegram, and the path every call of a bot takes through it.
+///
+/// A call is recorded, then answered by the first of these that applies: a declared override, the
+/// method's model (`modeling*.blood`), or a synthesized result of the right shape. Python keeps this
+/// in `BotTestEnvironment.handle_call`.
+namespace aiogram.testing
+
+pub struct EnvironmentOptions {
+    /// Refuses the bot's own calls that its standing in a chat doesn't allow, as Telegram does:
+    /// pinning without `can_pin_messages`, sending what the chat's permissions forbid. Turned off,
+    /// the bot holds every right it needs.
+    pub enforce_bot_rights: bool = true,
+    /// Telegram's flood limits per chat. A send over them is a 429 whose `retry_after` is the truth.
+    pub rate_limits: Option<RateLimits> = .None,
+    /// Rewords every rejection and keeps its code, so a test can check what a bot does with a text
+    /// it doesn't recognise. `rejections.rejection_of` still names the rejection.
+    pub perturb_rejection_descriptions: bool = false,
+}
+
+/// The state of one fake Telegram: the world, what the bot called and what a test declared.
+///
+/// It is a plain value. [[Env.Of]] shares it, so the fake session ([[Session.Fake]]), the actors and
+/// the test all reach the same one.
+pub struct Environment {
+    pub world: World,
+    pub calls: CallLog = CallLog.new(),
+    pub overrides: OverrideRegistry = OverrideRegistry.new(),
+    pub enforce_bot_rights: bool = true,
+    pub perturb_rejection_descriptions: bool = false,
+    priv flood: Option<FloodControl> = .None,
+    /// Where the world's clock started, so that moving it also waits out a flood.
+    priv clock_origin: std.time.Timestamp,
+    /// Seconds of the program's own clock when the call being answered came.
+    priv loop_time: f64 = 0.0,
+    /// The send the call being answered was let through with: the chat and how many messages.
+    priv admitted: Option<(u64, u64)> = .None,
+    priv due: Vec<DueEvent> = [],
+}
+pub fn Environment.new(move world: World, options: EnvironmentOptions = EnvironmentOptions {}) -> Environment {
+    let clock_origin = world.now
+    Environment {
+        world: move world, clock_origin, enforce_bot_rights: options.enforce_bot_rights,
+        perturb_rejection_descriptions: options.perturb_rejection_descriptions,
+        flood: match options.rate_limits { .Some(limits) => .Some(FloodControl.new(limits)), .None => .None },
+    }
+}
+
+// -- answering calls
+
+/// Answers one call of the bot with the JSON of its result.
+///
+/// The call is recorded before the overrides are asked: a refused call is still one the bot made.
+/// A refusal of Telegram comes back as `aiogram.Error.Api`, exactly as from the network. A gap in
+/// the test's setup is `aiogram.Error.Raised` of the class `WorldLookupError`.
+///
+/// `loop_time` is the program's own clock in seconds, which the flood limits read, and `passes` runs
+/// the conditions declared with [[OverrideBuilder.when]].
+pub fn Environment.handle_call(
+    mut e: Environment, sent: aiogram.client.Request, loop_time: f64, passes: (str, aiogram.client.Request) -> bool,
+) -> std.json.Value fails { aiogram.Error } {
+    let call = as_written(sent)
+    e.calls.record(call.clone())
+    let found = e.overrides.find(call, { v => e.world.resolve_addressing(v) }, passes)
+    if e.overrides.answer(found) is .Some(outcome) { return outcome.apply(call)? }
+    e.loop_time = loop_time
+    try { e.answer(call)? } catch {
+        ApiRejection { description, error_code, retry_after, rejection, fields } => {
+            fail e.refusal(call, ApiRejection { description, error_code, retry_after, rejection, fields })
+        },
+        WorldLookupError { message } => fail raised("WorldLookupError", message, ["LookupError", "Exception"]),
+        SynthesisError { message } => fail raised("SynthesisError", message, ["RuntimeError", "Exception"]),
+        error => fail error,
+    }
+}
+/// The call as the bot's code wrote it: the empty texts the wire leaves out are fields again.
+priv fn as_written(sent: aiogram.client.Request) -> aiogram.client.Request {
+    let call = sent.clone()
+    for name in sent.empty { if !(sent.field(name) is .Some(_)) { call.fields.push((name.clone(), .Str(""))) } }
+    move call
+}
+priv fn raised(class: str, message: str, bases: [str]) -> aiogram.Error {
+    .Raised { class: class.clone(), message: message.clone(), bases: bases.to_vec() }
+}
+
+priv fn Environment.answer(mut e: Environment, sent: aiogram.client.Request) -> std.json.Value fails { ApiRejection, WorldLookupError, SynthesisError, aiogram.Error } {
+    if !is_modeled(sent.method) {
+        check_bot_rights(mut e, sent)?
+        return e.world.synthesize_with({ ctx => try synthesize_result(class_name(sent.method), mut ctx) })?
+    }
+    // Telegram parses before anything else looks at the text, and the world stores what parsing
+    // leaves.
+    refuse_empty_text(sent)?
+    let call = apply_parse_modes(sent, { id => e.world.find_user(id) })?
+    check_bot_rights(mut e, call)?
+    e.admitted = .None
+    let result = run_model(mut e, call)?
+    // Counted once it went through: a refused send is no message in the chat.
+    if e.admitted is .Some((c, messages)) && std.Option.take(mut e.flood) is .Some(flood) {
+        flood.record(e.world.chats[c].id, e.world.chats[c].r#type, e.rate_clock(), messages)
+        e.flood = .Some(move flood)
+    }
+    move result
+}
+
+/// The error a refused call fails with, made by the production code from the answer the Bot API
+/// server would send.
+priv fn Environment.refusal(e: Environment, call: aiogram.client.Request, rejection: ApiRejection) -> aiogram.Error {
+    let told = rejection.clone()
+    if e.perturb_rejection_descriptions { told.description = rejections.perturb(told.description) }
+    api_error(call, told.prefixed(), told.error_code, told.retry_after) catch { DeclarationError { message } => .Misuse { message } }
+}
+
+/// Seconds on the clock the flood limits are read against: the program's own, plus how far the
+/// world's was moved, so waiting out a `retry_after` either way lets the next send through.
+pub fn Environment.rate_clock(e: Environment) -> f64 {
+    e.loop_time + std.time.between(e.clock_origin, e.world.now).to_seconds_f64()
+}
+/// Lets a send into the chat at `chat` past the flood limits, or refuses it.
+///
+/// A modeled send calls this once Telegram's local checks have passed and before it changes the
+/// world: a call they refuse answers with their 400 rather than a 429, and a call refused here
+/// leaves nothing behind. An album or a batch is admitted once, as all its `messages`.
+pub fn Environment.admit_send(mut e: Environment, chat: u64, messages: u64 = 1) fails { ApiRejection } {
+    if e.admitted is .Some(_) { return }
+    let .Some(flood) = e.flood.view_of() else { return }
+    if flood.retry_after(e.world.chats[chat].id, e.world.chats[chat].r#type, e.rate_clock()) is .Some(seconds) { fail rejections.flood(seconds) }
+    e.admitted = .Some((chat, messages))
+}
+
+// -- what passing time causes
+
+/// Something that happens once the world's clock reaches a moment.
+pub enum DueAction {
+    /// A poll sent with a schedule closes. `chat_id` and `message_id` are of its original message.
+    ClosePoll { poll_id: str, chat_id: i64, message_id: i64 },
+}
+pub struct DueEvent { pub moment: std.time.Timestamp, pub action: DueAction }
+
+/// Lets `action` happen once the clock reaches `moment`.
+pub fn Environment.schedule(mut e: Environment, moment: std.time.Timestamp, move action: DueAction) {
+    // By moment, and by the order of scheduling within one.
+    let i = e.due.len()
+    while i > 0 && e.due[i - 1].moment > moment { i -= 1 }
+    insert_at(mut e.due, i, DueEvent { moment, action: move action })
+}
+/// What is still to happen, the soonest first.
+pub fn Environment.due_events(e: Environment) -> [DueEvent] { e.due.view_of() }
+
+/// Moves the clock to `target` and returns the first update that causes on the way.
+///
+/// Everything that falls due happens at its own moment and in order. At the first event the bot is
+/// told about the clock stops, so the update can be dispatched at that moment; call again with the
+/// same `target` until there is no update left. If a handler fails in between, the later events stay
+/// due. Time never goes backwards: a `target` in the past leaves the clock where it is.
+pub fn Environment.advance_to(mut e: Environment, target: std.time.Timestamp) -> Option<aiogram.types.Update> fails { WorldLookupError, ApiRejection } {
+    while e.due.len() > 0 && e.due[0].moment <= target {
+        let event = e.due[0].clone()
+        drop_at(mut e.due, 0)
+        if event.moment > e.world.now { e.world.move_clock(event.moment) }
+        if run_due(mut e.world, event.action)? is .Some(update) { return .Some(update.clone()) }
+    }
+    if target > e.world.now { e.world.move_clock(target) }
+    .None
+}

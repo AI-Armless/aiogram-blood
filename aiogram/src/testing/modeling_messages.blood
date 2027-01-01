@@ -1,0 +1,583 @@
+/// Sending, replying, forwarding, copying, deleting and pinning.
+namespace aiogram.testing
+
+// -- sending
+
+/// The `Message` field a send method fills, `""` for one that sends text.
+pub fn media_field_of(method: str) -> str {
+    match method {
+        "sendPhoto" => "photo", "sendAudio" => "audio", "sendDocument" => "document", "sendVideo" => "video",
+        "sendAnimation" => "animation", "sendVoice" => "voice", "sendVideoNote" => "video_note", "sendSticker" => "sticker",
+        "sendDice" => "dice", "sendLocation" => "location", "sendVenue" => "venue", "sendContact" => "contact",
+        "sendInvoice" => "invoice", "sendGame" => "game", "sendPaidMedia" => "paid_media", "sendChecklist" => "checklist",
+        "sendLivePhoto" => "live_photo", "sendRichMessage" => "rich_message", _ => "",
+    }
+}
+
+/// One item of an album, and the `media_group_id` the album shares.
+priv struct AlbumItem { item: std.json.Value, group_id: str }
+
+priv fn handle_send(mut e: Environment, call: aiogram.client.Request) -> aiogram.types.Message fails { ApiRejection, WorldLookupError, SynthesisError, aiogram.Error } {
+    let c = chat_of(e.world, call)?
+    build_message(mut e, call, c, .None)?
+}
+
+/// Stores the message a send produces and returns it. `album` is the item it carries when the call
+/// sends a media group.
+priv fn build_message(
+    mut e: Environment, call: aiogram.client.Request, c: u64, album: Option<AlbumItem>,
+) -> aiogram.types.Message fails { ApiRejection, WorldLookupError, SynthesisError, aiogram.Error } {
+    let thread_id = call_field(call, "message_thread_id").as_i64()
+    let media = media_field_of(call.method)
+    e.require_standing(c)?
+    // An unknown thread id must fail rather than silently produce an untagged message.
+    let topic = e.posting_topic(c, thread_id)?
+    refuse_blank_text(call)?
+    let receiver = ephemeral_receiver(e.world, call, c)?
+    // An ephemeral message is exempt, as TDLib exempts it; a media group checks its items itself.
+    if receiver is .None && album is .None { e.require_send_permission(c, sent_kind(call, media))? }
+    let reply = reply_of(e.world, call, c, receiver is .Some(_))?
+    let connection: Option<u64> = match call_field(call, "business_connection_id").as_str() { .Some(id) => .Some(e.world.business_connection_at(id)?), .None => .None }
+    // Every check Telegram makes locally passed; nothing is changed yet.
+    e.admit_send(c)?
+
+    let message_id = if receiver is .Some(_) { 0 } else { next_message_id(mut e.world, c, connection) }
+    let message = aiogram.types.Message { message_id, date: e.world.next_date(), chat: e.world.chats[c].as_chat() }
+    posted_by(mut message, e.world.chats[c], e.world.bot_user.as_user())
+    if connection is .Some(k) {
+        // Telegram sends on behalf of the business account, not the bot.
+        on_behalf_of(e.world, k, mut message)?
+        message.sender_business_bot = .Some(aiogram.types.Ref.new(e.world.bot_user.as_user()))
+    }
+    if call_field(call, "protect_content").as_bool() == .Some(true) { message.has_protected_content = .Some(true) }
+    if thread_id is .Some(_) && e.world.chats[c].is_forum { message.is_topic_message = .Some(true) }
+    // The Bot API server passes no topic for a group that isn't a forum, so the thread id is dropped
+    // there.
+    if e.world.chats[c].is_forum || e.world.chats[c].r#type == "private" { message.message_thread_id = thread_id }
+    reply.put_on(mut message)
+    if topic is .Some(t) && e.world.chats[c].root_reply(e.world.chats[c].topics[t], message.reply_to_message is .Some(_)) is .Some(root) {
+        message.reply_to_message = .Some(aiogram.types.Ref.new(root.clone()))
+    }
+
+    let content = media_flags(call_object(call))
+    for name in ["text", "caption", "entities", "caption_entities"] { if call.field(name) is .Some(v) { content.push((name.clone(), v.to_owned())) } }
+    let keyboard = call_field(call, "reply_markup")
+    if keyboard.get_view("inline_keyboard") is .Some(_) { content.push(("reply_markup", move keyboard)) }
+    if media.len() > 0 { content.push((media.clone(), stored_content(mut e.world, call, call_object(call), media, call_field(call, media))?)) }
+    if album is .Some(a) {
+        for change in album_item(mut e.world, call, a)? { set_pair(mut content, change.0, change.1.clone()) }
+    }
+    message = with_fields(message, content)?
+
+    if receiver is .Some(user) {
+        message.ephemeral_message_id = .Some(e.world.chats[c].allocate_ephemeral_message_id())
+        message.receiver_user = .Some(aiogram.types.Ref.new(user.clone()))
+        e.world.chats[c].add_ephemeral_message(message.clone()) catch { DeclarationError { message } => fail WorldLookupError { message } }
+        return move message
+    }
+    let _ = e.world.chats[c].add_message(message.clone())
+    move message
+}
+
+/// What a send carries, for [[Environment.require_send_permission]].
+priv fn sent_kind(call: aiogram.client.Request, media: str) -> str {
+    if call.method == "sendPoll" { return "poll" }
+    if call.method == "sendLocation" && (call_field(call, "live_period").as_i64() ?? 0) != 0 { return "live_location" }
+    if media.is_empty() { "text" } else { media.clone() }
+}
+priv fn next_message_id(mut w: World, c: u64, connection: Option<u64>) -> i64 {
+    match connection {
+        .Some(k) => w.chats[c].allocate_business_message_id(mut w.business_connections[k]),
+        .None => w.chats[c].allocate_message_id(),
+    }
+}
+/// Makes the account behind a business connection the sender of `message`.
+priv fn on_behalf_of(w: World, connection: u64, mut message: aiogram.types.Message) fails { WorldLookupError } {
+    message.from_user = .Some(aiogram.types.Ref.new(w.user(w.business_connections[connection].user_id)?.as_user()))
+    message.business_connection_id = .Some(w.business_connections[connection].id.clone())
+}
+
+/// Checks an ephemeral send and returns its receiver, `.None` for any other.
+///
+/// Only the rules the Bot API states are enforced: whether the receiver is a member of the group is
+/// not among them.
+priv fn ephemeral_receiver(w: World, call: aiogram.client.Request, c: u64) -> Option<aiogram.types.User> fails { ApiRejection, WorldLookupError, aiogram.Error } {
+    let parameters: Option<aiogram.types.EphemeralMessageParameters> = match call.field("ephemeral_message_parameters") {
+        .Some(v) => .Some(typed<aiogram.types.EphemeralMessageParameters>(v)?),
+        // The deprecated fields of the method itself still make a send ephemeral.
+        .None => match call_field(call, "receiver_user_id").as_i64() {
+            .Some(id) => .Some(aiogram.types.EphemeralMessageParameters { receiver_user_id: .Some(id), callback_query_id: call_field(call, "callback_query_id").as_str() }),
+            .None => .None,
+        },
+    }
+    let replied: Option<i64> = match call_field(call, "reply_parameters").get_view("ephemeral_message_id") { .Some(v) => v.as_i64(), .None => .None }
+    let .Some(p) = parameters else {
+        if replied is .Some(_) { fail rejections.REPLY_TO_EPHEMERAL_NOT_EPHEMERAL.reject() }
+        return .None
+    }
+    if !(w.chats[c].r#type is "group" | "supergroup") { fail rejections.EPHEMERAL_GROUPS_ONLY.reject() }
+    let receiver = match p.receiver_user_id { .Some(id) => w.user(id)?.as_user(), .None => fail WorldLookupError { message: "User None is not declared in the blueprint" } }
+    if replied is .Some(id) {
+        let .Some(command) = w.chats[c].find_ephemeral_command(id) else { fail rejections.MESSAGE_TO_BE_REPLIED_NOT_FOUND.reject() }
+        if age_of(w, command) > std.time.seconds(15) { fail rejections.EPHEMERAL_REPLY_WINDOW.reject() }
+    }
+    if p.replace_callback_query_message == .Some(true) && p.callback_query_id is .Some(query) && w.ephemeral_callbacks.contains(query) {
+        fail rejections.EPHEMERAL_CANT_REPLACE.reject()
+    }
+    .Some(move receiver)
+}
+
+// -- replying
+
+/// What a new message replies to.
+priv enum Reply {
+    Nothing,
+    /// A message of the same chat.
+    Here(aiogram.types.Message),
+    /// A message of another chat.
+    Elsewhere(aiogram.types.ExternalReplyInfo),
+}
+priv fn Reply.put_on(r: Reply, mut message: aiogram.types.Message) {
+    match r {
+        .Nothing => {},
+        .Here(m) => { message.reply_to_message = .Some(aiogram.types.Ref.new(m.clone())) },
+        .Elsewhere(info) => { message.external_reply = .Some(aiogram.types.Ref.new(info.clone())) },
+    }
+}
+
+/// The reply of a message that a call puts into the chat at `c`.
+///
+/// The target is looked up in the chat `reply_parameters.chat_id` names, or in this one. One that
+/// doesn't exist fails the send unless `allow_sending_without_reply` is set, which the Bot API reads
+/// as false for a reply in another chat or a forum topic and in an ephemeral message, and as true on
+/// behalf of a business account. An ephemeral message and one on behalf of a business account can't
+/// reply in another chat at all. The deprecated fields of the method itself name a reply in the same
+/// chat when there are no `reply_parameters`.
+priv fn reply_of(w: World, call: aiogram.client.Request, c: u64, ephemeral: bool) -> Reply fails { ApiRejection, WorldLookupError, aiogram.Error } {
+    let given = call_field(call, "reply_parameters")
+    let message_id: Option<i64> = if given.is_null() { call_field(call, "reply_to_message_id").as_i64() } else { match given.get_view("message_id") { .Some(v) => v.as_i64(), .None => .None } }
+    let wants: Option<bool> = if given.is_null() { call_field(call, "allow_sending_without_reply").as_bool() } else { match given.get_view("allow_sending_without_reply") { .Some(v) => v.as_bool(), .None => .None } }
+    let .Some(id) = message_id else { return .Nothing }
+    let named: Option<aiogram.types.ChatIdUnion> = match given { .Object { .. } => chat_named_by(aiogram.client.Request { method: "", fields: pairs_of(given) }), _ => .None }
+    let place = if named is .None { c } else { resolve_named(w, named)? }
+    let on_behalf = call.field("business_connection_id") is .Some(_)
+    if place != c && (ephemeral || on_behalf) { fail rejections.REPLY_ELSEWHERE_UNSUPPORTED.reject() }
+    let .Some(i) = w.chats[place].message_at(id) else {
+        let in_topic = w.chats[c].is_forum && call.field("message_thread_id") is .Some(_)
+        let allowed = on_behalf || (place == c && !in_topic && !ephemeral && wants == .Some(true))
+        if !allowed { fail rejections.MESSAGE_TO_BE_REPLIED_NOT_FOUND.reject() }
+        return .Nothing
+    }
+    let replied = w.chats[place].messages[i].clone()
+    if place != c { return .Elsewhere(external_reply(w, place, replied)?) }
+    // The replied message carries no further `reply_to_message`, so a reply chain doesn't nest.
+    replied.reply_to_message = .None
+    .Here(move replied)
+}
+
+/// What a message knows about the message it replies to in the chat at `place`.
+///
+/// It names the replied message's origin, as a forward would, and carries its content. The chat and
+/// the message id are given only for a supergroup or a channel.
+priv fn external_reply(w: World, place: u64, replied: aiogram.types.Message) -> aiogram.types.ExternalReplyInfo fails { aiogram.Error } {
+    let fields = to_value(replied)
+    let pairs: Vec<(str, std.json.Value)> = [("origin", to_value(w.forward_origin(place, replied)))]
+    if w.chats[place].r#type is "supergroup" | "channel" {
+        pairs.push(("chat", to_value(w.chats[place].as_chat())))
+        pairs.push(("message_id", std.json.Value.from_i64(replied.message_id)))
+    }
+    if type_named("ExternalReplyInfo") is .Some(t) {
+        for name in t.names() {
+            if name is "origin" | "chat" | "message_id" { continue }
+            if fields.get_view(name) is .Some(v) { pairs.push((name.clone(), v.to_owned())) }
+        }
+    }
+    typed<aiogram.types.ExternalReplyInfo>(object_of(pairs))?
+}
+
+// -- albums
+
+/// Stores one message per item, under one `media_group_id`. The Bot API takes two to ten items, and
+/// groups documents or audio files only with items of the same type.
+priv fn handle_send_media_group(mut e: Environment, call: aiogram.client.Request) -> Vec<aiogram.types.Message> fails { ApiRejection, WorldLookupError, SynthesisError, aiogram.Error } {
+    let c = chat_of(e.world, call)?
+    let media = call_field(call, "media")
+    // The server reads the items before it looks at the chat.
+    if media.len() < 2 || media.len() > 10 { fail rejections.MEDIA_GROUP_SIZE.reject() }
+    let items: Vec<std.json.Value> = []
+    let kinds: Vec<str> = []
+    for i in 0..media.len() {
+        let item = match media.at_view(i) { .Some(v) => v.to_owned(), .None => break }
+        let kind = media_field(item)
+        if !kinds.contains(kind) { kinds.push(move kind) }
+        items.push(move item)
+    }
+    if kinds.len() > 1 && (kinds.contains("audio") || kinds.contains("document")) { fail rejections.MEDIA_GROUP_MIXED.reject() }
+    e.require_standing(c)?
+    let _ = e.posting_topic(c, call_field(call, "message_thread_id").as_i64())?
+    kinds.sort()
+    for kind in kinds { e.require_send_permission(c, kind)? }
+    // The reply is every item's, so it is checked before the flood limits, as a send checks it.
+    let _ = reply_of(e.world, call, c, false)?
+    // The album is let through as every message in it, before it takes an id.
+    e.admit_send(c, items.len())?
+    let group_id = e.world.next_query_id()
+    let sent: Vec<aiogram.types.Message> = []
+    for item in items { sent.push(build_message(mut e, call, c, .Some(AlbumItem { item: item.clone(), group_id: group_id.clone() }))?) }
+    move sent
+}
+/// What one album item puts on its message.
+priv fn album_item(mut w: World, call: aiogram.client.Request, a: AlbumItem) -> Vec<(str, std.json.Value)> fails { SynthesisError } {
+    let field = media_field(a.item)
+    let own = pairs_of(a.item)
+    let pairs: Vec<(str, std.json.Value)> = [
+        (field.clone(), stored_content(mut w, call, a.item, field, pair_value(own, "media"))?),
+        ("caption", pair_value(own, "caption")), ("caption_entities", pair_value(own, "caption_entities")),
+        ("show_caption_above_media", .Null), ("has_media_spoiler", .Null), ("media_group_id", .Str(a.group_id.clone())),
+    ]
+    for shown in media_flags(a.item) { set_pair(mut pairs, shown.0, shown.1.clone()) }
+    move pairs
+}
+
+// -- forwarding and copying
+
+/// Where a forward of `m`, a message of the chat at `source`, came from.
+///
+/// A channel post comes from its channel, and a message on behalf of a chat from that chat; anything
+/// else from its sender, for whom the bot stands in when there is none. A message that is itself a
+/// forward keeps its origin, and a post's signature moves into its origin. The hidden-user origin
+/// waits for hidden senders.
+pub fn World.forward_origin(w: World, source: u64, m: aiogram.types.Message) -> aiogram.types.MessageOriginUnion {
+    if aiogram.types.peek(m.forward_origin) is .Some(origin) { return origin.to_owned() }
+    if w.chats[source].r#type == "channel" {
+        return .Channel(aiogram.types.MessageOriginChannel { date: m.date, chat: w.chats[source].as_chat(), message_id: m.message_id, author_signature: m.author_signature.clone() })
+    }
+    if aiogram.types.peek(m.sender_chat) is .Some(sender_chat) {
+        return .Chat(aiogram.types.MessageOriginChat { date: m.date, sender_chat: sender_chat.to_owned(), author_signature: m.author_signature.clone() })
+    }
+    .User(aiogram.types.MessageOriginUser { date: m.date, sender_user: match aiogram.types.peek(m.from_user) { .Some(user) => user.to_owned(), .None => w.bot_user.as_user() } })
+}
+
+/// The `Message` fields that carry content. Besides what send methods fill, a message can carry a
+/// forwarded story or a giveaway.
+priv const CONTENT_FIELDS: [str; 23] = [
+    "text", "photo", "audio", "document", "video", "animation", "voice", "video_note", "sticker", "dice", "location", "venue",
+    "contact", "invoice", "game", "paid_media", "checklist", "live_photo", "rich_message", "poll", "story", "giveaway", "giveaway_winners",
+]
+/// Whether a message carries no content, such as the one about a new chat title.
+pub fn is_service_message(m: aiogram.types.Message) -> bool { !has_any(to_value(m), CONTENT_FIELDS) }
+priv fn is_forwardable(m: aiogram.types.Message) -> bool { m.has_protected_content != .Some(true) && !is_service_message(m) }
+/// Whether copying doesn't refuse a message. A quiz copies only when the bot knows its correct
+/// answer: one it sent itself, not a user's.
+priv fn is_copyable(m: aiogram.types.Message) -> bool {
+    let unknown_quiz = match aiogram.types.peek(m.poll) {
+        .Some(poll) => poll.r#type == "quiz" && poll.correct_option_id is .None && (match poll.correct_option_ids { .Some(ids) => ids.is_empty(), .None => true }),
+        .None => false,
+    }
+    !unknown_quiz && !is_service_message(m) && !has_any(to_value(m), ["invoice", "paid_media", "giveaway", "giveaway_winners"])
+}
+
+/// Where a forward or a copy lands.
+priv struct Landing {
+    /// The thread the request names, in a forum: the original's belongs to its own chat.
+    thread_id: Option<i64> = .None,
+    root: Option<aiogram.types.Message> = .None,
+}
+/// Checks where a forward or copy goes: the chat, then the thread, before anything else, as the
+/// server does.
+priv fn landing(mut e: Environment, target: u64, thread_id: Option<i64>) -> Landing fails { ApiRejection } {
+    e.require_standing(target)?
+    let .Some(t) = e.posting_topic(target, thread_id)? else { return Landing {} }
+    let topic = e.world.chats[target].topics[t].clone()
+    if topic.is_general() { return Landing {} }
+    Landing { thread_id, root: e.world.chats[target].root_reply(topic, false) }
+}
+
+/// Makes `m`, a clone of another message, a new message the bot posts in the chat at `target`.
+///
+/// It isn't edited, is protected only when the request asks, and isn't a business message even when
+/// the original was. What the original's sender or its reply carried stays with the original, and so
+/// does its album unless `media_group_id` keeps one together.
+priv fn repost(w: World, target: u64, mut m: aiogram.types.Message, message_id: i64, thread: Landing, protect_content: aiogram.types.Def<bool>, media_group_id: Option<str>) {
+    m.message_id = message_id
+    m.chat = w.chats[target].as_chat()
+    m.date = w.next_date()
+    m.external_reply = .None
+    m.r#quote = .None
+    m.reply_to_story = .None
+    m.reply_to_checklist_task_id = .None
+    m.reply_to_poll_option_id = .None
+    m.guest_query_id = .None
+    m.sender_boost_count = .None
+    m.sender_tag = .None
+    m.edit_date = .None
+    m.has_protected_content = if protect_content == .Value(true) { .Some(true) } else { .None }
+    m.business_connection_id = .None
+    m.sender_business_bot = .None
+    m.author_signature = .None
+    m.media_group_id = media_group_id.clone()
+    // How the original was sent, not how the bot sends this one.
+    m.is_automatic_forward = .None
+    m.is_from_offline = .None
+    m.is_paid_post = .None
+    m.paid_star_count = .None
+    m.message_thread_id = thread.thread_id
+    m.is_topic_message = if thread.thread_id is .Some(_) { .Some(true) } else { .None }
+    m.reply_to_message = match thread.root { .Some(root) => .Some(aiogram.types.Ref.new(root.clone())), .None => .None }
+    posted_by(mut m, w.chats[target], w.bot_user.as_user())
+}
+
+/// Stores a forward of a message in the chat at `target`. A single forward is in no album.
+priv fn forward_one(
+    mut e: Environment, source: u64, target: u64, message_id: i64, thread: Landing, protect_content: aiogram.types.Def<bool>, media_group_id: Option<str>,
+) -> i64 fails { ApiRejection } {
+    // The model checked the chat and the thread, the server's part; TDLib's follows, all before an
+    // id is taken, so a refused forward uses none.
+    let .Some(i) = e.world.chats[source].message_at(message_id) else { fail rejections.MESSAGE_TO_FORWARD_NOT_FOUND.reject() }
+    let original = e.world.chats[source].messages[i].clone()
+    if !is_forwardable(original) { fail rejections.MESSAGE_CANT_BE_FORWARDED.reject() }
+    e.require_send_permission(target, content_kind(original), true)?
+    e.admit_send(target)?
+    let origin = e.world.forward_origin(source, original)
+    let id = e.world.chats[target].allocate_message_id()
+    repost(e.world, target, mut original, id, thread, protect_content, media_group_id)
+    original.forward_origin = .Some(aiogram.types.Ref.new(move origin))
+    let _ = e.world.chats[target].add_message(move original)
+    id
+}
+priv fn handle_forward(mut e: Environment, m: aiogram.methods.ForwardMessage) -> aiogram.types.Message fails { ApiRejection, WorldLookupError } {
+    let source = e.world.resolve_chat(m.from_chat_id)?
+    let target = e.world.resolve_chat(m.chat_id)?
+    let thread = landing(mut e, target, m.message_thread_id)?
+    let id = forward_one(mut e, source, target, m.message_id, thread, m.protect_content, .None)?
+    e.world.chats[target].messages[e.world.chats[target].require_message(id)?].clone()
+}
+/// Telegram skips what it can't forward rather than failing the whole batch.
+priv fn handle_forward_many(mut e: Environment, m: aiogram.methods.ForwardMessages) -> Vec<aiogram.types.MessageId> fails { ApiRejection, WorldLookupError } {
+    let source = e.world.resolve_chat(m.from_chat_id)?
+    let target = e.world.resolve_chat(m.chat_id)?
+    let originals = [o.clone() for o in e.world.chats[source].batch(m.message_ids) if is_forwardable(o)]
+    let thread = landing(mut e, target, m.message_thread_id)?
+    let albums = admit_batch(mut e, target, originals)?
+    let out: Vec<aiogram.types.MessageId> = []
+    for o in originals {
+        out.push(aiogram.types.MessageId { message_id: forward_one(mut e, source, target, o.message_id, thread, m.protect_content, album_of(albums, o))? })
+    }
+    move out
+}
+/// The messages with these ids that the chat has, in the order of the ids.
+priv fn ChatState.batch(c: ChatState, message_ids: [i64]) -> Vec<aiogram.types.Message> {
+    let found: Vec<aiogram.types.Message> = []
+    for id in message_ids { if c.find_message(id) is .Some(m) { found.push(m.to_owned()) } }
+    move found
+}
+/// Checks a whole batch first, so a refusal stores nothing, lets it through, and gives each of its
+/// albums a new `media_group_id`: the new messages are albums of their own chat.
+priv fn admit_batch(mut e: Environment, target: u64, originals: [aiogram.types.Message]) -> Map<str, str> fails { ApiRejection } {
+    for o in originals { e.require_send_permission(target, content_kind(o), true)? }
+    if originals.len() > 0 { e.admit_send(target, originals.len())? }
+    let albums: Map<str, str> = Map.new()
+    for o in originals {
+        if o.media_group_id is .Some(id) && !albums.contains(id) { albums.insert(id.clone(), e.world.next_query_id()) }
+    }
+    move albums
+}
+priv fn album_of(albums: Map<str, str>, m: aiogram.types.Message) -> Option<str> { albums.get_cloned(m.media_group_id ?? "") }
+
+/// What a copy changes; the rest is the original's.
+priv struct CopyChanges {
+    /// A new caption; `.None` keeps the original's.
+    caption: Option<NewCaption> = .None,
+    /// A copy takes only the original's content: its keyboard is the one the request passes, or none.
+    reply_markup: Option<aiogram.types.Ref<aiogram.types.InlineKeyboardMarkup>> = .None,
+    reply: Reply = .Nothing,
+    media_group_id: Option<str> = .None,
+}
+/// A caption with its own entities and place; without a text it takes the caption away.
+priv struct NewCaption {
+    text: Option<str> = .None,
+    entities: Option<Vec<aiogram.types.MessageEntity>> = .None,
+    above: Option<bool> = .None,
+}
+/// Stores a copy of a message in the chat at `target` and returns its id.
+priv fn copy_one(
+    mut e: Environment, source: u64, target: u64, message_id: i64, thread: Landing, protect_content: aiogram.types.Def<bool>, changes: CopyChanges,
+) -> i64 fails { ApiRejection } {
+    let .Some(i) = e.world.chats[source].message_at(message_id) else { fail rejections.MESSAGE_TO_COPY_NOT_FOUND.reject() }
+    let copied = e.world.chats[source].messages[i].clone()
+    if !is_copyable(copied) { fail rejections.MESSAGE_CANT_BE_COPIED.reject() }
+    e.require_send_permission(target, content_kind(copied), true)?
+    // Checked before an id or a poll is taken, so a refused copy uses neither.
+    e.admit_send(target)?
+    if aiogram.types.peek(copied.poll) is .Some(poll) {
+        let state = copied_poll(mut e.world, poll.to_owned(), e.world.chats[target].id)
+        copied.poll = .Some(aiogram.types.Ref.new(state.as_poll()))
+    }
+    // A caption is for media: a text, sticker or poll copy takes none, whatever the request passed.
+    let captioned = has_any(to_value(copied), CAPTIONED_FIELDS)
+    let id = e.world.chats[target].allocate_message_id()
+    repost(e.world, target, mut copied, id, thread, protect_content, changes.media_group_id)
+    // A copy carries no trace of where it came from: that is the whole difference.
+    copied.forward_origin = .None
+    copied.reply_markup = changes.reply_markup.clone()
+    // The request's own reply wins over a topic's root.
+    changes.reply.put_on(mut copied)
+    if captioned && changes.caption is .Some(caption) {
+        copied.caption = caption.text.clone()
+        copied.caption_entities = caption.entities.clone()
+        copied.show_caption_above_media = caption.above
+    }
+    let _ = e.world.chats[target].add_message(move copied)
+    id
+}
+/// Copies one message. A new caption brings its own entities, an empty one removes the original's,
+/// and the original caption is kept when the request names none.
+priv fn handle_copy(mut e: Environment, call: aiogram.client.Request, m: aiogram.methods.CopyMessage) -> aiogram.types.MessageId fails { ApiRejection, WorldLookupError, aiogram.Error } {
+    let source = e.world.resolve_chat(m.from_chat_id)?
+    let target = e.world.resolve_chat(m.chat_id)?
+    let changes = CopyChanges {}
+    if m.caption is .Some(text) {
+        changes.caption = .Some(NewCaption {
+            text: if text.is_empty() { .None } else { .Some(text.clone()) },
+            entities: if text.is_empty() { .None } else { m.caption_entities.clone() },
+            above: match m.show_caption_above_media { .Value(above) => .Some(above), _ => .None },
+        })
+    }
+    if aiogram.types.peek(m.reply_markup) is .Some(markup) && markup is .InlineKeyboardMarkup(keyboard) { changes.reply_markup = .Some(aiogram.types.Ref.new(keyboard.clone())) }
+    // The chat and the thread before the message replied to, as the server checks them first.
+    let thread = landing(mut e, target, m.message_thread_id)?
+    changes.reply = reply_of(e.world, call, target, false)?
+    aiogram.types.MessageId { message_id: copy_one(mut e, source, target, m.message_id, thread, m.protect_content, changes)? }
+}
+/// Telegram skips what it can't copy rather than failing the whole batch.
+priv fn handle_copy_many(mut e: Environment, m: aiogram.methods.CopyMessages) -> Vec<aiogram.types.MessageId> fails { ApiRejection, WorldLookupError } {
+    let source = e.world.resolve_chat(m.from_chat_id)?
+    let target = e.world.resolve_chat(m.chat_id)?
+    let originals = [o.clone() for o in e.world.chats[source].batch(m.message_ids) if is_copyable(o)]
+    let thread = landing(mut e, target, m.message_thread_id)?
+    let albums = admit_batch(mut e, target, originals)?
+    let out: Vec<aiogram.types.MessageId> = []
+    for o in originals {
+        let changes = CopyChanges { caption: if m.remove_caption == .Some(true) { .Some(NewCaption {}) } else { .None }, media_group_id: album_of(albums, o) }
+        out.push(aiogram.types.MessageId { message_id: copy_one(mut e, source, target, o.message_id, thread, m.protect_content, changes)? })
+    }
+    move out
+}
+
+// -- deleting
+
+/// Whether the Bot API's limits let anyone delete a message: not one about the creation of a
+/// supergroup, a channel or a topic, none older than 48 hours, and no dice in a private chat within
+/// its first 24 hours.
+priv fn World.is_deletable(w: World, chat: u64, m: aiogram.types.Message) -> bool {
+    if m.supergroup_chat_created == .Some(true) || m.channel_chat_created == .Some(true) || m.forum_topic_created is .Some(_) { return false }
+    let age = age_of(w, m)
+    if age >= std.time.seconds(48 * 3600) { return false }
+    !(m.dice is .Some(_) && w.chats[chat].r#type == "private" && age <= std.time.seconds(24 * 3600))
+}
+priv fn Environment.may_delete(mut e: Environment, chat: u64, m: aiogram.types.Message) -> bool { e.world.is_deletable(chat, m) && e.bot_may_delete(chat, m) }
+
+priv fn handle_delete(mut e: Environment, m: aiogram.methods.DeleteMessage) -> bool fails { ApiRejection, WorldLookupError } {
+    let c = e.world.resolve_chat(m.chat_id)?
+    let .Some(i) = e.world.chats[c].message_at(m.message_id) else { fail rejections.MESSAGE_TO_DELETE_NOT_FOUND.reject() }
+    let message = e.world.chats[c].messages[i].clone()
+    if !e.may_delete(c, message) { fail rejections.MESSAGE_CANT_BE_DELETED.reject() }
+    e.world.chats[c].delete_message(m.message_id)?
+    true
+}
+/// Deletes the messages that exist and may be deleted. The Bot API skips the ones it can't find;
+/// skipping the protected ones too is the toolkit's reading.
+priv fn handle_delete_many(mut e: Environment, m: aiogram.methods.DeleteMessages) -> bool fails { ApiRejection, WorldLookupError } {
+    let c = e.world.resolve_chat(m.chat_id)?
+    for id in m.message_ids {
+        let .Some(i) = e.world.chats[c].message_at(id) else { continue }
+        let message = e.world.chats[c].messages[i].clone()
+        if e.may_delete(c, message) { e.world.chats[c].delete_message(id)? }
+    }
+    true
+}
+
+// -- pinning
+
+/// Where a service message goes and whose it is.
+pub struct ServicePlace {
+    /// The topic it is posted in.
+    pub thread_id: Option<i64> = .None,
+    /// Whoever took the action; `.None` is the bot.
+    pub sender: Option<aiogram.types.User> = .None,
+    /// The place in `business_connections` of the account it is posted on behalf of, which numbers
+    /// it too.
+    pub connection: Option<u64> = .None,
+}
+/// Posts a service message the way Telegram posts one for an administrative action, and returns it.
+///
+/// `fill` says what it is about: `world.service_message(chat) { m => m.new_chat_title = .Some("New") }?`.
+pub fn World.service_message(mut w: World, chat: u64, place: ServicePlace = ServicePlace {}, fill: (mut aiogram.types.Message) -> ()) -> aiogram.types.Message fails { WorldLookupError } {
+    let message = aiogram.types.Message { message_id: next_message_id(mut w, chat, place.connection), date: w.next_date(), chat: w.chats[chat].as_chat() }
+    posted_by(mut message, w.chats[chat], match place.sender { .Some(user) => user.clone(), .None => w.bot_user.as_user() })
+    fill(mut message)
+    if place.thread_id is .Some(_) {
+        message.message_thread_id = place.thread_id
+        message.is_topic_message = .Some(true)
+        // The caller checked the topic, so a gap here is the toolkit's.
+        let topic = w.chats[chat].topics[w.chats[chat].topic_at(place.thread_id)?].clone()
+        if w.chats[chat].root_reply(topic, message.reply_to_message is .Some(_)) is .Some(root) { message.reply_to_message = .Some(aiogram.types.Ref.new(root.clone())) }
+    }
+    let _ = w.chats[chat].add_message(message.clone())
+    move message
+}
+
+/// Pins a message and posts the service message about it, which carries the pinned message without
+/// its own `reply_to_message`. A message already pinned isn't announced again.
+priv fn handle_pin(mut w: World, m: aiogram.methods.PinChatMessage) -> bool fails { ApiRejection, WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    let .Some(i) = w.chats[c].message_at(m.message_id) else { fail rejections.MESSAGE_TO_PIN_NOT_FOUND.reject() }
+    let connection: Option<u64> = match m.business_connection_id { .Some(id) => .Some(w.business_connection_at(id)?), .None => .None }
+    if w.chats[c].pinned_message_ids.contains(m.message_id) { return true }
+    let pinned = w.chats[c].messages[i].clone()
+    w.chats[c].pinned_message_ids.push(m.message_id)
+    let thread_id: Option<i64> = if pinned.is_topic_message == .Some(true) { pinned.message_thread_id } else { .None }
+    pinned.reply_to_message = .None
+    // Pinned on behalf of the business account, which announces it.
+    let account = aiogram.types.Message { message_id: 0, date: w.next_date(), chat: w.chats[c].as_chat() }
+    if connection is .Some(k) { on_behalf_of(w, k, mut account)? }
+    w.service_message(c, thread_id: thread_id, connection: connection) { about =>
+        about.pinned_message = .Some(aiogram.types.Ref.new(aiogram.types.MaybeInaccessibleMessageUnion.Message(pinned.clone())))
+        if account.from_user is .Some(_) {
+            about.from_user = account.from_user.clone()
+            about.business_connection_id = account.business_connection_id.clone()
+        }
+    }?
+    true
+}
+/// Unpins a message, or without an id the most recent pin by date. Messages of the same second are
+/// told apart by id.
+priv fn handle_unpin(mut w: World, m: aiogram.methods.UnpinChatMessage) -> bool fails { WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    let newest: Option<(aiogram.types.DateTime, i64)> = .None
+    for id in w.chats[c].pinned_message_ids {
+        let .Some(pinned) = w.chats[c].find_message(id) else { continue }
+        let newer = match newest { .Some((date, last)) => pinned.date > date || (pinned.date == date && id > last), .None => true }
+        if newer { newest = .Some((pinned.date, id)) }
+    }
+    if m.message_id is .Some(id) { let _ = w.chats[c].unpin(id) } else if newest is .Some((_, id)) { let _ = w.chats[c].unpin(id) }
+    true
+}
+priv fn handle_unpin_all(mut w: World, m: aiogram.methods.UnpinAllChatMessages) -> bool fails { WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    w.chats[c].pinned_message_ids.clear()
+    true
+}
+
+/// There is nothing to change, but an unknown chat is still a mistake worth catching.
+priv fn handle_send_chat_action(w: World, m: aiogram.methods.SendChatAction) -> bool fails { WorldLookupError } {
+    let _ = w.resolve_chat(m.chat_id)?
+    true
+}
+priv fn handle_get_user_personal_chat_messages(w: World, m: aiogram.methods.GetUserPersonalChatMessages) -> Vec<aiogram.types.Message> fails { ApiRejection } {
+    let .Some(c) = w.find_chat(m.user_id) else { fail rejections.NO_PERSONAL_CHAT.reject() }
+    // `messages[-limit:]`.
+    let count = w.chats[c].messages.len().to_i64()
+    let from = if m.limit > 0 { std.num.max(count - m.limit, 0) } else { std.num.min(-m.limit, count) }
+    w.chats[c].messages.view_of()[from.to_u64()..].to_vec()
+}

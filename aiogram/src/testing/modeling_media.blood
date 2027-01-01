@@ -1,0 +1,314 @@
+/// What a message stores of the content a request sent, and the edits of messages.
+namespace aiogram.testing
+
+// -- content
+
+/// The content a caption sits on.
+pub const CAPTIONED_FIELDS: [str; 8] = ["photo", "audio", "document", "video", "animation", "voice", "paid_media", "live_photo"]
+/// The content `editMessageMedia` can put on a message.
+pub const EDITABLE_MEDIA_FIELDS: [str; 6] = ["animation", "audio", "document", "live_photo", "photo", "video"]
+
+/// The `Message` field an input media fills: its `type`.
+priv fn media_field(item: std.json.Value) -> str { match item.get_view("type") { .Some(kind) => kind.as_str() ?? "", .None => "" } }
+
+/// How a request asks its media to be shown, as the message stores it: a request spells the spoiler
+/// `has_spoiler`, a message `has_media_spoiler`.
+priv fn media_flags(source: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if source.get_view("show_caption_above_media") is .Some(v) { out.push(("show_caption_above_media", v.to_owned())) }
+    if source.get_view("has_spoiler") is .Some(v) { out.push(("has_media_spoiler", v.to_owned())) }
+    move out
+}
+
+/// What a message stores in `field` for the content `request`, a method's fields or an input media,
+/// carries.
+///
+/// Rich content and checklists convert from what the request stated. Anything else is synthesized
+/// with the request's own values carried over, a dice folded into its emoji's range, and a file given
+/// the id the request passed or a fresh one. `uploaded` is what the request passed as the content,
+/// and `call` holds the files uploaded with it.
+priv fn stored_content(mut w: World, call: aiogram.client.Request, request: std.json.Value, field: str, uploaded: std.json.Value) -> std.json.Value fails { SynthesisError } {
+    if field == "checklist" { return stored_checklist(uploaded) }
+    if field == "rich_message" { return w.synthesize_with({ ctx => try materialize_rich_message(uploaded, call, mut ctx) })? }
+    let content = w.synthesize_with({ ctx => try nonempty_field("Message", field, mut ctx) })?
+    let pairs = carried(request, field, content)
+    match field {
+        "dice" => {
+            let faces = match pair_value(pairs, "emoji").as_str() ?? "" { "🏀" | "⚽" => 5, "🎰" => 64, _ => 6 }
+            set_pair(mut pairs, "value", std.json.Value.from_i64(((pair_value(pairs, "value").as_i64() ?? 1) - 1) % faces + 1))
+            return object_of(pairs)
+        },
+        // The request states the venue's place as flat coordinates.
+        "venue" => {
+            set_pair(mut pairs, "location", kept_fields("Location", request))
+            return object_of(pairs)
+        },
+        // The total is what the request's prices add up to.
+        "invoice" => {
+            let total: i64 = 0
+            if request.get_view("prices") is .Some(prices) {
+                for i in 0..prices.len() { if prices.at_view(i) is .Some(price) && price.get_view("amount") is .Some(amount) { total += amount.as_i64() ?? 0 } }
+            }
+            set_pair(mut pairs, "total_amount", std.json.Value.from_i64(total))
+            return object_of(pairs)
+        },
+        _ => {},
+    }
+    if content.is_object() { content = object_of(pairs) }
+    match uploaded.as_str() {
+        .Some(media) => w.synthesize_with({ ctx => .Ok(with_passed_file(content, media, call, mut ctx)) })?,
+        .None => move content,
+    }
+}
+/// The fields of a synthesized object with the values the request itself carried: `sendLocation`
+/// must store its own latitude. Fields are matched by name, and only flags, numbers and texts of the
+/// field's type are taken: `sendVideo.cover` is a file, `Video.cover` a list of sizes.
+priv fn carried(request: std.json.Value, field: str, content: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let pairs = pairs_of(content)
+    let kind: Option<TypeEntry> = match type_named("Message") { .Some(message) => match message.field(field) { .Some(f) => type_named(without_none(f.ty)), .None => .None }, .None => .None }
+    let .Some(t) = kind else { return move pairs }
+    if !content.is_object() { return move pairs }
+    for i in t.first..t.first + t.count {
+        let .Some(v) = request.get_view(SCHEMA_FIELDS[i].name) else { continue }
+        let fits = match without_none(SCHEMA_FIELDS[i].ty) { "b" => v.is_bool(), "i" | "f" => v.is_number(), "s" => v.is_str(), _ => false }
+        if fits { set_pair(mut pairs, SCHEMA_FIELDS[i].wire, v.to_owned()) }
+    }
+    move pairs
+}
+/// The fields of `source` that the type `type_name` has too.
+priv fn kept_fields(type_name: str, source: std.json.Value) -> std.json.Value {
+    let known = match type_named(type_name) { .Some(t) => t.names(), .None => [] }
+    object_of([p.clone() for p in pairs_of(source) if known.contains(p.0)])
+}
+/// The checklist a message stores for one a request stated.
+priv fn stored_checklist(checklist: std.json.Value) -> std.json.Value {
+    let pairs = pairs_of(kept_fields("Checklist", checklist))
+    let tasks: Vec<std.json.Value> = []
+    if checklist.get_view("tasks") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(task) { tasks.push(kept_fields("ChecklistTask", task)) } } }
+    set_pair(mut pairs, "tasks", list_of(move tasks))
+    object_of(pairs)
+}
+
+/// The downloadable file an id names. The path is the id itself, which is how a download finds the
+/// content again. An id with no content doesn't fail here: a bot often asks for the size only.
+priv fn handle_get_file(mut w: World, m: aiogram.methods.GetFile) -> std.json.Value fails { SynthesisError } {
+    let file = pairs_of(w.synthesize_with({ ctx => try synthesize("File", mut ctx, "file") })?)
+    name_file(mut file, m.file_id)
+    if w.files.contents.get_view(m.file_id) is .Some(content) { set_pair(mut file, "file_size", std.json.Value.from_u64(content.len())) }
+    object_of(file)
+}
+priv fn name_file(mut file: Vec<(str, std.json.Value)>, file_id: str) {
+    set_pair(mut file, "file_id", .Str(file_id.clone()))
+    // The same file as the one the id names everywhere else.
+    set_pair(mut file, "file_unique_id", .Str(unique_file_id(file_id)))
+    set_pair(mut file, "file_path", .Str(file_id.clone()))
+}
+priv fn handle_create_invoice_link(mut w: World) -> str { "https://t.me/invoice/${w.next_query_id()}" }
+
+// -- what an edit is allowed to touch
+
+/// The chat and the place of the stored message an edit targets, or a refusal.
+///
+/// A forward shows the original's content in another place, so no edit method changes it; `forwarded`
+/// is the refusal's text.
+priv fn edit_target(w: World, call: aiogram.client.Request, forwarded: rejections.Rejection = rejections.MESSAGE_CANT_BE_EDITED) -> (u64, u64) fails { ApiRejection, WorldLookupError } {
+    if call.field("inline_message_id") is .Some(_) { fail WorldLookupError { message: "inline messages are not modeled by the test environment" } }
+    let c = chat_of(w, call)?
+    let found: Option<u64> = match call_field(call, "message_id").as_i64() { .Some(id) => w.chats[c].message_at(id), .None => .None }
+    let .Some(i) = found else { fail rejections.MESSAGE_TO_EDIT_NOT_FOUND.reject() }
+    // A business message is edited through its connection, and only a business message is: the bot's
+    // own chat and the business chat are different places to Telegram.
+    if call_field(call, "business_connection_id").as_str() != w.chats[c].messages[i].business_connection_id { fail rejections.MESSAGE_TO_EDIT_NOT_FOUND.reject() }
+    check_editable_by_bot(w, c, w.chats[c].messages[i])?
+    if w.chats[c].messages[i].forward_origin is .Some(_) { fail forwarded.reject() }
+    check_business_edit_window(w, w.chats[c].messages[i])?
+    (c, i)
+}
+/// Outside business chats and channels a bot edits only what it sent itself. In a business chat it
+/// edits the business account's messages, its own on the account's behalf included, but not the
+/// customer's.
+priv fn check_editable_by_bot(w: World, c: u64, m: aiogram.types.Message) fails { ApiRejection } {
+    if w.chats[c].r#type == "channel" { return }
+    let sender: Option<i64> = match aiogram.types.peek(m.from_user) { .Some(user) => .Some(user.id), .None => .None }
+    let own = match m.business_connection_id {
+        .Some(id) => {
+            let owner: Option<i64> = match (try w.business_connection_at(id)) { .Ok(k) => .Some(w.business_connections[k].user_id), .Err(_) => .None }
+            owner is .None || m.sender_business_bot is .Some(_) || sender == owner
+        },
+        .None => sender == .Some(w.bot_user.id),
+    }
+    if !own { fail rejections.MESSAGE_CANT_BE_EDITED.reject() }
+}
+/// A business message the bot didn't send, and that has no inline keyboard, can be edited for 48
+/// hours.
+priv fn check_business_edit_window(w: World, m: aiogram.types.Message) fails { ApiRejection } {
+    if m.business_connection_id is .Some(_) && m.sender_business_bot is .None && m.reply_markup is .None && age_of(w, m) > std.time.seconds(48 * 3600) {
+        fail rejections.MESSAGE_CANT_BE_EDITED.reject()
+    }
+}
+/// Refuses to edit `kind` on a message with none of `fields`.
+priv fn require_content(m: aiogram.types.Message, fields: [str], kind: str) fails { ApiRejection } {
+    if !has_any(to_value(m), fields) { fail rejections.NO_CONTENT_TO_EDIT.with([("kind", kind.clone())]) }
+}
+
+// -- edits
+
+/// What `editMessageText` edits.
+priv const TEXT_FIELDS: [str; 3] = ["text", "rich_message", "game"]
+/// What `editMessageMedia` replaces.
+priv const MEDIA_EDIT_SOURCES: [str; 8] = ["animation", "audio", "document", "live_photo", "photo", "video", "text", "rich_message"]
+
+/// Every edit dates the message's last edit.
+priv fn edit_stamp(w: World) -> (str, std.json.Value) { ("edit_date", std.json.Value.from_i64(whole_second(w))) }
+
+/// Stores the message at `at`, its chat and its place, with `changes`, and returns it.
+priv fn edited(mut w: World, at: (u64, u64), move changes: Vec<(str, std.json.Value)>) -> aiogram.types.Message fails { aiogram.Error } {
+    changes.push(edit_stamp(w))
+    let message = with_fields(w.chats[at.0].messages[at.1], changes)?
+    w.chats[at.0].messages[at.1] = message.clone()
+    move message
+}
+/// The fields of the call under their own names, cleared when the call leaves them out.
+priv fn taken(call: aiogram.client.Request, names: [str]) -> Vec<(str, std.json.Value)> { [(name.clone(), call_field(call, name)) for name in names] }
+
+/// Replaces a message's content. Text and rich content are alternatives, so setting one clears the
+/// other, and the keyboard is what the request passes, or none.
+priv fn text_changes(mut w: World, call: aiogram.client.Request) -> Vec<(str, std.json.Value)> fails { SynthesisError } {
+    let changes = taken(call, ["text", "entities", "rich_message", "reply_markup"])
+    if call.field("rich_message") is .Some(given) {
+        let rich = given.to_owned()
+        set_pair(mut changes, "rich_message", stored_content(mut w, call, .Null, "rich_message", rich)?)
+    }
+    move changes
+}
+priv fn caption_changes(call: aiogram.client.Request) -> Vec<(str, std.json.Value)> { taken(call, ["caption", "caption_entities", "show_caption_above_media", "reply_markup"]) }
+/// A message carries one kind of content, so the new media takes the place of whatever it held, and
+/// brings its own presentation, or none.
+priv fn media_changes(mut w: World, call: aiogram.client.Request) -> Vec<(str, std.json.Value)> fails { SynthesisError } {
+    let media = call_field(call, "media")
+    let own = pairs_of(media)
+    let field = media_field(media)
+    let changes: Vec<(str, std.json.Value)> = [(name.clone(), std.json.Value.Null) for name in MEDIA_EDIT_SOURCES if name != field]
+    changes.push((field.clone(), stored_content(mut w, call, media, field, pair_value(own, "media"))?))
+    for name in ["entities", "caption", "caption_entities", "show_caption_above_media", "has_media_spoiler"] {
+        let value: std.json.Value = if name == "entities" { .Null } else { pair_value(own, if name == "has_media_spoiler" { "has_spoiler" } else { name }) }
+        changes.push((name.clone(), move value))
+    }
+    if call.field("reply_markup") is .Some(markup) { changes.push(("reply_markup", markup.to_owned())) }
+    move changes
+}
+/// Refuses an `editMessageMedia` the Bot API doesn't allow: it edits media messages and replaces text
+/// or rich messages, and an album item stays in its album's kind.
+priv fn check_media_edit(m: aiogram.types.Message, call: aiogram.client.Request) fails { ApiRejection } {
+    require_content(m, MEDIA_EDIT_SOURCES, "media")?
+    if m.media_group_id is .None { return }
+    let allowed: Vec<str> = if m.audio is .Some(_) { ["audio"] } else if m.document is .Some(_) { ["document"] } else { ["live_photo", "photo", "video"] }
+    if !allowed.contains(media_field(call_field(call, "media"))) { fail rejections.ALBUM_ITEM_EDIT.with([("kinds", std.text.join(allowed, ", "))]) }
+}
+
+priv fn handle_edit_text(mut e: Environment, call: aiogram.client.Request) -> aiogram.types.Message fails { ApiRejection, WorldLookupError, SynthesisError, aiogram.Error } {
+    let at = edit_target(e.world, call)?
+    // The message is found first; its new text is TDLib's to check.
+    refuse_blank_text(call)?
+    require_content(e.world.chats[at.0].messages[at.1], TEXT_FIELDS, "text")?
+    edited(mut e.world, at, text_changes(mut e.world, call)?)?
+}
+priv fn handle_edit_caption(mut e: Environment, call: aiogram.client.Request) -> aiogram.types.Message fails { ApiRejection, WorldLookupError, aiogram.Error } {
+    let at = edit_target(e.world, call)?
+    require_content(e.world.chats[at.0].messages[at.1], CAPTIONED_FIELDS, "caption")?
+    edited(mut e.world, at, caption_changes(call))?
+}
+priv fn handle_edit_reply_markup(mut e: Environment, call: aiogram.client.Request) -> aiogram.types.Message fails { ApiRejection, WorldLookupError, aiogram.Error } {
+    let at = edit_target(e.world, call)?
+    edited(mut e.world, at, taken(call, ["reply_markup"]))?
+}
+priv fn handle_edit_media(mut e: Environment, call: aiogram.client.Request) -> aiogram.types.Message fails { ApiRejection, WorldLookupError, SynthesisError, aiogram.Error } {
+    let at = edit_target(e.world, call)?
+    check_media_edit(e.world.chats[at.0].messages[at.1], call)?
+    edited(mut e.world, at, media_changes(mut e.world, call)?)?
+}
+priv fn handle_edit_checklist(mut e: Environment, call: aiogram.client.Request) -> aiogram.types.Message fails { ApiRejection, WorldLookupError, aiogram.Error } {
+    let at = edit_target(e.world, call)?
+    require_content(e.world.chats[at.0].messages[at.1], ["checklist"], "checklist")?
+    let changes = taken(call, ["reply_markup"])
+    changes.push(("checklist", stored_checklist(call_field(call, "checklist"))))
+    edited(mut e.world, at, move changes)?
+}
+
+// -- live locations
+
+/// The live period of a location that can be updated forever.
+pub const LIVE_FOREVER: i64 = 0x7FFFFFFF
+
+/// The period of a location that is still live, or a refusal: one can be edited or stopped until its
+/// period ends or it is stopped, and a static location never was live.
+priv fn live_period_of(w: World, m: aiogram.types.Message) -> i64 fails { ApiRejection } {
+    let period: Option<i64> = match aiogram.types.peek(m.location) { .Some(place) => place.live_period, .None => .None }
+    let .Some(current) = period else { fail rejections.MESSAGE_CANT_BE_EDITED.reject() }
+    if current != LIVE_FOREVER && age_of(w, m) >= std.time.seconds(current) { fail rejections.MESSAGE_CANT_BE_EDITED.reject() }
+    current
+}
+priv fn handle_edit_live_location(mut e: Environment, call: aiogram.client.Request, m: aiogram.methods.EditMessageLiveLocation) -> aiogram.types.Message fails { ApiRejection, WorldLookupError, aiogram.Error } {
+    let at = edit_target(e.world, call)?
+    let stored = e.world.chats[at.0].messages[at.1].clone()
+    let current = live_period_of(e.world, stored)?
+    // Omitting the period leaves the existing one running, it doesn't end it.
+    let live_period = m.live_period ?? current
+    if m.live_period is .Some(asked) && asked != LIVE_FOREVER {
+        if current != LIVE_FOREVER && asked > current + 86_400 { fail rejections.LIVE_PERIOD_EXTENDED_TOO_FAR.reject() }
+        let left = std.time.between(e.world.now, moment(aiogram.types.DateTime { unix: stored.date.unix + asked }))
+        if left > std.time.seconds(90 * 86_400) { fail rejections.LIVE_PERIOD_ENDS_TOO_LATE.reject() }
+    }
+    let place = pairs_of(kept_fields("Location", call_object(call)))
+    set_pair(mut place, "live_period", std.json.Value.from_i64(live_period))
+    let changes = taken(call, ["reply_markup"])
+    changes.push(("location", object_of(place)))
+    edited(mut e.world, at, move changes)?
+}
+/// Clears the live period, so a later `editMessageLiveLocation` is refused.
+priv fn handle_stop_live_location(mut e: Environment, call: aiogram.client.Request) -> aiogram.types.Message fails { ApiRejection, WorldLookupError, aiogram.Error } {
+    let at = edit_target(e.world, call)?
+    let stored = e.world.chats[at.0].messages[at.1].clone()
+    let _ = live_period_of(e.world, stored)?
+    let changes = taken(call, ["reply_markup"])
+    if aiogram.types.peek(stored.location) is .Some(place) { changes.push(("location", to_value(aiogram.types.Location { live_period: .None, ..place.to_owned() }))) }
+    edited(mut e.world, at, move changes)?
+}
+
+// -- ephemeral messages
+//
+// An ephemeral message is addressed by chat, receiver and ephemeral id, so these act on the chat's
+// store of the bot's ephemeral messages, never on its shared history.
+
+priv fn handle_edit_ephemeral(mut w: World, call: aiogram.client.Request) -> bool fails { ApiRejection, WorldLookupError, SynthesisError, aiogram.Error } {
+    let c = chat_of(w, call)?
+    let receiver_id = call_field(call, "receiver_user_id").as_i64() ?? 0
+    let ephemeral_id = call_field(call, "ephemeral_message_id").as_i64() ?? 0
+    // Checked before the new content is built, so a refused edit uses up no file number.
+    let .Some(stored) = w.chats[c].find_ephemeral_message(receiver_id, ephemeral_id) else { fail rejections.MESSAGE_TO_EDIT_NOT_FOUND.reject() }
+    let changes = match call.method {
+        "editEphemeralMessageText" => {
+            refuse_blank_text(call)?
+            require_content(stored, TEXT_FIELDS, "text")?
+            text_changes(mut w, call)?
+        },
+        "editEphemeralMessageCaption" => {
+            require_content(stored, CAPTIONED_FIELDS, "caption")?
+            caption_changes(call)
+        },
+        "editEphemeralMessageMedia" => {
+            check_media_edit(stored, call)?
+            media_changes(mut w, call)?
+        },
+        _ => taken(call, ["reply_markup"]),
+    }
+    changes.push(edit_stamp(w))
+    let message = with_fields(stored, changes)?
+    let _ = w.chats[c].update_ephemeral_message(receiver_id, ephemeral_id) { m => m = message.clone() }?
+    true
+}
+priv fn handle_delete_ephemeral(mut w: World, m: aiogram.methods.DeleteEphemeralMessage) -> bool fails { ApiRejection, WorldLookupError } {
+    let c = w.resolve_chat(m.chat_id)?
+    w.chats[c].delete_ephemeral_message(m.receiver_user_id, m.ephemeral_message_id)?
+    true
+}

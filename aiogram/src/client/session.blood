@@ -13,6 +13,9 @@ pub struct Request {
     /// Fields in declaration order, without the empty ones.
     pub fields: Vec<(str, std.json.Value)> = [],
     pub files: Vec<aiogram.types.Attachment> = [],
+    /// Names of the fields given as an empty text. They aren't sent, as in Python; the test toolkit
+    /// reads them, because its Python original sees the call before it is encoded.
+    pub empty: Vec<str> = [],
 }
 
 /// The field as it is sent in a form: text as it is, anything else as JSON.

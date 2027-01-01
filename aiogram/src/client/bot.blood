@@ -50,7 +50,8 @@ pub fn Bot.build_request<M: methods.TelegramMethod + std.Json>(bot: Bot, move me
     let ready = methods.TelegramMethod.prepared<M>(move method, mut p)
     let text = std.json.encode(ready)
     let value = std.json.Value.parse(text) catch { e => fail .Decode { message: "Failed to encode object", original: "$e", data: move text } }
-    client.Request { method: move name, fields: client.request_fields(move value), files: move p.files }
+    let empty = client.empty_fields(value)
+    client.Request { method: move name, fields: client.request_fields(move value), files: move p.files, empty: move empty }
 }
 
 /// Cached alias for `getMe`; the cache is filled by [[Bot.connected]].

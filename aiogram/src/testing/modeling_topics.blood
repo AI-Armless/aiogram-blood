@@ -1,0 +1,132 @@
+/// Forum topics, the General one included.
+namespace aiogram.testing
+
+/// Refuses a chat that is no forum. A supergroup whose owner turned topics off keeps them, so its
+/// state decides and not whether it has any. A private chat is refused in TDLib's words, unless the
+/// method is one a bot may use on the topics of its `private` chats: every private chat takes topics
+/// here, as the bot's topic mode isn't modeled.
+priv fn require_forum(w: World, c: u64, private: bool = false) fails { ApiRejection } {
+    if w.chats[c].r#type == "private" {
+        if !private { fail rejections.NOT_A_SUPERGROUP_FORUM.reject() }
+        return
+    }
+    if !w.chats[c].is_forum { fail rejections.NOT_A_FORUM.reject() }
+}
+priv fn World.forum_chat(w: World, chat_id: aiogram.types.ChatIdUnion, private: bool = false) -> u64 fails { ApiRejection, WorldLookupError } {
+    let c = w.resolve_chat(chat_id)?
+    require_forum(w, c, private)?
+    c
+}
+/// The places of the chat and the topic a forum method names.
+priv fn World.topic_of(w: World, chat_id: aiogram.types.ChatIdUnion, message_thread_id: i64, private: bool = false) -> (u64, u64) fails { ApiRejection, WorldLookupError } {
+    let c = w.forum_chat(chat_id, private)?
+    (c, w.chats[c].topic_for_call(.Some(message_thread_id))?)
+}
+
+priv fn handle_create_forum_topic(mut w: World, m: aiogram.methods.CreateForumTopic) -> aiogram.types.ForumTopic fails { ApiRejection, WorldLookupError } {
+    let c = w.forum_chat(m.chat_id, true)?
+    let color = match m.icon_color { .Some(n) if n != 0 => n, _ => DEFAULT_TOPIC_ICON_COLOR }
+    let date = w.next_date()
+    let t = w.chats[c].create_topic(m.name, date, icon_color: color, icon_custom_emoji_id: m.icon_custom_emoji_id.clone(), from_user: .Some(w.bot_user.as_user()), creator_id: .Some(w.bot_user.id))
+    w.chats[c].topics[t].as_forum_topic()?
+}
+/// An empty name keeps the current one, and an empty emoji id removes the icon.
+priv fn handle_edit_forum_topic(mut w: World, m: aiogram.methods.EditForumTopic) -> bool fails { ApiRejection, WorldLookupError } {
+    let (c, t) = w.topic_of(m.chat_id, m.message_thread_id, true)?
+    let name: Option<str> = match m.name { .Some(given) if given.len() > 0 => .Some(given.clone()), _ => .None }
+    if name is .Some(new) { w.chats[c].topics[t].name = new.clone() }
+    if m.icon_custom_emoji_id is .Some(icon) { w.chats[c].topics[t].icon_custom_emoji_id = if icon.is_empty() { .None } else { .Some(icon.clone()) } }
+    let thread_id = w.chats[c].topics[t].message_thread_id
+    w.service_message(c, thread_id: thread_id) { about =>
+        about.forum_topic_edited = .Some(aiogram.types.Ref.new(aiogram.types.ForumTopicEdited { name: name.clone(), icon_custom_emoji_id: m.icon_custom_emoji_id.clone() }))
+    }?
+    true
+}
+
+/// Closes the topic at `topic`, the General one included, and posts the service message that says
+/// so, from the user `by` or the bot.
+pub fn World.close_topic(mut w: World, chat: u64, topic: u64, by: Option<aiogram.types.User> = .None) -> aiogram.types.Message fails { WorldLookupError } {
+    w.chats[chat].topics[topic].is_closed = true
+    let thread_id = w.chats[chat].topics[topic].message_thread_id
+    w.service_message(chat, thread_id: thread_id, sender: by.clone()) { about => about.forum_topic_closed = .Some(aiogram.types.Ref.new(aiogram.types.ForumTopicClosed {})) }?
+}
+/// Reopens the topic at `topic` and posts the service message that says so. Reopening the General
+/// topic unhides it too, and one message says both.
+pub fn World.reopen_topic(mut w: World, chat: u64, topic: u64, by: Option<aiogram.types.User> = .None) -> aiogram.types.Message fails { WorldLookupError } {
+    w.chats[chat].topics[topic].is_closed = false
+    if w.chats[chat].topics[topic].is_general() { w.chats[chat].topics[topic].is_hidden = false }
+    let thread_id = w.chats[chat].topics[topic].message_thread_id
+    w.service_message(chat, thread_id: thread_id, sender: by.clone()) { about => about.forum_topic_reopened = .Some(aiogram.types.Ref.new(aiogram.types.ForumTopicReopened {})) }?
+}
+/// Deletes the topic at `topic` with every message in it. Telegram posts no service message for it.
+/// The thread id is remembered as deleted. The General topic only loses its messages.
+pub fn World.delete_topic(mut w: World, chat: u64, topic: u64) fails { ApiRejection } {
+    let thread_id = w.chats[chat].topics[topic].message_thread_id
+    for m in w.chats[chat].messages_in(.Topic(thread_id)) { w.chats[chat].delete_message(m.message_id)? }
+    if thread_id is .Some(id) {
+        drop_at(mut w.chats[chat].topics, topic)
+        let _ = w.chats[chat].deleted_topic_ids.insert(id)
+    }
+}
+/// Hides the General topic, which closes it, and posts the service message.
+pub fn World.hide_general(mut w: World, chat: u64, by: Option<aiogram.types.User> = .None) -> aiogram.types.Message fails { WorldLookupError } {
+    w.chats[chat].topics[0].is_hidden = true
+    w.chats[chat].topics[0].is_closed = true
+    w.service_message(chat, sender: by.clone()) { about => about.general_forum_topic_hidden = .Some(aiogram.types.Ref.new(aiogram.types.GeneralForumTopicHidden {})) }?
+}
+/// Unhides the General topic, which stays closed, and posts the service message.
+pub fn World.unhide_general(mut w: World, chat: u64, by: Option<aiogram.types.User> = .None) -> aiogram.types.Message fails { WorldLookupError } {
+    w.chats[chat].topics[0].is_hidden = false
+    w.service_message(chat, sender: by.clone()) { about => about.general_forum_topic_unhidden = .Some(aiogram.types.Ref.new(aiogram.types.GeneralForumTopicUnhidden {})) }?
+}
+
+priv fn handle_close_forum_topic(mut w: World, m: aiogram.methods.CloseForumTopic) -> bool fails { ApiRejection, WorldLookupError } {
+    let (c, t) = w.topic_of(m.chat_id, m.message_thread_id)?
+    let _ = w.close_topic(c, t)?
+    true
+}
+priv fn handle_reopen_forum_topic(mut w: World, m: aiogram.methods.ReopenForumTopic) -> bool fails { ApiRejection, WorldLookupError } {
+    let (c, t) = w.topic_of(m.chat_id, m.message_thread_id)?
+    let _ = w.reopen_topic(c, t)?
+    true
+}
+priv fn handle_delete_forum_topic(mut w: World, m: aiogram.methods.DeleteForumTopic) -> bool fails { ApiRejection, WorldLookupError } {
+    let (c, t) = w.topic_of(m.chat_id, m.message_thread_id, true)?
+    w.delete_topic(c, t)?
+    true
+}
+priv fn handle_unpin_all_forum_topic_messages(mut w: World, m: aiogram.methods.UnpinAllForumTopicMessages) -> bool fails { ApiRejection, WorldLookupError } {
+    let (c, _) = w.topic_of(m.chat_id, m.message_thread_id, true)?
+    w.chats[c].unpin_topic(.Some(m.message_thread_id))
+    true
+}
+/// Takes away the pins of every message of one topic.
+priv fn ChatState.unpin_topic(mut c: ChatState, thread_id: Option<i64>) {
+    let here = [m.message_id for m in c.messages if m.message_thread_id == thread_id]
+    c.pinned_message_ids = [id for id in c.pinned_message_ids if !here.contains(id)]
+}
+// Allowed in a private chat as well: neither the server nor TDLib checks the type.
+priv fn handle_edit_general_forum_topic(mut w: World, m: aiogram.methods.EditGeneralForumTopic) -> bool fails { ApiRejection, WorldLookupError } {
+    w.chats[w.forum_chat(m.chat_id, true)?].topics[0].name = m.name.clone()
+    true
+}
+priv fn handle_close_general_forum_topic(mut w: World, m: aiogram.methods.CloseGeneralForumTopic) -> bool fails { ApiRejection, WorldLookupError } {
+    let _ = w.close_topic(w.forum_chat(m.chat_id)?, 0)?
+    true
+}
+priv fn handle_reopen_general_forum_topic(mut w: World, m: aiogram.methods.ReopenGeneralForumTopic) -> bool fails { ApiRejection, WorldLookupError } {
+    let _ = w.reopen_topic(w.forum_chat(m.chat_id)?, 0)?
+    true
+}
+priv fn handle_hide_general_forum_topic(mut w: World, m: aiogram.methods.HideGeneralForumTopic) -> bool fails { ApiRejection, WorldLookupError } {
+    let _ = w.hide_general(w.forum_chat(m.chat_id)?)?
+    true
+}
+priv fn handle_unhide_general_forum_topic(mut w: World, m: aiogram.methods.UnhideGeneralForumTopic) -> bool fails { ApiRejection, WorldLookupError } {
+    let _ = w.unhide_general(w.forum_chat(m.chat_id)?)?
+    true
+}
+priv fn handle_unpin_all_general_forum_topic_messages(mut w: World, m: aiogram.methods.UnpinAllGeneralForumTopicMessages) -> bool fails { ApiRejection, WorldLookupError } {
+    w.chats[w.forum_chat(m.chat_id)?].unpin_topic(.None)
+    true
+}

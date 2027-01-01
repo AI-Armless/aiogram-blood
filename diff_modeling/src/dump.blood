@@ -1,0 +1,89 @@
+namespace diff_modeling
+
+/// Everything in a chat.
+@derive(std.Json)
+pub struct ChatDump {
+    pub chat: aiogram.types.Chat, pub members: Vec<aiogram.testing.MemberState>, pub messages: Vec<aiogram.types.Message>,
+    pub deleted: Vec<i64>, pub pinned: Vec<i64>, pub joins: Vec<i64>, pub reactions: Vec<(i64, Vec<(i64, Vec<aiogram.types.ReactionTypeUnion>)>)>,
+    pub last: i64, pub sent: Vec<(i64, Vec<aiogram.types.Message>)>, pub received: Vec<(i64, Vec<aiogram.types.Message>)>, pub last_ephemeral: i64,
+    pub permissions: Option<aiogram.types.ChatPermissions>, pub links: Vec<aiogram.testing.InviteLinkState>, pub is_forum: bool,
+    pub topics: Vec<aiogram.testing.TopicState>, pub deleted_topics: Vec<i64>, pub community: Option<i64>,
+    pub description: Option<str>, pub photo: Option<aiogram.types.ChatPhoto>, pub sticker_set: Option<str>,
+}
+/// A poll with everything the world knows about it.
+@derive(std.Json)
+pub struct PollDump {
+    pub id: str, pub question: str, pub options: Vec<str>, pub is_anonymous: bool, pub kind: str, pub multiple: bool, pub revoting: bool,
+    pub members_only: bool, pub correct: Option<Vec<i64>>, pub explanation: Option<str>, pub is_closed: bool, pub votes: Vec<(i64, Vec<i64>)>,
+    pub open_period: Option<i64>, pub close_date: Option<aiogram.types.DateTime>, pub chat_id: Option<i64>,
+}
+@derive(std.Json)
+pub struct ProfileDump {
+    pub commands: Vec<(str, Vec<aiogram.types.BotCommand>)>, pub names: Vec<(str, str)>, pub descriptions: Vec<(str, str)>, pub short: Vec<(str, str)>,
+    pub rights: Vec<(bool, aiogram.types.ChatAdministratorRights)>, pub buttons: Vec<(Option<i64>, aiogram.types.MenuButtonUnion)>,
+}
+@derive(std.Json)
+pub struct StarsDump { pub opening: i64, pub transactions: Vec<aiogram.testing.StarTransactionState>, pub charges: Vec<aiogram.testing.ChargeState> }
+@derive(std.Json)
+pub struct NumbersDump {
+    pub now: i64, pub last_update: i64, pub last_query: i64, pub last_file: i64, pub calls: u64, pub due: Vec<i64>,
+    pub pending: Vec<(str, str)>, pub issued: Vec<(str, i64)>, pub files: Vec<(str, str)>,
+}
+
+priv fn sorted(s: Set<i64>) -> Vec<i64> {
+    let out = s.items_view().to_vec()
+    out.sort()
+    move out
+}
+priv fn chat_dump(c: aiogram.testing.ChatState) -> ChatDump {
+    let reactions: Vec<(i64, Vec<(i64, Vec<aiogram.types.ReactionTypeUnion>)>)> = []
+    c.reactions.for_each { id, by_user => reactions.push((id, by_user.entries())) }
+    ChatDump {
+        chat: c.as_chat(), members: c.members.clone(), messages: c.messages.clone(), deleted: sorted(c.deleted_message_ids), pinned: c.pinned_message_ids.clone(),
+        joins: sorted(c.join_requests), reactions: move reactions, last: c.last_message_id, sent: c.sent_ephemeral.entries(), received: c.received_ephemeral.entries(),
+        last_ephemeral: c.last_ephemeral_message_id, permissions: c.permissions.clone(), links: c.invite_links.clone(), is_forum: c.is_forum, topics: c.topics.clone(),
+        deleted_topics: sorted(c.deleted_topic_ids), community: c.community_id, description: c.description.clone(), photo: c.photo.clone(), sticker_set: c.sticker_set_name.clone(),
+    }
+}
+priv fn poll_dump(p: aiogram.testing.PollState) -> PollDump {
+    PollDump {
+        id: p.id.clone(), question: p.question.clone(), options: p.options.clone(), is_anonymous: p.is_anonymous, kind: p.r#type.clone(), multiple: p.allows_multiple_answers,
+        revoting: p.allows_revoting, members_only: p.members_only, correct: p.correct_option_ids.clone(), explanation: p.explanation.clone(), is_closed: p.is_closed,
+        votes: p.votes.entries(), open_period: p.open_period, close_date: p.close_date, chat_id: p.chat_id,
+    }
+}
+
+/// The parts of the state whose JSON isn't what `seen` holds, which it holds afterwards.
+pub fn changed(mut seen: Map<str, str>) -> Map<str, std.json.Value> needs { aiogram.testing.Env } {
+    let out: Map<str, std.json.Value> = Map.new()
+    aiogram.testing.Env.with { e =>
+        let w = e.world.clone()
+        note("users", to_value(w.users), mut seen, mut out)
+        for c in w.chats { note("chat ${c.id}", to_value(chat_dump(c)), mut seen, mut out) }
+        note("connections", to_value(w.business_connections), mut seen, mut out)
+        note("communities", to_value(w.communities), mut seen, mut out)
+        note("profile", to_value(ProfileDump {
+            commands: w.profile.commands.entries(), names: w.profile.name.entries(), descriptions: w.profile.description.entries(), short: w.profile.short_description.entries(),
+            rights: w.profile.default_admin_rights.entries(), buttons: w.profile.menu_buttons.entries(),
+        }), mut seen, mut out)
+        note("polls", to_value([poll_dump(p) for p in w.polls]), mut seen, mut out)
+        note("stars", to_value(StarsDump { opening: w.stars.opening_balance, transactions: w.stars.transactions.clone(), charges: w.stars.charges.clone() }), mut seen, mut out)
+        note("gifts", to_value(w.owned_gifts), mut seen, mut out)
+        note("sets", to_value(w.sticker_sets), mut seen, mut out)
+        let numbers = NumbersDump {
+            now: w.now.ns, last_update: w.last_update_id, last_query: w.last_query_id, last_file: w.files.last_number, calls: e.calls.len(),
+            due: [d.moment.ns for d in e.due_events()], pending: [], issued: [], files: [],
+        }
+        w.pending_queries.for_each { id, kind => numbers.pending.push((id.clone(), "$kind")) }
+        w.query_issued.for_each { id, at => numbers.issued.push((id.clone(), at.ns)) }
+        w.files.contents.for_each { id, data => numbers.files.push((id.clone(), std.text.from_utf8_lossy(data))) }
+        note("numbers", to_value(numbers), mut seen, mut out)
+    }
+    move out
+}
+priv fn note(name: str, move value: std.json.Value, mut seen: Map<str, str>, mut out: Map<str, std.json.Value>) {
+    let text = std.json.encode(value)
+    if seen.get_view(name) is .Some(old) && old == text { return }
+    seen.insert(name.clone(), move text)
+    out.insert(name.clone(), move value)
+}
