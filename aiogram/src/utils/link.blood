@@ -1,0 +1,217 @@
+/// Links to Telegram and to the documentation of aiogram.
+namespace aiogram.utils.link
+
+pub const BASE_DOCS_URL: str = "https://docs.aiogram.dev/"
+pub const BRANCH: str = "dev-3.x"
+// Python has the double slash too; joining a page to it removes it.
+pub const BASE_PAGE_URL: str = "https://docs.aiogram.dev//en/dev-3.x/"
+
+/// What follows the path of a link: `create_telegram_link(["durov"], query: [("start", "x")])`.
+pub struct LinkOptions {
+    /// Parameters in this order; keys and values are escaped here.
+    pub query: Vec<(str, str)> = [],
+    /// Goes after `#` as it is.
+    pub fragment: str = "",
+}
+
+/// A page of the documentation: `docs_url(["test.html"], fragment: "test")`.
+pub fn docs_url(path: [str] = [], options: LinkOptions = LinkOptions {}) -> str { format_url(BASE_PAGE_URL, path, options) }
+
+/// `tg://link?query`.
+pub fn create_tg_link(link: str, options: LinkOptions = LinkOptions {}) -> str { format_url("tg://$link", [], options) }
+
+/// `https://t.me/path?query`.
+pub fn create_telegram_link(path: [str], options: LinkOptions = LinkOptions {}) -> str { format_url("https://t.me", path, options) }
+
+priv fn format_url(base: str, path: [str], options: LinkOptions) -> str {
+    let joined = ""
+    for i in 0..path.len() {
+        if i > 0 { joined.push("/") }
+        joined.push(path[i])
+    }
+    let url = urljoin(base, joined)
+    if options.query.len() > 0 { url.push("?${urlencode(options.query)}") }
+    if options.fragment.len() > 0 { url.push("#${options.fragment}") }
+    move url
+}
+
+/// Rights of the bot for [[create_channel_bot_link]].
+pub struct ChannelBotRights {
+    pub change_info: bool = false,
+    pub post_messages: bool = false,
+    pub edit_messages: bool = false,
+    pub delete_messages: bool = false,
+    pub restrict_members: bool = false,
+    pub invite_users: bool = false,
+    pub pin_messages: bool = false,
+    pub promote_members: bool = false,
+    pub manage_video_chats: bool = false,
+    pub anonymous: bool = false,
+    pub manage_chat: bool = false,
+    pub manage_topics: bool = false,
+    pub post_stories: bool = false,
+    pub edit_stories: bool = false,
+    pub delete_stories: bool = false,
+    pub manage_direct_messages: bool = false,
+    pub manage_tags: bool = false,
+    /// Deprecated: channel links have no start parameter. When given, the result is a group link
+    /// `?startgroup=<parameter>&admin=<rights>`.
+    pub parameter: Option<str> = .None,
+}
+
+/// A link that adds the bot to a channel as an administrator:
+/// `https://t.me/<username>?startchannel&admin=<rights>`.
+///
+/// Telegram requires at least one right for this; without any the result is the plain link
+/// `https://t.me/<username>`.
+///
+/// Source: https://core.telegram.org/api/links#group-channel-bot-links
+pub fn create_channel_bot_link(username: str, rights: ChannelBotRights = ChannelBotRights {}) -> str {
+    let r = rights
+    let all = [
+        ("change_info", r.change_info), ("post_messages", r.post_messages), ("edit_messages", r.edit_messages),
+        ("delete_messages", r.delete_messages), ("restrict_members", r.restrict_members), ("invite_users", r.invite_users),
+        ("pin_messages", r.pin_messages), ("manage_topics", r.manage_topics), ("promote_members", r.promote_members),
+        ("manage_video_chats", r.manage_video_chats), ("anonymous", r.anonymous), ("manage_chat", r.manage_chat),
+        ("post_stories", r.post_stories), ("edit_stories", r.edit_stories), ("delete_stories", r.delete_stories),
+        ("manage_direct_messages", r.manage_direct_messages), ("manage_tags", r.manage_tags),
+    ]
+    // The rights are joined with a literal "+", so they can't go through `urlencode`.
+    let admin = ""
+    for one in all {
+        if !one.1 { continue }
+        if admin.len() > 0 { admin.push("+") }
+        admin.push(one.0)
+    }
+    if r.parameter is .Some(p) {
+        let link = create_telegram_link([username.clone()], LinkOptions { query: [("startgroup", p.clone())] })
+        return if admin.len() > 0 { "$link&admin=$admin" } else { move link }
+    }
+    let plain = create_telegram_link([username.clone()])
+    if admin.len() > 0 { "$plain?startchannel&admin=$admin" } else { move plain }
+}
+
+/// `urllib.parse.urlencode`: a space becomes `+`, letters, digits and `_.-~` stay.
+pub fn urlencode(query: [(str, str)]) -> str {
+    let out = ""
+    for i in 0..query.len() {
+        if i > 0 { out.push("&") }
+        out.push("${quote_plus(query[i].0)}=${quote_plus(query[i].1)}")
+    }
+    move out
+}
+/// `urllib.parse.quote_plus`.
+pub fn quote_plus(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out.replace("%20", "+")
+}
+
+/// `urllib.parse.parse_qsl`: percent-decodes `name=value` pairs. Pairs without a value are left
+/// out. With `strict` the result is `.None` when a field has no `=` (Python raises `ValueError`).
+pub fn parse_qsl(query: str, strict: bool = false) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    if query.is_empty() { return .Some(move out) }
+    for field in query.split("&") {
+        if field.is_empty() && !strict { continue }
+        let eq = field.find("=") catch { NotFound { .. } => {
+            if strict { return .None }
+            continue
+        } }
+        if eq + 1 == field.len() { continue }
+        out.push((unquote_plus(field[..eq]), unquote_plus(field[eq + 1..])))
+    }
+    .Some(move out)
+}
+priv fn unquote_plus(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    move out
+}
+
+priv struct Split { scheme: str, netloc: str, path: str, params: str, query: str, fragment: str }
+
+priv const RELATIVE_SCHEMES: str = " ftp http gopher nntp imap wais file https shttp mms prospero rtsp rtsps rtspu sftp svn svn+ssh ws wss "
+
+/// `urllib.parse.urljoin` for a `base` with a host, which is all the links here need. Python
+/// refuses a reference with a malformed IPv6 host; here it is joined as it is.
+pub fn urljoin(base: str, reference: str) -> str {
+    if reference.is_empty() { return base.clone() }
+    let b = split_url(base, "")
+    let r = split_url(reference, b.scheme)
+    if r.scheme != b.scheme || !RELATIVE_SCHEMES.contains(" ${r.scheme} ") { return reference.clone() }
+    if r.netloc.len() > 0 { return unsplit(r) }
+    if r.path.is_empty() && r.params.is_empty() {
+        let query = if r.query.is_empty() { b.query.clone() } else { r.query.clone() }
+        return unsplit(Split { query: move query, fragment: r.fragment.clone(), ..b })
+    }
+    let segments: Vec<str> = []
+    let parts = r.path.split("/")
+    if r.path.starts_with("/") {
+        segments = move parts
+    } else {
+        let all = b.path.split("/")
+        // The last part of the base isn't a directory unless it is empty.
+        if all[all.len() - 1].len() > 0 { all.truncate(all.len() - 1) }
+        for p in parts { all.push(p.clone()) }
+        for i in 0..all.len() {
+            // Empty parts in the middle would only give redundant slashes.
+            if i == 0 || i + 1 == all.len() || all[i].len() > 0 { segments.push(all[i].clone()) }
+        }
+    }
+    let resolved: Vec<str> = []
+    for s in segments {
+        if s == ".." {
+            if resolved.len() > 0 { resolved.truncate(resolved.len() - 1) }
+        } else if s != "." { resolved.push(s.clone()) }
+    }
+    if segments[segments.len() - 1] is "." | ".." { resolved.push("") }
+    let path = std.text.join(resolved, "/")
+    if path.is_empty() { path = "/" }
+    unsplit(Split { scheme: r.scheme.clone(), netloc: b.netloc.clone(), path: move path, params: r.params.clone(), query: r.query.clone(), fragment: r.fragment.clone() })
+}
+
+priv fn split_url(url: str, default_scheme: str) -> Split {
+    let skip: u64 = 0
+    while skip < url.len() && url.byte(skip) <= ' ' { skip += 1 }
+    let rest = url[skip..].clone().replace("\t", "").replace("\r", "").replace("\n", "")
+    let scheme = default_scheme.clone()
+    let colon = rest.find(":") ?? 0
+    if colon > 0 && std.text.is_ascii_alpha(rest.byte(0)) {
+        let ok = true
+        for i in 0..colon { if !(std.text.is_ascii_alnum(rest.byte(i)) || rest.byte(i) is '+' | '-' | '.') { ok = false } }
+        if ok {
+            let name = rest[..colon].clone()
+            scheme = std.text.ascii_lower_str(name)
+            let after = rest[colon + 1..].clone()
+            rest = move after
+        }
+    }
+    let netloc = ""
+    if rest.starts_with("//") {
+        let end: u64 = 2
+        while end < rest.len() && !(rest.byte(end) is '/' | '?' | '#') { end += 1 }
+        netloc = rest[2..end].clone()
+        let after = rest[end..].clone()
+        rest = move after
+    }
+    let (before_hash, fragment) = cut(rest, "#")
+    let (path, query) = cut(before_hash, "?")
+    // Parameters belong to the last segment only.
+    let last = (path.rfind("/") ?? 0)
+    let semi = path.find_from(";", last) ?? path.len()
+    let params = if semi < path.len() { path[semi + 1..].clone() } else { "" }
+    Split { scheme: move scheme, netloc: move netloc, path: path[..semi].clone(), params: move params, query: move query, fragment: move fragment }
+}
+priv fn cut(s: str, sep: str) -> (str, str) {
+    match try s.find(sep) { .Ok(i) => (s[..i].clone(), s[i + 1..].clone()), .Err(_) => (s.clone(), "") }
+}
+priv fn unsplit(s: Split) -> str {
+    let out = "${s.scheme}://${s.netloc}"
+    if s.path.len() > 0 && !s.path.starts_with("/") { out.push("/") }
+    out.push(s.path)
+    if s.params.len() > 0 { out.push(";${s.params}") }
+    if s.query.len() > 0 { out.push("?${s.query}") }
+    if s.fragment.len() > 0 { out.push("#${s.fragment}") }
+    move out
+}

@@ -1,0 +1,38 @@
+// Ported from tests/test_utils/test_web_app_signature.py.
+namespace aiogram.utils.web_app_signature
+
+priv const PUBLIC_KEY: [u8; 32] = [65, 18, 118, 80, 33, 52, 30, 84, 21, 231, 114, 205, 101, 144, 63, 107, 148, 227, 234, 28, 42, 182, 105, 230, 211, 225, 142, 226, 219, 0, 218, 97]
+// (bot id, init data, whether the signature is right).
+priv const CHECKS: [(i64, str, bool); 5] = [
+    (42, r#"auth_date=1650385342&user=%7B%22id%22%3A42%2C%22first_name%22%3A%22Test%22%7D&query_id=test&signature=JQ0JR2tjC65yq_jNZV0wuJVX6J-SWPMV0mprUXG34g-NvxL4RcF1Rz5n4VVo00VRghEUBf5t___uoeb1-jU_Cw"#, true),
+    (42, r#"auth_date=1650385342&user=%7B%22id%22%3A42%2C%22first_name%22%3A%22Test%22%7D&query_id=test&signature=JQ0JR2tjC65yq_jNZV0wuJVX6J-SWPMV0mprUXG34g-NvxL4RcF1Rz5n4VVo00VRghEUBf5t___uoeb1-j1U_w"#, false),
+    (42, r#"auth_date=1650385342&user=%7B%22id%22%3A42%2C%22first_name%22%3A%22Test%22%7D&query_id=test"#, false),
+    (42, r#""#, false),
+    (42, r#"test&foo=bar=baz"#, false),
+]
+
+test "check_webapp_signature accepts only data signed for the bot" {
+    provide { crypto.Unaudited } { for c in CHECKS { assert check_webapp_signature(c.0, c.1, PUBLIC_KEY)? == c.2 } }
+}
+test "the key and the bot matter" {
+    provide { crypto.Unaudited } {
+        assert !check_webapp_signature(43, CHECKS[0].1, PUBLIC_KEY)? && !check_webapp_signature(42, CHECKS[0].1)? && !check_webapp_signature(42, CHECKS[0].1, TEST_PUBLIC_KEY)?
+        assert (try check_webapp_signature(42, CHECKS[0].1, PUBLIC_KEY[..31])) is .Err(e) && e.to_text() == "An Ed25519 public key is 32 bytes long"
+    }
+}
+test "a signature that isn't base64 is an error, as in Python" {
+    provide { crypto.Unaudited } {
+        assert (try check_webapp_signature(42, "a=1&signature=AAAAA", PUBLIC_KEY)) is .Err(e)
+            && e.to_text() == "Invalid base64-encoded string: number of data characters (5) cannot be 1 more than a multiple of 4"
+        assert (try check_webapp_signature(42, "a=1&signature=%C3%A9", PUBLIC_KEY)) is .Err(e) && e.to_text() == "string argument should contain only ASCII characters"
+        assert !check_webapp_signature(42, "a=1&signature=AAAA", PUBLIC_KEY)?
+    }
+}
+test "safe_check_webapp_init_data_from_signature checks before it reads" {
+    provide { crypto.Unaudited } {
+        let d = safe_check_webapp_init_data_from_signature(42, "auth_date=1650385342&user=%7B%22id%22%3A42%2C%22first_name%22%3A%22Test%22%7D&query_id=test&hash=123&signature=JQ0JR2tjC65yq_jNZV0wuJVX6J-SWPMV0mprUXG34g-NvxL4RcF1Rz5n4VVo00VRghEUBf5t___uoeb1-jU_Cw", PUBLIC_KEY)?
+        assert d.user is .Some(u) && u.id == 42 && u.first_name == "Test"
+        assert d.query_id == .Some("test") && d.auth_date.unix == 1650385342 && d.hash == "123"
+        assert (try safe_check_webapp_init_data_from_signature(42, "auth_date=1650385342&user=%7B%22id%22%3A42%2C%22first_name%22%3A%22Test%22%7D&query_id=test&hash=123&signature=JQ0JR2tjC65yq_jNZV0wuJVX6J-SWPMV0mprUXG34g-NvxL4RcF1Rz5n4VVo00VRghEUBf5t___uoeb1-j1U_w", PUBLIC_KEY)) is .Err(e) && e.to_text() == "Invalid init data signature"
+    }
+}

@@ -1,0 +1,32 @@
+// Ported from tests/test_utils/test_markdown.py.
+namespace aiogram.utils.markdown
+
+test "formatters join and escape" {
+    assert text(["test", "test"], sep: " ") == "test test"
+    assert text(["test", "test"], sep: "\n") == "test\ntest"
+    assert text(["test", "test"]) == "test test"
+    assert bold(["test", "test"], sep: " ") == "*test test*"
+    assert hbold(["test", "test"], sep: " ") == "<b>test test</b>"
+    assert italic(["test", "test"], sep: " ") == "_\rtest test_\r"
+    assert hitalic(["test", "test"], sep: " ") == "<i>test test</i>"
+    assert code(["test", "test"], sep: " ") == "`test test`"
+    assert hcode(["test", "test"], sep: " ") == "<code>test test</code>"
+    assert pre(["test", "test"], sep: " ") == "```\ntest test\n```"
+    assert hpre(["test", "test"], sep: " ") == "<pre>test test</pre>"
+    assert underline(["test", "test"], sep: " ") == "__\rtest test__\r"
+    assert hunderline(["test", "test"], sep: " ") == "<u>test test</u>"
+    assert strikethrough(["test", "test"], sep: " ") == "~test test~"
+    assert hstrikethrough(["test", "test"], sep: " ") == "<s>test test</s>"
+    assert link("test", "https://aiogram.dev") == "[test](https://aiogram.dev)"
+    assert hlink("test", "https://aiogram.dev") == "<a href=\"https://aiogram.dev\">test</a>"
+    assert hide_link("https://aiogram.dev") == "<a href=\"https://aiogram.dev\">&#8203;</a>"
+    assert link("test", "https://a.b/x_(y)\\") == "[test](https://a.b/x_(y\\)\\\\)"
+    assert hlink("test", "https://a.b/?q=\"><b>x</b>&c=1") == "<a href=\"https://a.b/?q=&quot;&gt;&lt;b&gt;x&lt;/b&gt;&amp;c=1\">test</a>"
+    assert hide_link("https://a.b/\"><b>x</b>") == "<a href=\"https://a.b/&quot;&gt;&lt;b&gt;x&lt;/b&gt;\">&#8203;</a>"
+    assert blockquote(["spam", "eggs"], sep: " ") == ">spam eggs"
+    assert blockquote(["spam", "eggs"], sep: "\n") == ">spam\n>eggs"
+    assert hblockquote(["spam", "eggs"], sep: " ") == "<blockquote>spam eggs</blockquote>"
+    assert hblockquote(["spam", "eggs"], sep: "\n") == "<blockquote>spam\neggs</blockquote>"
+    assert pre(["a", "b"]) == "```\na\nb\n```" && hpre(["a", "b"]) == "<pre>a\nb</pre>"
+    assert text([]) == "" && hbold(["<b>"]) == "<b>&lt;b&gt;</b>" && bold(["*"]) == "*\\**"
+}

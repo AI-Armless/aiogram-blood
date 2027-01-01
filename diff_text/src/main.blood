@@ -1,0 +1,364 @@
+namespace diff_text
+
+@derive(std.Json)
+pub struct Job { pub op: str, pub arg: std.json.Value }
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, aiogram.Error } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    let bot = aiogram.Bot.new("42:TEST", aiogram.BotOptions { default: aiogram.client.DefaultBotProperties {
+        parse_mode: .Some("HTML"), protect_content: .Some(true), show_caption_above_media: .Some(false),
+    } })?
+    let out = std.bytes.Bytes.new()
+    provide { crypto.Unaudited } {
+        for line in input.lines() {
+            if line.is_empty() { continue }
+            let answer = try {
+                let job = std.json.decode<Job>(line)?
+                run(bot, job.op, std.json.encode(job.arg))?
+            } catch {
+                std.json.Bad { at, field, expected, found } => "?bad at $at ${field ?? ""}: expected $expected, found $found",
+                aiogram.Error.Misuse { message } => "!$message",
+                aiogram.Error.Token { message } => "!$message",
+                aiogram.Error.File { path, message } => "!$path: $message",
+                aiogram.Error.Decode { message, original, .. } => "!$message: $original",
+                aiogram.Error.Api(_) => "?api",
+            }
+            out.push_str(std.json.encode(answer))
+            out.push_byte('\n')
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn run(bot: aiogram.Bot, op: str, arg: str) -> str needs { std.sys.Clock, std.sys.Fs, crypto.Crypto } fails { std.json.Bad, aiogram.Error } {
+    match op {
+        "unparse" => unparse(arg)?,
+        "extract" => {
+            let a = std.json.decode<Marked>(arg)?
+            a.entities[0].extract_from(a.text)?
+        },
+        "tree" => tree(arg)?,
+        "entities" => from_entities(arg)?,
+        "lists" => lists(arg)?,
+        "keyboard" => keyboard(arg)?,
+        "copy" => copy(bot, arg)?,
+        "message" => message(arg)?,
+        "user" => user(arg)?,
+        "webapp" => webapp(arg)?,
+        "initdata" => std.json.encode(init_data(aiogram.utils.web_app.parse_webapp_init_data(std.json.decode<str>(arg)?)?)),
+        "signature" => signature(arg)?,
+        "widget" => widget(arg)?,
+        "plural" => plural(arg)?,
+        "mo" => mo(arg)?,
+        "locale" => locale(arg)?,
+        "link" => link(arg)?,
+        "markdown" => markdown(arg)?,
+        "format" => {
+            let a = std.json.decode<(str, i64)>(arg)?
+            aiogram.utils.pyformat.with_index(a.0, a.1)?
+        },
+        "repr" => aiogram.utils.pyrepr.text(std.json.decode<str>(arg)?),
+        "album" => album(arg)?,
+        "dump" => dump(arg)?,
+        _ => "?unknown op $op",
+    }
+}
+
+@derive(std.Json)
+struct Marked { text: str, entities: Vec<aiogram.types.MessageEntity>, html: bool = true }
+
+fn unparse(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
+    let a = std.json.decode<Marked>(arg)?
+    if a.html { aiogram.utils.text_decorations.unparse(aiogram.utils.text_decorations.HTML, a.text, a.entities)? }
+    else { aiogram.utils.text_decorations.unparse(aiogram.utils.text_decorations.MARKDOWN, a.text, a.entities)? }
+}
+
+fn rendered(t: aiogram.utils.formatting.Text) -> str {
+    let (text, entities) = t.render()
+    let html = show(try t.as_html())
+    let md = show(try t.as_markdown())
+    std.json.encode(((text, entities), (html, md), (t.as_pretty_string(), t.as_pretty_string(true)), t.len()))
+}
+fn show(r: Result<str, aiogram.Error>) -> str { match r { .Ok(s) => s.clone(), .Err(e) => "!${e.to_text()}" } }
+
+fn node(v: std.json.Value) -> aiogram.utils.formatting.Node fails { std.json.Bad, aiogram.Error } {
+    if v.as_str() is .Some(s) { return .Str(s.clone()) }
+    .Text(element(v)?)
+}
+fn body_of(v: std.json.Value) -> Vec<aiogram.utils.formatting.Node> fails { std.json.Bad, aiogram.Error } {
+    let out: Vec<aiogram.utils.formatting.Node> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(node(items[i])?) } }
+    move out
+}
+fn text_at(v: std.json.Value, key: str) -> Option<str> { match v.get_view(key) { .Some(x) => x.as_str(), .None => .None } }
+fn element(v: std.json.Value) -> aiogram.utils.formatting.Text fails { std.json.Bad, aiogram.Error } {
+    let empty = std.json.Value.Null
+    let body = body_of(v.get_view("body") ?? empty)?
+    match text_at(v, "type") ?? "" {
+        "HashTag" => aiogram.utils.formatting.hash_tag(text_at(v, "tag") ?? ""),
+        "CashTag" => aiogram.utils.formatting.cash_tag(text_at(v, "tag") ?? ""),
+        "BotCommand" => aiogram.utils.formatting.bot_command(move body),
+        "Url" => aiogram.utils.formatting.url(move body),
+        "Email" => aiogram.utils.formatting.email(move body),
+        "PhoneNumber" => aiogram.utils.formatting.phone_number(move body),
+        "BankCardNumber" => aiogram.utils.formatting.bank_card_number(move body),
+        "TonAddress" => aiogram.utils.formatting.ton_address(move body),
+        "Bold" => aiogram.utils.formatting.bold(move body),
+        "Italic" => aiogram.utils.formatting.italic(move body),
+        "Underline" => aiogram.utils.formatting.underline(move body),
+        "Strikethrough" => aiogram.utils.formatting.strikethrough(move body),
+        "Spoiler" => aiogram.utils.formatting.spoiler(move body),
+        "Code" => aiogram.utils.formatting.code(move body),
+        "BlockQuote" => aiogram.utils.formatting.block_quote(move body),
+        "ExpandableBlockQuote" => aiogram.utils.formatting.expandable_block_quote(move body),
+        "Pre" => aiogram.utils.formatting.pre(move body, text_at(v, "language")),
+        "TextLink" => aiogram.utils.formatting.text_link(move body, text_at(v, "url") ?? ""),
+        "CustomEmoji" => aiogram.utils.formatting.custom_emoji(move body, text_at(v, "custom_emoji_id") ?? ""),
+        "TextMention" => aiogram.utils.formatting.text_mention(move body, std.json.decode<aiogram.types.User>(std.json.encode(v.get_view("user") ?? empty))?),
+        "DateTime" => aiogram.utils.formatting.date_time(move body, (v.get_view("unix_time") ?? empty).as_i64() ?? 0, text_at(v, "date_time_format")),
+        _ => aiogram.utils.formatting.text(move body),
+    }
+}
+
+@derive(std.Json)
+struct Steps { tree: std.json.Value, slices: Vec<(Option<i64>, Option<i64>)> = [], add: Vec<std.json.Value> = [] }
+fn tree(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
+    let a = std.json.decode<Steps>(arg)?
+    let t = element(a.tree)?
+    let out: Vec<str> = [rendered(t)]
+    for s in a.slices { out.push(match try t.slice(s.0, s.1) { .Ok(x) => rendered(x), .Err(e) => "!${e.to_text()}" }) }
+    for other in a.add {
+        t = aiogram.utils.formatting.Text.add(move t, node(other)?)?
+        out.push(rendered(t))
+    }
+    std.json.encode(out)
+}
+fn from_entities(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
+    let a = std.json.decode<Marked>(arg)?
+    rendered(aiogram.utils.formatting.Text.from_entities(a.text, a.entities)?)
+}
+
+@derive(std.Json)
+struct Lists { kind: str, title: std.json.Value, items: std.json.Value, sep: str = "", end: str = "", start: i64 = 1, fmt: str = "", marker: str = "" }
+fn lists(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
+    let a = std.json.decode<Lists>(arg)?
+    let items = body_of(a.items)?
+    let title = node(a.title)?
+    rendered(match a.kind {
+        "line" => aiogram.utils.formatting.as_line(move items, end: a.end.clone(), sep: a.sep.clone())?,
+        "list" => aiogram.utils.formatting.as_list(move items, sep: a.sep.clone())?,
+        "marked" => aiogram.utils.formatting.as_marked_list(move items, marker: a.marker.clone())?,
+        "numbered" => aiogram.utils.formatting.as_numbered_list(move items, start: a.start, fmt: a.fmt.clone())?,
+        "section" => aiogram.utils.formatting.as_section(move title, move items),
+        "marked_section" => aiogram.utils.formatting.as_marked_section(move title, move items, marker: a.marker.clone())?,
+        "numbered_section" => aiogram.utils.formatting.as_numbered_section(move title, move items, start: a.start, fmt: a.fmt.clone())?,
+        _ => aiogram.utils.formatting.as_key_value(move title, move items),
+    })
+}
+
+@derive(std.Json)
+struct Step { op: str, n: i64 = 0, width: Option<i64> = .None, sizes: Vec<i64> = [], repeat: bool = false, rows: Vec<Vec<str>> = [] }
+@derive(std.Json)
+struct Keyboard { inline: bool, from: std.json.Value, steps: Vec<Step>, options: std.json.Value }
+fn keyboard(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
+    let a = std.json.decode<Keyboard>(arg)?
+    let log: Vec<str> = []
+    let made: u64 = 0
+    if a.inline {
+        let b = aiogram.utils.keyboard.InlineKeyboardBuilder.from_markup(std.json.decode(std.json.encode(a.from))?)?
+        for s in a.steps {
+            let r = try {
+                match s.op {
+                    "add" => b.add(inline_buttons(s.n, mut made)),
+                    "button" => b.button(text: "b$made", callback_data: .Some("c")),
+                    "row" => b.row(inline_buttons(s.n, mut made), s.width)?,
+                    "adjust" => b.adjust(s.sizes, s.repeat)?,
+                    "attach" => b.attach(aiogram.utils.keyboard.InlineKeyboardBuilder.with_rows([[ aiogram.types.InlineKeyboardButton { text: t.clone() } for t in r ] for r in s.rows])?),
+                    _ => { b = b.duplicate()? },
+                }
+                "ok"
+            } catch { e => e.to_text() }
+            log.push(move r)
+        }
+        let o = std.json.decode<aiogram.types.InlineKeyboardMarkup>(std.json.encode(a.options))?
+        return std.json.encode((log, b.as_markup(force_reply: o.force_reply), b.buttons().len()))
+    }
+    let b = aiogram.utils.keyboard.ReplyKeyboardBuilder.from_markup(std.json.decode(std.json.encode(a.from))?)?
+    for s in a.steps {
+        let r = try {
+            match s.op {
+                "add" => b.add(reply_buttons(s.n, mut made)),
+                "button" => b.button(text: "b$made"),
+                "row" => b.row(reply_buttons(s.n, mut made), s.width)?,
+                "adjust" => b.adjust(s.sizes, s.repeat)?,
+                "attach" => b.attach(aiogram.utils.keyboard.ReplyKeyboardBuilder.with_rows([[ aiogram.types.KeyboardButton { text: t.clone() } for t in r ] for r in s.rows])?),
+                _ => { b = b.duplicate()? },
+            }
+            "ok"
+        } catch { e => e.to_text() }
+        log.push(move r)
+    }
+    let o = std.json.decode<aiogram.types.ReplyKeyboardMarkup>(std.json.encode(a.options))?
+    std.json.encode((log, b.as_markup(
+        is_persistent: o.is_persistent, resize_keyboard: o.resize_keyboard, one_time_keyboard: o.one_time_keyboard,
+        input_field_placeholder: o.input_field_placeholder.clone(), selective: o.selective, force_reply: o.force_reply,
+    ), b.buttons().len()))
+}
+fn inline_buttons(n: i64, mut made: u64) -> Vec<aiogram.types.InlineKeyboardButton> {
+    let out: Vec<aiogram.types.InlineKeyboardButton> = []
+    for _i in 0..n {
+        out.push(aiogram.types.InlineKeyboardButton { text: "$made" })
+        made += 1
+    }
+    move out
+}
+fn reply_buttons(n: i64, mut made: u64) -> Vec<aiogram.types.KeyboardButton> {
+    let out: Vec<aiogram.types.KeyboardButton> = []
+    for _i in 0..n {
+        out.push(aiogram.types.KeyboardButton { text: "$made" })
+        made += 1
+    }
+    move out
+}
+
+fn sent<M: aiogram.methods.TelegramMethod + std.Json + std.Storable>(bot: aiogram.Bot, move m: M) -> str needs { std.sys.Clock } fails { aiogram.Error } {
+    let r = bot.build_request(move m)?
+    let out: Vec<(str, str)> = [(f.0.clone(), aiogram.client.form_value(f.1)) for f in r.fields]
+    std.json.encode((r.method, out))
+}
+@derive(std.Json)
+struct Copy {
+    message: aiogram.types.Message, chat_id: aiogram.types.ChatIdUnion, disable_notification: Option<bool> = .None, reply_to_message_id: Option<i64> = .None,
+    reply_parameters: Option<aiogram.types.Ref<aiogram.types.ReplyParameters>> = .None, reply_markup: Option<aiogram.types.Ref<aiogram.types.ReplyMarkupUnion>> = .None,
+    allow_sending_without_reply: Option<bool> = .None, message_thread_id: Option<i64> = .None, business_connection_id: Option<str> = .None,
+    parse_mode: Option<str> = .None, message_effect_id: Option<str> = .None, link_preview_options: Option<aiogram.types.Ref<aiogram.types.LinkPreviewOptions>> = .None,
+    direct_messages_topic_id: Option<i64> = .None, suggested_post_parameters: Option<aiogram.types.Ref<aiogram.types.SuggestedPostParameters>> = .None,
+}
+fn copy(bot: aiogram.Bot, arg: str) -> str needs { std.sys.Clock } fails { std.json.Bad, aiogram.Error } {
+    let c = std.json.decode<Copy>(arg)?
+    sent(bot, c.message.send_copy(c.chat_id.clone(), aiogram.types.CopyOptions {
+        disable_notification: c.disable_notification, reply_to_message_id: c.reply_to_message_id, reply_parameters: c.reply_parameters.clone(),
+        reply_markup: c.reply_markup.clone(), allow_sending_without_reply: c.allow_sending_without_reply, message_thread_id: c.message_thread_id,
+        business_connection_id: c.business_connection_id.clone(), parse_mode: c.parse_mode.clone(), message_effect_id: c.message_effect_id.clone(),
+        link_preview_options: c.link_preview_options.clone(), direct_messages_topic_id: c.direct_messages_topic_id,
+        suggested_post_parameters: c.suggested_post_parameters.clone(),
+    })?)?
+}
+fn message(arg: str) -> str fails { std.json.Bad } {
+    let m = std.json.decode<aiogram.types.Message>(arg)?
+    let urls: Vec<Option<str>> = [m.get_url(), m.get_url(force_private: true), m.get_url(include_thread_id: true), m.get_url(force_private: true, include_thread_id: true)]
+    let gone = aiogram.types.InaccessibleMessage { chat: m.chat.clone(), message_id: m.message_id }
+    std.json.encode((
+        (show(try m.html_text()), show(try m.md_text()), urls), (m.as_reply_parameters(), gone.as_reply_parameters()),
+        m.as_ephemeral_message_parameters(callback_query_id: .Some("q")), (m.chat.full_name(), m.chat.shifted_id()),
+    ))
+}
+fn user(arg: str) -> str fails { std.json.Bad } {
+    let (u, name) = std.json.decode<(aiogram.types.User, Option<str>)>(arg)?
+    let c = aiogram.types.Contact { phone_number: "1", first_name: u.first_name.clone(), last_name: u.last_name.clone() }
+    std.json.encode((u.full_name(), u.url(), (u.mention_html(), u.mention_markdown()), (u.mention_html(name), u.mention_markdown(name), c.full_name())))
+}
+
+fn webapp(arg: str) -> str needs { crypto.Crypto } fails { std.json.Bad, aiogram.Error } {
+    let a = std.json.decode<(str, str)>(arg)?
+    std.json.encode(aiogram.utils.web_app.check_webapp_signature(a.0, a.1)?)
+}
+fn person(u: Option<aiogram.utils.web_app.WebAppUser>) -> std.json.Value {
+    let .Some(x) = u else { return .Null }
+    as_value(((x.id, x.is_bot), (x.first_name.clone(), x.last_name.clone(), x.username.clone(), x.language_code.clone()),
+        (x.is_premium, x.added_to_attachment_menu, x.allows_write_to_pm), (x.photo_url.clone(), extras(x.extra))))
+}
+fn as_value<T: std.Json>(x: T) -> std.json.Value { std.json.Value.parse(std.json.encode(x)) ?? .Null }
+fn extras(m: Map<str, std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    m.for_each { k, v => o.push(k, v) }
+    std.json.ObjectBuilder.finish(move o)
+}
+fn init_data(d: aiogram.utils.web_app.WebAppInitData) -> Vec<std.json.Value> {
+    let chat: std.json.Value = match d.chat {
+        .Some(c) => as_value(((c.id, c.r#type.clone()), c.title.clone(), (c.username.clone(), c.photo_url.clone()), extras(c.extra))),
+        .None => .Null,
+    }
+    [as_value(d.query_id), person(d.user), person(d.receiver), move chat, as_value(d.chat_type), as_value(d.chat_instance), as_value(d.start_param),
+        as_value(d.can_send_after), as_value(d.auth_date), as_value(d.hash), extras(d.extra)]
+}
+fn signature(arg: str) -> str needs { crypto.Crypto } fails { std.json.Bad, aiogram.Error } {
+    let a = std.json.decode<(i64, str, Vec<u8>)>(arg)?
+    std.json.encode(aiogram.utils.web_app_signature.check_webapp_signature(a.0, a.1, a.2)?)
+}
+fn widget(arg: str) -> str needs { crypto.Crypto } fails { std.json.Bad, aiogram.Error } {
+    let a = std.json.decode<(str, std.json.Value)>(arg)?
+    let data: Map<str, std.json.Value> = Map.new()
+    if a.1 is .Object { keys, values } { for i in 0..keys.len() { data.insert(keys[i].clone(), values[i].clone()) } }
+    std.json.encode(aiogram.utils.auth_widget.check_integrity(a.0, data)?)
+}
+
+fn plural(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
+    let a = std.json.decode<(str, Vec<i64>)>(arg)?
+    let p = aiogram.utils.i18n.Plural.parse(a.0)?
+    std.json.encode([ (match try p.form(n) { .Ok(x) => "$x", .Err(e) => "!${e.to_text()}" }) for n in a.1 ])
+}
+@derive(std.Json)
+struct Mo { path: str, domain: str = "messages", ask: Vec<(str, Option<str>, i64, Option<str>)>, context: Vec<((str, str), (str, i64, str))> = [] }
+fn mo(arg: str) -> str needs { std.sys.Fs } fails { std.json.Bad, aiogram.Error } {
+    let a = std.json.decode<Mo>(arg)?
+    let i = aiogram.utils.i18n.I18n.load(a.path, "en", a.domain)?
+    let names = i.available_locales()
+    names.sort()
+    let out: Vec<str> = []
+    for q in a.ask { out.push(i.gettext(q.0, plural: q.1.clone(), n: q.2, locale: q.3.clone())) }
+    for q in a.context {
+        let ((context, singular), (plural, n, locale)) = q
+        if i.locales.get_view(locale) is .Some(t) {
+            out.push(t.pgettext(context, singular))
+            out.push(t.npgettext(context, singular, plural, n))
+        }
+    }
+    std.json.encode((names, out))
+}
+fn locale(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
+    let a = std.json.decode<(str, str)>(arg)?
+    match aiogram.utils.i18n.Locale.parse(a.0, a.1)? { .Some(l) => "${l.identifier()} ${l.language} ${l.territory ?? "-"}", .None => "unknown" }
+}
+
+@derive(std.Json)
+struct Link { base: str, url: str, path: Vec<str>, query: Vec<(str, str)>, fragment: str, strict: bool, rights: Vec<bool>, parameter: Option<str> = .None }
+fn link(arg: str) -> str fails { std.json.Bad } {
+    let a = std.json.decode<Link>(arg)?
+    let r = a.rights
+    let options = aiogram.utils.link.LinkOptions { query: a.query.clone(), fragment: a.fragment.clone() }
+    std.json.encode((
+        (aiogram.utils.link.urljoin(a.base, a.url), aiogram.utils.link.parse_qsl(a.url, a.strict)),
+        (aiogram.utils.link.docs_url(a.path, options), aiogram.utils.link.create_telegram_link(a.path, options), aiogram.utils.link.create_tg_link("x", options)),
+        aiogram.utils.link.create_channel_bot_link("bot", aiogram.utils.link.ChannelBotRights {
+            change_info: r[0], post_messages: r[1], edit_messages: r[2], delete_messages: r[3], restrict_members: r[4], invite_users: r[5],
+            pin_messages: r[6], promote_members: r[7], manage_video_chats: r[8], anonymous: r[9], manage_chat: r[10], manage_topics: r[11],
+            post_stories: r[12], edit_stories: r[13], delete_stories: r[14], manage_direct_messages: r[15], manage_tags: r[16], parameter: a.parameter.clone(),
+        }),
+    ))
+}
+fn markdown(arg: str) -> str fails { std.json.Bad } {
+    let (c, sep) = std.json.decode<(Vec<str>, str)>(arg)?
+    let s = sep
+    let out: Vec<str> = [
+        aiogram.utils.markdown.text(c, sep: s.clone()), aiogram.utils.markdown.bold(c, sep: s.clone()), aiogram.utils.markdown.hbold(c, sep: s.clone()),
+        aiogram.utils.markdown.italic(c, sep: s.clone()), aiogram.utils.markdown.hitalic(c, sep: s.clone()), aiogram.utils.markdown.code(c, sep: s.clone()),
+        aiogram.utils.markdown.hcode(c, sep: s.clone()), aiogram.utils.markdown.pre(c), aiogram.utils.markdown.hpre(c),
+        aiogram.utils.markdown.underline(c, sep: s.clone()), aiogram.utils.markdown.hunderline(c, sep: s.clone()),
+        aiogram.utils.markdown.strikethrough(c, sep: s.clone()), aiogram.utils.markdown.hstrikethrough(c, sep: s.clone()),
+        aiogram.utils.markdown.link(c[0], c[1]), aiogram.utils.markdown.hlink(c[0], c[1]), aiogram.utils.markdown.blockquote(c),
+        aiogram.utils.markdown.hblockquote(c, sep: s.clone()), aiogram.utils.markdown.hide_link(c[0]),
+    ]
+    std.json.encode(out)
+}
+
+@derive(std.Json)
+struct Album { media: Vec<aiogram.types.MediaUnion>, caption: Option<str> = .None, caption_entities: Option<Vec<aiogram.types.MessageEntity>> = .None }
+fn album(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
+    let a = std.json.decode<Album>(arg)?
+    std.json.encode(aiogram.utils.media_group.MediaGroupBuilder.new(media: a.media.clone(), caption: a.caption.clone(), caption_entities: a.caption_entities.clone())?.build())
+}
+fn dump(arg: str) -> str needs { std.sys.Clock } fails { std.json.Bad, aiogram.Error } {
+    let (m, name) = std.json.decode<(aiogram.methods.SendMessage, bool)>(arg)?
+    std.json.encode(aiogram.utils.serialization.deserialize_method_to_json(m.clone(), include_api_method_name: name, default: aiogram.client.DefaultBotProperties { parse_mode: .Some("HTML"), link_preview_is_disabled: .Some(true) })?)
+}

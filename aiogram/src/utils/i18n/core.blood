@@ -1,0 +1,113 @@
+/// Translations of the texts of a bot with GNU gettext catalogues.
+///
+/// Python keeps the current locale in a context variable. Here the [[I18n]] is a value that the
+/// program's `App` layer holds, and the locale of an update travels in its `Context`:
+///
+/// ```blood
+/// layer App.Mine: aiogram.App needs { aiogram.client.Session, std.sys.Clock, std.sys.Fs } fails { aiogram.Error } {
+///     let i18n: aiogram.utils.i18n.I18n = aiogram.utils.i18n.I18n.load("locales")?
+///     fn routes(mut dp: aiogram.Router) {
+///         aiogram.utils.i18n.setup(mut dp, "i18n")
+///         dp.message.register("hello")
+///     }
+///     fn around(name: str, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome fails { aiogram.Error } {
+///         aiogram.utils.i18n.SimpleI18nMiddleware {}.run(i18n, mut ctx, next)?
+///     }
+///     fn handle(_name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+///         ctx.message()?.answer(i18n.gettext_in(ctx, "Hello!")?).emit(ctx.bot)?
+///         .Done
+///     }
+/// }
+/// ```
+namespace aiogram.utils.i18n
+
+pub struct I18n {
+    /// Directory with `<locale>/LC_MESSAGES/<domain>.mo`.
+    pub path: str,
+    pub default_locale: str,
+    pub domain: str,
+    /// The locale of [[I18n.gettext]] unless a call names another.
+    pub current_locale: str,
+    pub locales: Map<str, Translations>,
+}
+
+/// Loads every compiled locale below `path`. Fails when one has an `.po` file that isn't compiled.
+pub fn I18n.load(path: str, default_locale: str = "en", domain: str = "messages") -> I18n needs { std.sys.Fs } fails { aiogram.Error } {
+    let full = std.path.resolve(path) ?? path.clone()
+    let locales = find_locales(full, domain)?
+    I18n { path: move full, default_locale: default_locale.clone(), domain: domain.clone(), current_locale: default_locale.clone(), locales: move locales }
+}
+/// Loads the locales anew.
+pub fn I18n.reload(mut i: I18n) needs { std.sys.Fs } fails { aiogram.Error } { i.locales = find_locales(i.path, i.domain)? }
+
+priv fn find_locales(path: str, domain: str) -> Map<str, Translations> needs { std.sys.Fs } fails { aiogram.Error } {
+    let out: Map<str, Translations> = Map.new()
+    let entries = std.sys.Fs.list(path) catch { e => fail .File { path: path.clone(), message: "$e" } }
+    for entry in entries {
+        // A file has nothing below it, so only directories and links to them pass.
+        let base = std.path.join(std.path.join(path, entry.name), "LC_MESSAGES")
+        let compiled = std.path.join(base, "$domain.mo")
+        if std.sys.Fs.exists(compiled) ?? false {
+            let bytes = std.sys.Fs.read(compiled) catch { e => fail .File { path: move compiled, message: "$e" } }
+            out.insert(entry.name.clone(), Translations.parse(bytes, compiled)?)
+        } else if std.sys.Fs.exists(std.path.join(base, "$domain.po")) ?? false {
+            fail .File { path: move compiled, message: "Found locale '${entry.name}' but this language is not compiled!" }
+        }
+    }
+    move out
+}
+/// Names of the loaded locales.
+pub fn I18n.available_locales(i: I18n) -> Vec<str> { [k.clone() for k in i.locales.keys_view()] }
+
+/// Options of [[I18n.gettext]].
+pub struct TextOptions {
+    /// Text for several; makes the lookup use the plural forms.
+    pub plural: Option<str> = .None,
+    pub n: i64 = 1,
+    pub locale: Option<str> = .None,
+}
+/// The translation of `singular`: `i18n.gettext("test", plural: .Some("tests"), n: 5)`.
+pub fn I18n.gettext(i: I18n, singular: str, options: TextOptions = TextOptions {}) -> str {
+    translated(i, singular, options, match options.locale { .Some(l) => l, .None => i.current_locale })
+}
+priv fn translated(i: I18n, singular: str, options: TextOptions, locale: str) -> str {
+    match i.locales.get_view(locale) {
+        .Some(t) => match options.plural { .Some(p) => t.ngettext(singular, p, options.n), .None => t.gettext(singular) },
+        .None => if options.n != 1 && options.plural is .Some(p) && p.len() > 0 { p.clone() } else { singular.clone() },
+    }
+}
+/// Runs `body` with another current locale and puts the old one back (`with i18n.use_locale(..)`).
+pub fn I18n.use_locale<R>(mut i: I18n, locale: str, body: (mut I18n) -> R) -> R {
+    let old = std.mem.replace(mut i.current_locale, locale.clone())
+    let result = body(mut i)
+    i.current_locale = move old
+    move result
+}
+
+/// Name in `ctx.data` of the locale chosen for the update.
+pub const CONTEXT_LOCALE: str = "aiogram_ctx_locale"
+
+/// The locale a middleware chose for this update. Fails when none has run.
+pub fn current_locale(ctx: aiogram.Context) -> str fails { aiogram.Error } {
+    ctx.get<str>(CONTEXT_LOCALE) ?? fail .Misuse { message: "I18n context is not set" }
+}
+/// The translation into the locale of this update: what the global `gettext(..)` and `_(..)` are in
+/// Python. Fails when no i18n middleware has run.
+pub fn I18n.gettext_in(i: I18n, ctx: aiogram.Context, singular: str, options: TextOptions = TextOptions {}) -> str fails { aiogram.Error } {
+    let locale = current_locale(ctx)?
+    translated(i, singular, options, match options.locale { .Some(l) => l, .None => locale })
+}
+
+/// A text that is translated when it is needed, for constants such as the labels of a menu.
+@derive(Eq)
+pub struct LazyText { pub singular: str, pub plural: Option<str> = .None, pub n: i64 = 1, pub locale: Option<str> = .None }
+
+/// `lazy_gettext`: remembers the text and translates nothing yet.
+pub fn lazy_gettext(singular: str, options: TextOptions = TextOptions {}) -> LazyText {
+    LazyText { singular: singular.clone(), plural: options.plural.clone(), n: options.n, locale: options.locale.clone() }
+}
+priv fn LazyText.options(l: LazyText) -> TextOptions { TextOptions { plural: l.plural.clone(), n: l.n, locale: l.locale.clone() } }
+/// The translation into the current locale of `i18n`.
+pub fn LazyText.text(l: LazyText, i18n: I18n) -> str { i18n.gettext(l.singular, l.options()) }
+/// The translation into the locale of the update.
+pub fn LazyText.text_in(l: LazyText, i18n: I18n, ctx: aiogram.Context) -> str fails { aiogram.Error } { i18n.gettext_in(ctx, l.singular, l.options())? }

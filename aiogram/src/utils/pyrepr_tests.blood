@@ -1,0 +1,9 @@
+namespace aiogram.utils.pyrepr
+
+test "repr of a string" {
+    assert text("it's") == "\"it's\"" && text("'\"") == "'\\'\"'" && text("a\n\t\\") == "'a\\n\\t\\\\'"
+    assert text("é😀\u{7f}\u{200b}\u{e000}\u{10ffff}") == "'é😀\\x7f\\u200b\\ue000\\U0010ffff'"
+}
+test "repr of JSON" {
+    assert json(std.json.Value.parse(r#"{"a":[1,true,null,"x",1.5]}"#)?) == "{'a': [1, True, None, 'x', 1.5]}"
+}

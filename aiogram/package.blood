@@ -4,6 +4,7 @@ Package {
     version: "3.34.0"
     src: "src"
     deps: [
+        Dep { name: "crypto", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

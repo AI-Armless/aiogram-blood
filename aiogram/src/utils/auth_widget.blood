@@ -1,0 +1,26 @@
+/// Checks data from the Telegram Login Widget.
+///
+/// Source: https://core.telegram.org/widgets/login#checking-authorization
+namespace aiogram.utils.auth_widget
+
+/// Whether `hash` signs `data`, all other values received on login, for the bot with this `token`.
+/// Fails only when the crypto backend does.
+pub fn check_signature(token: str, hash: str, data: Map<str, std.json.Value>) -> bool needs { crypto.Crypto } fails { aiogram.Error } {
+    let fields: Map<str, str> = Map.new()
+    data.for_each { k, v => fields.insert(k.clone(), text_of(v)) }
+    let h = std.crypto.Sha256.new()
+    h.update(token)
+    let secret = h.finish()
+    let calculated = crypto.hmac.sha256(secret, aiogram.utils.web_app.data_check_string(fields)) catch { e => fail aiogram.utils.web_app.crypto_error(e) }
+    std.crypto.ct_eq(hash, std.enc.hex_str(calculated))
+}
+// `str()` of the value: numbers may come as numbers or as text.
+priv fn text_of(v: std.json.Value) -> str { match v { .Str(s) => s.clone(), _ => aiogram.utils.pyrepr.json(v) } }
+
+/// Whether the data received on login is authentic. Fails when it has no `hash`.
+pub fn check_integrity(token: str, data: Map<str, std.json.Value>) -> bool needs { crypto.Crypto } fails { aiogram.Error } {
+    let rest = data.clone()
+    let .Some(hash) = rest.shift_remove("hash") else { fail .Misuse { message: "check_signature() missing 1 required positional argument: 'hash'" } }
+    let .Some(text) = hash.as_str() else { fail .Misuse { message: "'hash' must be a string" } }
+    check_signature(token, text, rest)?
+}

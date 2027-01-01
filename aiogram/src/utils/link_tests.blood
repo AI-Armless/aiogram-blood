@@ -1,0 +1,47 @@
+// Ported from tests/test_utils/test_link.py.
+namespace aiogram.utils.link
+
+test "tg and t.me links" {
+    assert create_tg_link("user", query: [("id", "42")]) == "tg://user?id=42"
+    assert create_telegram_link(["username"]) == "https://t.me/username"
+    assert create_telegram_link(["username"], query: [("start", "test")]) == "https://t.me/username?start=test"
+    assert create_telegram_link(["c", "1", "2"], query: [("a b", "ж&~")], fragment: "x") == "https://t.me/c/1/2?a+b=%D0%B6%26~#x"
+}
+test "pages of the documentation" {
+    assert docs_url(["test.html"], fragment: "test") == "https://docs.aiogram.dev/en/$BRANCH/test.html#test"
+    assert docs_url(["test.html"]) == "https://docs.aiogram.dev/en/$BRANCH/test.html"
+}
+test "a link to add the bot to a channel" {
+    assert create_channel_bot_link("test_bot") == "https://t.me/test_bot"
+    assert create_channel_bot_link("test_bot", change_info: true) == "https://t.me/test_bot?startchannel&admin=change_info"
+    assert create_channel_bot_link("test_bot", post_messages: true) == "https://t.me/test_bot?startchannel&admin=post_messages"
+    assert create_channel_bot_link("test_bot", edit_messages: true) == "https://t.me/test_bot?startchannel&admin=edit_messages"
+    assert create_channel_bot_link("test_bot", delete_messages: true) == "https://t.me/test_bot?startchannel&admin=delete_messages"
+    assert create_channel_bot_link("test_bot", restrict_members: true) == "https://t.me/test_bot?startchannel&admin=restrict_members"
+    assert create_channel_bot_link("test_bot", invite_users: true) == "https://t.me/test_bot?startchannel&admin=invite_users"
+    assert create_channel_bot_link("test_bot", pin_messages: true) == "https://t.me/test_bot?startchannel&admin=pin_messages"
+    assert create_channel_bot_link("test_bot", manage_topics: true) == "https://t.me/test_bot?startchannel&admin=manage_topics"
+    assert create_channel_bot_link("test_bot", promote_members: true) == "https://t.me/test_bot?startchannel&admin=promote_members"
+    assert create_channel_bot_link("test_bot", manage_video_chats: true) == "https://t.me/test_bot?startchannel&admin=manage_video_chats"
+    assert create_channel_bot_link("test_bot", anonymous: true) == "https://t.me/test_bot?startchannel&admin=anonymous"
+    assert create_channel_bot_link("test_bot", manage_chat: true) == "https://t.me/test_bot?startchannel&admin=manage_chat"
+    assert create_channel_bot_link("test_bot", post_stories: true) == "https://t.me/test_bot?startchannel&admin=post_stories"
+    assert create_channel_bot_link("test_bot", edit_stories: true) == "https://t.me/test_bot?startchannel&admin=edit_stories"
+    assert create_channel_bot_link("test_bot", delete_stories: true) == "https://t.me/test_bot?startchannel&admin=delete_stories"
+    assert create_channel_bot_link("test_bot", manage_direct_messages: true) == "https://t.me/test_bot?startchannel&admin=manage_direct_messages"
+    assert create_channel_bot_link("test_bot", manage_tags: true) == "https://t.me/test_bot?startchannel&admin=manage_tags"
+    assert create_channel_bot_link("test_bot", change_info: true, post_messages: true, edit_messages: true, delete_messages: true, restrict_members: true, invite_users: true, pin_messages: true, manage_topics: true, promote_members: true, manage_video_chats: true, anonymous: true, manage_chat: true, post_stories: true, edit_stories: true, delete_stories: true, manage_direct_messages: true, manage_tags: true)
+        == "https://t.me/test_bot?startchannel&admin=change_info+post_messages+edit_messages+delete_messages+restrict_members+invite_users+pin_messages+manage_topics+promote_members+manage_video_chats+anonymous+manage_chat+post_stories+edit_stories+delete_stories+manage_direct_messages+manage_tags"
+}
+test "the deprecated parameter gives a group link" {
+    assert create_channel_bot_link("test_bot", parameter: .Some("parameter in group")) == "https://t.me/test_bot?startgroup=parameter+in+group"
+    assert create_channel_bot_link("test_bot", parameter: .Some("ref"), post_messages: true, edit_messages: true) == "https://t.me/test_bot?startgroup=ref&admin=post_messages+edit_messages"
+}
+test "urljoin follows the rules of Python" {
+    assert urljoin("https://t.me", "//evil.com/x") == "https://evil.com/x" && urljoin("https://t.me", "tg://x") == "tg://x"
+    assert urljoin("https://a.b/c/d", "../e/./f") == "https://a.b/e/f" && urljoin("https://a.b/c/d?q#f", "?z") == "https://a.b/c/d?z"
+}
+test "parse_qsl drops empty values" {
+    assert parse_qsl("a=1&b=&c=%F0%9F%98%80+x&d") == .Some([("a", "1"), ("c", "😀 x")])
+    assert parse_qsl("a=1&d", true) is .None && parse_qsl("", true) == .Some([])
+}

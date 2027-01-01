@@ -1,0 +1,96 @@
+/// Builder of albums.
+namespace aiogram.utils.media_group
+
+pub const MAX_MEDIA_GROUP_SIZE: u64 = 10
+
+/// Collects media for `send_media_group`; the caption of the album goes to its first item.
+///
+/// ```blood
+/// let album = aiogram.utils.media_group.MediaGroupBuilder.new(caption: .Some("Holidays"))?
+/// album.add_photo(media: .Str("file_id"))?
+/// bot.send_media_group(chat_id: .Id(1), media: album.build())?
+/// ```
+pub struct MediaGroupBuilder {
+    priv media: Vec<aiogram.types.MediaUnion>,
+    pub caption: Option<str>,
+    pub caption_entities: Option<Vec<aiogram.types.MessageEntity>>,
+}
+/// What [[MediaGroupBuilder.new]] starts with.
+pub struct AlbumOptions {
+    pub media: Vec<aiogram.types.MediaUnion> = [],
+    pub caption: Option<str> = .None,
+    pub caption_entities: Option<Vec<aiogram.types.MessageEntity>> = .None,
+}
+
+/// Fails when `media` has more than ten items.
+pub fn MediaGroupBuilder.new(move options: AlbumOptions = AlbumOptions {}) -> MediaGroupBuilder fails { aiogram.Error } {
+    let AlbumOptions { media, caption, caption_entities } = move options
+    let b = MediaGroupBuilder { media: [], caption: move caption, caption_entities: move caption_entities }
+    for one in move media { b.add(move one)? }
+    move b
+}
+
+/// Adds any kind of media. Fails when there are ten already.
+pub fn MediaGroupBuilder.add(mut b: MediaGroupBuilder, move media: aiogram.types.MediaUnion) fails { aiogram.Error } {
+    if b.media.len() >= MAX_MEDIA_GROUP_SIZE { fail .Misuse { message: "Media group can't contain more than 10 elements" } }
+    b.media.push(move media)
+}
+pub fn MediaGroupBuilder.add_audio(mut b: MediaGroupBuilder, move media: aiogram.types.InputMediaAudio) fails { aiogram.Error } { b.add(.Audio(move media))? }
+pub fn MediaGroupBuilder.add_photo(mut b: MediaGroupBuilder, move media: aiogram.types.InputMediaPhoto) fails { aiogram.Error } { b.add(.Photo(move media))? }
+pub fn MediaGroupBuilder.add_video(mut b: MediaGroupBuilder, move media: aiogram.types.InputMediaVideo) fails { aiogram.Error } { b.add(.Video(move media))? }
+pub fn MediaGroupBuilder.add_document(mut b: MediaGroupBuilder, move media: aiogram.types.InputMediaDocument) fails { aiogram.Error } { b.add(.Document(move media))? }
+
+/// The media added so far, without the caption of the album.
+pub fn MediaGroupBuilder.media(b: MediaGroupBuilder) -> [aiogram.types.MediaUnion] from { b } { b.media }
+
+/// The album. Its caption, when set, replaces that of the first item; so do the entities, which
+/// also turn the parse mode of that item off.
+pub fn MediaGroupBuilder.build(b: MediaGroupBuilder) -> Vec<aiogram.types.MediaUnion> {
+    let out: Vec<aiogram.types.MediaUnion> = []
+    for one in b.media { out.push(if out.is_empty() && b.caption is .Some(_) { captioned(b, one.clone()) } else { one.clone() }) }
+    move out
+}
+priv fn captioned(b: MediaGroupBuilder, move media: aiogram.types.MediaUnion) -> aiogram.types.MediaUnion {
+    match move media {
+        .Audio(x) => {
+            x.caption = b.caption.clone()
+            if b.caption_entities is .Some(e) {
+                x.caption_entities = .Some(e.clone())
+                x.parse_mode = .None
+            }
+            .Audio(move x)
+        },
+        .Document(x) => {
+            x.caption = b.caption.clone()
+            if b.caption_entities is .Some(e) {
+                x.caption_entities = .Some(e.clone())
+                x.parse_mode = .None
+            }
+            .Document(move x)
+        },
+        .LivePhoto(x) => {
+            x.caption = b.caption.clone()
+            if b.caption_entities is .Some(e) {
+                x.caption_entities = .Some(e.clone())
+                x.parse_mode = .None
+            }
+            .LivePhoto(move x)
+        },
+        .Photo(x) => {
+            x.caption = b.caption.clone()
+            if b.caption_entities is .Some(e) {
+                x.caption_entities = .Some(e.clone())
+                x.parse_mode = .None
+            }
+            .Photo(move x)
+        },
+        .Video(x) => {
+            x.caption = b.caption.clone()
+            if b.caption_entities is .Some(e) {
+                x.caption_entities = .Some(e.clone())
+                x.parse_mode = .None
+            }
+            .Video(move x)
+        },
+    }
+}

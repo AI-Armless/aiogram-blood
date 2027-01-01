@@ -1,0 +1,125 @@
+namespace aiogram.utils.i18n
+
+/// A locale that Babel knows (`babel.Locale`).
+@derive(Eq, Show)
+pub struct Locale {
+    /// Lowercase language code, such as `pt`.
+    pub language: str,
+    /// Uppercase country or numeric region, such as `BR`.
+    pub territory: Option<str> = .None,
+    /// Title-case script, such as `Hant`.
+    pub script: Option<str> = .None,
+    pub variant: Option<str> = .None,
+    pub modifier: Option<str> = .None,
+}
+
+/// `str(locale)`: `zh_Hant_TW`.
+pub fn Locale.identifier(l: Locale) -> str {
+    let out = l.language.clone()
+    for part in [l.script.clone(), l.territory.clone(), l.variant.clone()] { if part is .Some(p) && p.len() > 0 { out.push("_$p") } }
+    if l.modifier is .Some(m) && m.len() > 0 { out.push("@$m") }
+    move out
+}
+
+priv fn bad_locale(message: str) -> aiogram.Error { .Misuse { message: message.clone() } }
+priv fn lookup(table: str, key: str) -> Option<str> {
+    let needle = "|$key="
+    let at = table.find(needle) catch { NotFound { .. } => return .None }
+    let from = at + needle.len()
+    let to = table.find_from("|", from) ?? table.len()
+    .Some(table[from..to].clone())
+}
+// Babel looks for the file of the locale, ignoring case.
+priv fn exists(identifier: str) -> bool { lookup(KNOWN_LOCALES, std.text.lower(identifier).trim()) is .Some(_) }
+priv fn known(move l: Locale) -> Option<Locale> {
+    if exists(l.identifier()) { return .Some(move l) }
+    if exists(Locale { modifier: .None, ..l.clone() }.identifier()) { .Some(move l) } else { .None }
+}
+priv fn known_or_shorter(l: Locale) -> Option<Locale> {
+    if known(l.clone()) is .Some(found) { return .Some(found.clone()) }
+    known(Locale { language: l.language.clone(), territory: l.territory.clone() })
+}
+
+priv fn length(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+priv fn is_alpha(s: str) -> bool {
+    for c in s.chars() { if !std.text.is_alphabetic(c) { return false } }
+    s.len() > 0
+}
+priv fn starts_with_alpha(s: str) -> bool { s.len() > 0 && std.text.is_alphabetic(std.text.decode_char(s, 0).c) }
+
+/// `babel.core.parse_locale`: splits an identifier without checking that the locale exists.
+pub fn split_locale(identifier: str, sep: str = "_") -> Locale fails { aiogram.Error } {
+    if identifier.is_empty() { fail bad_locale("empty locale identifier") }
+    let at = identifier.find("@") ?? identifier.len()
+    let modifier: Option<str> = if at + 1 < identifier.len() { .Some(identifier[at + 1..].clone()) } else { .None }
+    let name = identifier[..at].clone()
+    // After a dot goes the encoding, which doesn't matter.
+    name = identifier[..name.find(".") ?? name.len()].clone()
+    let parts = name.split(sep)
+    let language = std.text.lower(parts[0])
+    if !is_alpha(language) { fail bad_locale("expected only letters, got ${aiogram.utils.pyrepr.text(language)}") }
+    let i: u64 = 1
+    let script: Option<str> = .None
+    if i < parts.len() && length(parts[i]) == 4 && is_alpha(parts[i]) {
+        let low = std.text.lower(parts[i])
+        let first = std.text.decode_char(low, 0).len
+        script = .Some("${std.text.upper(low[..first].clone())}${low[first..]}")
+        i += 1
+    }
+    let territory: Option<str> = .None
+    if i < parts.len() {
+        let p = parts[i].clone()
+        if length(p) == 2 && is_alpha(p) || p.len() == 3 && std.text.skip_bytes(p, 0, { b => std.text.is_ascii_digit(b) }) == 3 {
+            territory = .Some(std.text.upper(p))
+            i += 1
+        }
+    }
+    let variant: Option<str> = .None
+    if i + 1 == parts.len() {
+        let p = parts[i].clone()
+        if length(p) == 4 && std.text.is_ascii_digit(p.byte(0)) || length(p) >= 5 && starts_with_alpha(p) {
+            variant = .Some(std.text.upper(p))
+            i += 1
+        }
+    }
+    if i < parts.len() { fail bad_locale("${aiogram.utils.pyrepr.text(name)} is not a valid locale identifier") }
+    Locale { language: move language, territory: move territory, script: move script, variant: move variant, modifier: move modifier }
+}
+
+/// `babel.Locale.parse`: the locale an identifier names, `.None` when there is no such locale
+/// (Python raises `UnknownLocaleError`). Fails when the text isn't an identifier at all.
+///
+/// A locale that has no data of its own is completed with its likely subtags: `zh_TW` is
+/// `zh_Hant_TW`.
+pub fn Locale.parse(identifier: str, sep: str = "_") -> Option<Locale> fails { aiogram.Error } {
+    if identifier.is_empty() {
+        fail bad_locale("Empty locale identifier value: ''\n\nIf you didn't explicitly pass an empty value to a Babel function, this could be caused by there being no suitable locale environment variables for the API you tried to use.")
+    }
+    // C and POSIX aren't languages of CLDR.
+    let stem = identifier[..identifier.find(".") ?? identifier.len()].clone()
+    let text = if std.text.upper(stem) is "C" | "POSIX" { "en_US_POSIX" } else { identifier.clone() }
+    let l = split_locale(text, sep)?
+    if known(l.clone()) is .Some(found) { return .Some(found.clone()) }
+
+    l.language = lookup(LANGUAGE_ALIASES, l.language) ?? l.language.clone()
+    if lookup(TERRITORY_ALIASES, l.territory.clone() ?? "") is .Some(now) { l.territory = .Some(now.clone()) }
+    if lookup(SCRIPT_ALIASES, l.script.clone() ?? "") is .Some(now) { l.script = .Some(now.clone()) }
+    if lookup(VARIANT_ALIASES, l.variant.clone() ?? "") is .Some(now) { l.variant = .Some(now.clone()) }
+    if l.territory == .Some("ZZ") { l.territory = .None }
+    if l.script == .Some("Zzzz") { l.script = .None }
+
+    // The whole identifier first, then only the language.
+    if lookup(LIKELY_SUBTAGS, l.identifier()) is .Some(likely) {
+        if known_or_shorter(split_locale(likely)?) is .Some(found) { return .Some(found.clone()) }
+    }
+    if lookup(LIKELY_SUBTAGS, l.language) is .Some(likely) {
+        let full = split_locale(likely)?
+        full.territory = l.territory.clone()
+        if known_or_shorter(full) is .Some(found) { return .Some(found.clone()) }
+    }
+    .None
+}

@@ -1,0 +1,234 @@
+/// Builders that arrange buttons into rows.
+///
+/// ```blood
+/// let kb = aiogram.utils.keyboard.InlineKeyboardBuilder.new()
+/// for i in 1u64..=10 { kb.button(text: "$i", callback_data: .Some("set:$i")) }
+/// kb.adjust([3, 2])?
+/// let markup = kb.as_markup()
+/// ```
+namespace aiogram.utils.keyboard
+
+/// Rows of buttons of any kind and the limits of its keyboard. [[InlineKeyboardBuilder]] and
+/// [[ReplyKeyboardBuilder]] are made of it; use it directly to have other limits.
+pub struct KeyboardBuilder<B> { priv markup: Vec<Vec<B>>, priv limits: Limits }
+
+/// What a keyboard allows.
+@derive(Copy)
+pub struct Limits {
+    /// Buttons in a row at most; `0` puts every [[KeyboardBuilder.add]] on a row of its own.
+    pub max_width: i64 = 0,
+    pub min_width: i64 = 0,
+    /// Buttons at most in rows that are given ready-made.
+    pub max_buttons: i64 = 0,
+}
+pub fn KeyboardBuilder.new<B>(limits: Limits = Limits {}) -> KeyboardBuilder<B> { KeyboardBuilder<B> { markup: [], limits } }
+
+priv fn refuse(message: str) -> aiogram.Error { .Misuse { message: message.clone() } }
+
+/// Takes rows that exist already. Fails when a row is too long or there are too many buttons.
+pub fn KeyboardBuilder.with_markup<B: std.Json>(move k: KeyboardBuilder<B>, move markup: Vec<Vec<B>>) -> KeyboardBuilder<B> fails { aiogram.Error } {
+    let count: i64 = 0
+    for row in markup {
+        if row.len().to_i64() > k.limits.max_width { fail refuse("Row ${std.json.encode(row)} is too long (max width: ${k.limits.max_width})") }
+        count += row.len().to_i64()
+    }
+    if count > k.limits.max_buttons { fail refuse("Too much buttons detected Max allowed count - ${k.limits.max_buttons}") }
+    k.markup = move markup
+    move k
+}
+priv fn check_size<B>(k: KeyboardBuilder<B>, size: i64) -> i64 fails { aiogram.Error } {
+    if size < k.limits.min_width || size > k.limits.max_width { fail refuse("Row size $size is not allowed, range: [${k.limits.min_width}, ${k.limits.max_width}]") }
+    size
+}
+
+/// The rows as they are now.
+pub fn KeyboardBuilder.rows<B>(k: KeyboardBuilder<B>) -> [Vec<B>] from { k } { k.markup }
+/// A copy of the rows.
+pub fn KeyboardBuilder.export<B: std.Clone>(k: KeyboardBuilder<B>) -> Vec<Vec<B>> { k.markup.clone() }
+/// Every button, row by row.
+pub fn KeyboardBuilder.buttons<B: std.Clone + std.Storable>(k: KeyboardBuilder<B>) -> Vec<B> {
+    let out: Vec<B> = []
+    for row in k.markup { out.append_cloned(row) }
+    move out
+}
+
+/// Adds buttons to the end of the last row while it has room, then on new rows.
+pub fn KeyboardBuilder.add<B: std.Storable>(mut k: KeyboardBuilder<B>, move buttons: Vec<B>) {
+    if k.limits.max_width <= 0 {
+        k.markup.push(move buttons)
+        return
+    }
+    let width = k.limits.max_width.to_u64()
+    let fresh = k.markup.is_empty()
+    for one in move buttons {
+        if fresh || k.markup[k.markup.len() - 1].len() >= width { k.markup.push([]) }
+        fresh = false
+        k.markup[k.markup.len() - 1].push(move one)
+    }
+}
+/// Starts a new row with the buttons, and more rows when there are more than `width` (by default
+/// `max_width`) of them.
+pub fn KeyboardBuilder.row<B: std.Storable>(mut k: KeyboardBuilder<B>, move buttons: Vec<B>, width: Option<i64> = .None) fails { aiogram.Error } {
+    let size = check_size(k, width ?? k.limits.max_width)?
+    // Only a builder with limits of its own can get here with 0.
+    if size == 0 { fail refuse("range() arg 3 must not be zero") }
+    let i: i64 = 0
+    for one in move buttons {
+        if i % size == 0 { k.markup.push([]) }
+        k.markup[k.markup.len() - 1].push(move one)
+        i += 1
+    }
+}
+/// Lays all buttons out anew into rows of the given sizes. The last size is used for the rest of
+/// the buttons; with `repeat` the sizes start over instead. Without sizes rows are `max_width` long.
+pub fn KeyboardBuilder.adjust<B: std.Storable>(mut k: KeyboardBuilder<B>, sizes: [i64] = [], repeat: bool = false) fails { aiogram.Error } {
+    // Sizes are checked when they are reached, before anything is moved: a failure changes nothing.
+    let count: i64 = 0
+    for row in k.markup { count += row.len().to_i64() }
+    let plan: Vec<i64> = [check_size(k, if sizes.len() == 0 { k.limits.max_width } else { sizes[0] })?]
+    let room = plan[0]
+    let in_row: i64 = 0
+    for _i in 0..count {
+        if in_row >= room {
+            let n = plan.len()
+            room = if sizes.len() == 0 { k.limits.max_width } else if n < sizes.len() { sizes[n] } else if repeat { sizes[n % sizes.len()] } else { sizes[sizes.len() - 1] }
+            plan.push(check_size(k, room)?)
+            in_row = 0
+        }
+        in_row += 1
+    }
+    let old = std.mem.replace(mut k.markup, [])
+    let at: u64 = 0
+    for row in move old {
+        for one in move row {
+            if k.markup.is_empty() {
+                k.markup.push([])
+            } else if k.markup[k.markup.len() - 1].len().to_i64() >= plan[at] {
+                k.markup.push([])
+                at += 1
+            }
+            k.markup[k.markup.len() - 1].push(move one)
+        }
+    }
+}
+/// Adds the rows of another builder below.
+pub fn KeyboardBuilder.attach<B: std.Clone + std.Storable>(mut k: KeyboardBuilder<B>, other: KeyboardBuilder<B>) { k.markup.append_cloned(other.markup) }
+
+/// Inline keyboard. At most 8 buttons in a row and 100 in all.
+pub struct InlineKeyboardBuilder { priv keyboard: KeyboardBuilder<aiogram.types.InlineKeyboardButton>, priv options: InlineKeyboardOptions }
+/// Everything of `InlineKeyboardMarkup` besides the buttons.
+@derive(Copy)
+pub struct InlineKeyboardOptions {
+    pub force_reply: Option<bool> = .None,
+}
+
+pub fn InlineKeyboardBuilder.new() -> InlineKeyboardBuilder {
+    InlineKeyboardBuilder { keyboard: KeyboardBuilder.new<aiogram.types.InlineKeyboardButton>(max_width: 8, min_width: 1, max_buttons: 100), options: InlineKeyboardOptions {} }
+}
+/// Starts from rows that exist already. Fails when they break the limits.
+pub fn InlineKeyboardBuilder.with_rows(move rows: Vec<Vec<aiogram.types.InlineKeyboardButton>>) -> InlineKeyboardBuilder fails { aiogram.Error } {
+    let InlineKeyboardBuilder { keyboard, options } = InlineKeyboardBuilder.new()
+    InlineKeyboardBuilder { keyboard: KeyboardBuilder.with_markup(move keyboard, move rows)?, options: move options }
+}
+/// Starts from an existing keyboard. Its options besides the buttons are kept for
+/// [[InlineKeyboardBuilder.as_markup]].
+pub fn InlineKeyboardBuilder.from_markup(markup: aiogram.types.InlineKeyboardMarkup) -> InlineKeyboardBuilder fails { aiogram.Error } {
+    let b = InlineKeyboardBuilder.with_rows(markup.inline_keyboard.clone())?
+    b.options = InlineKeyboardOptions { force_reply: markup.force_reply }
+    move b
+}
+/// A copy with the options (`copy` in Python). Fails when the buttons added so far break the limits.
+pub fn InlineKeyboardBuilder.duplicate(b: InlineKeyboardBuilder) -> InlineKeyboardBuilder fails { aiogram.Error } {
+    let c = InlineKeyboardBuilder.with_rows(b.export())?
+    c.options = b.options.clone()
+    move c
+}
+/// Adds one button: `b.button(text: "Yes", callback_data: .Some("yes"))`.
+pub fn InlineKeyboardBuilder.button(mut b: InlineKeyboardBuilder, move button: aiogram.types.InlineKeyboardButton) { b.keyboard.add([move button]) }
+/// Adds buttons to the end of the last row while it has room, then on new rows.
+pub fn InlineKeyboardBuilder.add(mut b: InlineKeyboardBuilder, move buttons: Vec<aiogram.types.InlineKeyboardButton>) { b.keyboard.add(move buttons) }
+/// Starts a new row with the buttons, and more rows when there are more than `width` (by default
+/// 8) of them.
+pub fn InlineKeyboardBuilder.row(mut b: InlineKeyboardBuilder, move buttons: Vec<aiogram.types.InlineKeyboardButton>, width: Option<i64> = .None) fails { aiogram.Error } {
+    b.keyboard.row(move buttons, width)?
+}
+/// Lays all buttons out anew into rows of the given sizes. The last size is used for the rest of
+/// the buttons; with `repeat` the sizes start over instead. Without sizes rows are 8 long.
+pub fn InlineKeyboardBuilder.adjust(mut b: InlineKeyboardBuilder, sizes: [i64] = [], repeat: bool = false) fails { aiogram.Error } { b.keyboard.adjust(sizes, repeat)? }
+/// Adds the rows of another builder below; its options aren't taken.
+pub fn InlineKeyboardBuilder.attach(mut b: InlineKeyboardBuilder, other: InlineKeyboardBuilder) { b.keyboard.attach(other.keyboard) }
+/// Every button, row by row.
+pub fn InlineKeyboardBuilder.buttons(b: InlineKeyboardBuilder) -> Vec<aiogram.types.InlineKeyboardButton> { b.keyboard.buttons() }
+/// A copy of the rows.
+pub fn InlineKeyboardBuilder.export(b: InlineKeyboardBuilder) -> Vec<Vec<aiogram.types.InlineKeyboardButton>> { b.keyboard.export() }
+/// The finished keyboard. Options given here win over those kept by [[InlineKeyboardBuilder.from_markup]].
+pub fn InlineKeyboardBuilder.as_markup(b: InlineKeyboardBuilder, options: InlineKeyboardOptions = InlineKeyboardOptions {}) -> aiogram.types.InlineKeyboardMarkup {
+    aiogram.types.InlineKeyboardMarkup {
+        inline_keyboard: b.export(),
+        force_reply: if options.force_reply is .Some(v) { .Some(v) } else { b.options.force_reply },
+    }
+}
+
+/// Reply keyboard. At most 10 buttons in a row and 300 in all.
+pub struct ReplyKeyboardBuilder { priv keyboard: KeyboardBuilder<aiogram.types.KeyboardButton>, priv options: ReplyKeyboardOptions }
+/// Everything of `ReplyKeyboardMarkup` besides the buttons.
+pub struct ReplyKeyboardOptions {
+    pub is_persistent: Option<bool> = .None,
+    pub resize_keyboard: Option<bool> = .None,
+    pub one_time_keyboard: Option<bool> = .None,
+    pub input_field_placeholder: Option<str> = .None,
+    pub selective: Option<bool> = .None,
+    pub force_reply: Option<bool> = .None,
+}
+
+pub fn ReplyKeyboardBuilder.new() -> ReplyKeyboardBuilder {
+    ReplyKeyboardBuilder { keyboard: KeyboardBuilder.new<aiogram.types.KeyboardButton>(max_width: 10, min_width: 1, max_buttons: 300), options: ReplyKeyboardOptions {} }
+}
+/// Starts from rows that exist already. Fails when they break the limits.
+pub fn ReplyKeyboardBuilder.with_rows(move rows: Vec<Vec<aiogram.types.KeyboardButton>>) -> ReplyKeyboardBuilder fails { aiogram.Error } {
+    let ReplyKeyboardBuilder { keyboard, options } = ReplyKeyboardBuilder.new()
+    ReplyKeyboardBuilder { keyboard: KeyboardBuilder.with_markup(move keyboard, move rows)?, options: move options }
+}
+/// Starts from an existing keyboard. Its options besides the buttons are kept for
+/// [[ReplyKeyboardBuilder.as_markup]].
+pub fn ReplyKeyboardBuilder.from_markup(markup: aiogram.types.ReplyKeyboardMarkup) -> ReplyKeyboardBuilder fails { aiogram.Error } {
+    let b = ReplyKeyboardBuilder.with_rows(markup.keyboard.clone())?
+    b.options = ReplyKeyboardOptions { is_persistent: markup.is_persistent, resize_keyboard: markup.resize_keyboard, one_time_keyboard: markup.one_time_keyboard, input_field_placeholder: markup.input_field_placeholder.clone(), selective: markup.selective, force_reply: markup.force_reply }
+    move b
+}
+/// A copy with the options (`copy` in Python). Fails when the buttons added so far break the limits.
+pub fn ReplyKeyboardBuilder.duplicate(b: ReplyKeyboardBuilder) -> ReplyKeyboardBuilder fails { aiogram.Error } {
+    let c = ReplyKeyboardBuilder.with_rows(b.export())?
+    c.options = b.options.clone()
+    move c
+}
+/// Adds one button: `b.button(text: "Yes")`.
+pub fn ReplyKeyboardBuilder.button(mut b: ReplyKeyboardBuilder, move button: aiogram.types.KeyboardButton) { b.keyboard.add([move button]) }
+/// Adds buttons to the end of the last row while it has room, then on new rows.
+pub fn ReplyKeyboardBuilder.add(mut b: ReplyKeyboardBuilder, move buttons: Vec<aiogram.types.KeyboardButton>) { b.keyboard.add(move buttons) }
+/// Starts a new row with the buttons, and more rows when there are more than `width` (by default
+/// 10) of them.
+pub fn ReplyKeyboardBuilder.row(mut b: ReplyKeyboardBuilder, move buttons: Vec<aiogram.types.KeyboardButton>, width: Option<i64> = .None) fails { aiogram.Error } {
+    b.keyboard.row(move buttons, width)?
+}
+/// Lays all buttons out anew into rows of the given sizes. The last size is used for the rest of
+/// the buttons; with `repeat` the sizes start over instead. Without sizes rows are 10 long.
+pub fn ReplyKeyboardBuilder.adjust(mut b: ReplyKeyboardBuilder, sizes: [i64] = [], repeat: bool = false) fails { aiogram.Error } { b.keyboard.adjust(sizes, repeat)? }
+/// Adds the rows of another builder below; its options aren't taken.
+pub fn ReplyKeyboardBuilder.attach(mut b: ReplyKeyboardBuilder, other: ReplyKeyboardBuilder) { b.keyboard.attach(other.keyboard) }
+/// Every button, row by row.
+pub fn ReplyKeyboardBuilder.buttons(b: ReplyKeyboardBuilder) -> Vec<aiogram.types.KeyboardButton> { b.keyboard.buttons() }
+/// A copy of the rows.
+pub fn ReplyKeyboardBuilder.export(b: ReplyKeyboardBuilder) -> Vec<Vec<aiogram.types.KeyboardButton>> { b.keyboard.export() }
+/// The finished keyboard. Options given here win over those kept by [[ReplyKeyboardBuilder.from_markup]].
+pub fn ReplyKeyboardBuilder.as_markup(b: ReplyKeyboardBuilder, options: ReplyKeyboardOptions = ReplyKeyboardOptions {}) -> aiogram.types.ReplyKeyboardMarkup {
+    aiogram.types.ReplyKeyboardMarkup {
+        keyboard: b.export(),
+        is_persistent: if options.is_persistent is .Some(v) { .Some(v) } else { b.options.is_persistent },
+        resize_keyboard: if options.resize_keyboard is .Some(v) { .Some(v) } else { b.options.resize_keyboard },
+        one_time_keyboard: if options.one_time_keyboard is .Some(v) { .Some(v) } else { b.options.one_time_keyboard },
+        input_field_placeholder: if options.input_field_placeholder is .Some(v) { .Some(v.clone()) } else { b.options.input_field_placeholder.clone() },
+        selective: if options.selective is .Some(v) { .Some(v) } else { b.options.selective },
+        force_reply: if options.force_reply is .Some(v) { .Some(v) } else { b.options.force_reply },
+    }
+}

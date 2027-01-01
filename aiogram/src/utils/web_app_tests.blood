@@ -1,0 +1,49 @@
+// Ported from tests/test_utils/test_web_app.py.
+namespace aiogram.utils.web_app
+
+// (token, init data, whether the signature is right).
+priv const CHECKS: [(str, str, bool); 7] = [
+    ("42:TEST", r#"auth_date=1650385342&user=%7B%22id%22%3A42%2C%22first_name%22%3A%22Test%22%7D&query_id=test&hash=46d2ea5e32911ec8d30999b56247654460c0d20949b6277af519e76271182803"#, true),
+    ("42:TEST", r#"auth_date=1650385342&user=%7B%22id%22%3A+%22123456789%22%2C+%22first_name%22%3A+%22PlaceholderFirstName%22%2C+%22last_name%22%3A+%22PlaceholderLastName+%5Cud83c%5Cuddfa%5Cud83c%5Cudde6%22%2C+%22username%22%3A+%22Latand%22%2C+%22language_code%22%3A+%22en%22%2C+%22is_premium%22%3A+%22true%22%2C+%22allows_write_to_pm%22%3A+%22true%22%7D&query_id=test&hash=b3c8b293f14ad0f7f0abcf769aea1209a72295d30a87eb0e74df855d32e53bfe"#, true),
+    ("42:INVALID", r#"auth_date=1650385342&user=%7B%22id%22%3A42%2C%22first_name%22%3A%22Test%22%7D&query_id=test&hash=46d2ea5e32911ec8d30999b56247654460c0d20949b6277af519e76271182803"#, false),
+    ("42:TEST", r#"user=%7B%22id%22%3A42%2C%22first_name%22%3A%22Test%22%7D&query_id=test&hash=test"#, false),
+    ("42:TEST", r#"user=%7B%22id%22%3A42%2C%22first_name%22%3A%22Test%22%7D&query_id=test"#, false),
+    ("42:TEST", r#""#, false),
+    ("42:TEST", r#"test&foo=bar=baz"#, false),
+]
+
+priv const INIT_DATA: str = "auth_date=1650385342&user=%7B%22id%22%3A42%2C%22first_name%22%3A%22Test%22%7D&query_id=test&hash=46d2ea5e32911ec8d30999b56247654460c0d20949b6277af519e76271182803"
+
+test "check_webapp_signature accepts only data signed with the token" {
+    provide { crypto.Unaudited } { for c in CHECKS { assert check_webapp_signature(c.0, c.1)? == c.2 } }
+}
+test "a strange hash is a wrong one" {
+    provide { crypto.Unaudited } {
+        for hash in ["é".repeat(64), "日本語", "🙂".repeat(32), "${"0".repeat(63)}é"] { assert !check_webapp_signature("42:TEST", "id=1&auth_date=1565810688&hash=$hash")? }
+        assert !check_webapp_signature("42:TEST", "id=1&hash=%C3%A9%C3%A9")? && !check_webapp_signature("42:TEST", "id=1&hash=")?
+    }
+}
+test "a failing backend isn't a wrong signature" {
+    provide { crypto.Disabled } { assert (try check_webapp_signature("42:TEST", INIT_DATA)) is .Err(e) && e.to_text() == "The crypto backend failed: Error.Unsupported" }
+}
+test "parse_webapp_init_data reads the fields" {
+    let d = parse_webapp_init_data(INIT_DATA)?
+    assert d.user is .Some(u) && u.first_name == "Test" && u.id == 42 && u.is_bot is .None
+    assert d.query_id == .Some("test") && d.hash == "46d2ea5e32911ec8d30999b56247654460c0d20949b6277af519e76271182803" && d.auth_date.unix == 1650385342 && d.extra.len() == 0
+}
+test "numbers and flags may be written as strings, and new fields are kept" {
+    let d = parse_webapp_init_data("hash=x&auth_date=1&can_send_after=5.0&new=%5B1%5D&user=%7B%22id%22%3A%227%22%2C%22first_name%22%3A%22x%22%2C%22is_premium%22%3A%22true%22%2C%22zzz%22%3A1%7D")?
+    assert d.can_send_after == .Some(5) && d.extra.get_view("new") is .Some(v) && std.json.encode(v) == "[1]"
+    assert d.user is .Some(u) && u.id == 7 && u.is_premium == .Some(true) && u.extra.contains("zzz")
+}
+test "data that doesn't fit is refused" {
+    for bad in ["hash=x", "auth_date=1", "hash=x&auth_date=soon", "hash=x&auth_date=1&user=%5B1%5D", "hash=x&auth_date=1&user=%7B%22id%22%3A1%7D", "hash=x&auth_date=1&query_id=%5Bx%5D"] {
+        assert (try parse_webapp_init_data(bad)) is .Err(.Decode { .. })
+    }
+}
+test "safe_parse_webapp_init_data checks before it reads" {
+    provide { crypto.Unaudited } {
+        assert safe_parse_webapp_init_data("42:TEST", INIT_DATA)?.query_id == .Some("test")
+        assert (try safe_parse_webapp_init_data("42:TOKEN", "${INIT_DATA[..INIT_DATA.len() - 64]}test")) is .Err(.Misuse { message }) && message == "Invalid init data signature"
+    }
+}

@@ -1,0 +1,61 @@
+/// `repr()` of Python values, for texts that quote them.
+namespace aiogram.utils.pyrepr
+
+/// `str.isprintable()` of one character.
+pub fn is_printable(c: u32) -> bool {
+    // The number of edges at or below `c`: odd after the first flip, which makes it unprintable.
+    let lo: u64 = 0
+    let hi: u64 = PRINTABLE_EDGES.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if PRINTABLE_EDGES[mid] <= c { lo = mid + 1 } else { hi = mid }
+    }
+    lo % 2 == 0
+}
+
+/// `repr()` of a string.
+pub fn text(s: str) -> str {
+    let quote = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out = quote.clone()
+    for c in s.chars() {
+        let u: u32 = c
+        match u {
+            '\\' => out.push("\\\\"),
+            '\n' => out.push("\\n"),
+            '\r' => out.push("\\r"),
+            '\t' => out.push("\\t"),
+            '\'' if quote == "'" => out.push("\\'"),
+            _ => if is_printable(u) {
+                std.text.push_scalar(mut out, u)
+            } else if u <= 0xff {
+                out.push("\\x${std.text.fmt_hex_u64(u.to_u64(), 2)}")
+            } else if u <= 0xffff {
+                out.push("\\u${std.text.fmt_hex_u64(u.to_u64(), 4)}")
+            } else {
+                out.push("\\U${std.text.fmt_hex_u64(u.to_u64(), 8)}")
+            },
+        }
+    }
+    out.push(quote)
+    move out
+}
+
+/// `repr()` of JSON as `json.loads` gives it.
+pub fn json(v: std.json.Value) -> str {
+    match v {
+        .Null => "None",
+        .Bool(b) => if b { "True" } else { "False" },
+        .Str(s) => text(s),
+        .List(items) => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(json(items[i])) }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() { parts.push("${text(keys[i])}: ${json(values[i])}") }
+            "{${std.text.join(parts, ", ")}}"
+        },
+        _ => std.json.encode(v),
+    }
+}

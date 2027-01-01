@@ -1,0 +1,34 @@
+// Ported from tests/test_utils/test_serialization.py.
+namespace aiogram.utils.serialization
+
+priv fn method() -> aiogram.methods.SendMessage { aiogram.methods.SendMessage { chat_id: .Some(.Id(42)), text: "<b>test</b>" } }
+
+test "a request becomes JSON with its method" {
+    provide { std.sys.Clock.Fixed } {
+        let d = deserialize_method(aiogram.methods.SendMessage { parse_mode: .Value("HTML"), ..method() })?
+        assert std.json.encode(d.data) == r#"{"chat_id":42,"text":"<b>test</b>","parse_mode":"HTML","method":"sendMessage"}"# && d.files.is_empty()
+        assert std.json.encode(deserialize_method_to_json(method(), include_api_method_name: false)?) == r#"{"chat_id":42,"text":"<b>test</b>"}"#
+    }
+}
+test "defaults are those that are passed" {
+    provide { std.sys.Clock.Fixed } {
+        let d = deserialize_method(method(), default: aiogram.client.DefaultBotProperties { parse_mode: .Some("HTML") })?
+        assert d.data.get_view("parse_mode") is .Some(.Str(s)) && s == "HTML"
+    }
+}
+test "a message becomes JSON without unresolved defaults" {
+    provide { std.sys.Clock.Fixed } {
+        let m = std.json.decode<aiogram.types.Message>(r#"{"message_id":42,"date":1700000000,"chat":{"id":42,"type":"private","first_name":"Test"},"from":{"id":42,"is_bot":false,"first_name":"Test"},"text":"https://example.com","link_preview_options":{"is_disabled":true},"entities":[{"type":"url","length":19,"offset":0}]}"#)?
+        let d = deserialize_object(move m, { move x, mut p => aiogram.types.Message.prepare(move x, mut p) })?
+        assert d.data.get_view("link_preview_options") is .Some(o) && std.json.encode(o) == r#"{"is_disabled":true}"#
+        assert d.data.get_view("date") is .Some(n) && n.as_i64() == .Some(1700000000)
+    }
+}
+test "files are taken out" {
+    provide { std.sys.Clock.Fixed } {
+        let file = aiogram.types.BufferedInputFile { data: [1, 2], filename: "a.txt" }
+        let d = deserialize_method(aiogram.methods.SendDocument { chat_id: .Some(.Id(1)), document: .File(.Buffered(move file)) })?
+        assert d.data.get_view("document") is .Some(.Str(s)) && s == "attach://file0"
+        assert d.files.len() == 1 && d.files[0].name == "file0" && d.files[0].file.filename() == .Some("a.txt")
+    }
+}

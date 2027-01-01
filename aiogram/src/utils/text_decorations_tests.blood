@@ -1,0 +1,193 @@
+// Ported from tests/test_utils/test_text_decorations.py.
+namespace aiogram.utils.text_decorations
+
+// (HTML or MarkdownV2, entity, markup of "test").
+priv const SINGLE: [(bool, str, str); 52] = [
+    (true, r#"{"type":"url","offset":0,"length":5}"#, "test"),
+    (true, r#"{"type":"text_link","offset":0,"length":5,"url":"https://aiogram.dev"}"#, "<a href=\"https://aiogram.dev\">test</a>"),
+    (true, r#"{"type":"text_link","offset":0,"length":5,"url":"https://a.b/?q=\"><b>x</b>&lt=1"}"#, "<a href=\"https://a.b/?q=&quot;&gt;&lt;b&gt;x&lt;/b&gt;&amp;lt=1\">test</a>"),
+    (true, r#"{"type":"pre","offset":0,"length":5,"language":"py\"><b>x</b>"}"#, "<pre><code class=\"language-py&quot;&gt;&lt;b&gt;x&lt;/b&gt;\">test</code></pre>"),
+    (true, r#"{"type":"custom_emoji","offset":0,"length":5,"custom_emoji_id":"1\"><b>"}"#, "<tg-emoji emoji-id=\"1&quot;&gt;&lt;b&gt;\">test</tg-emoji>"),
+    (true, r#"{"type":"bold","offset":0,"length":5}"#, "<b>test</b>"),
+    (true, r#"{"type":"italic","offset":0,"length":5}"#, "<i>test</i>"),
+    (true, r#"{"type":"code","offset":0,"length":5}"#, "<code>test</code>"),
+    (true, r#"{"type":"pre","offset":0,"length":5}"#, "<pre>test</pre>"),
+    (true, r#"{"type":"pre","offset":0,"length":5,"language":"python"}"#, "<pre><code class=\"language-python\">test</code></pre>"),
+    (true, r#"{"type":"underline","offset":0,"length":5}"#, "<u>test</u>"),
+    (true, r#"{"type":"strikethrough","offset":0,"length":5}"#, "<s>test</s>"),
+    (true, r#"{"type":"hashtag","offset":0,"length":5}"#, "test"),
+    (true, r#"{"type":"cashtag","offset":0,"length":5}"#, "test"),
+    (true, r#"{"type":"bot_command","offset":0,"length":5}"#, "test"),
+    (true, r#"{"type":"email","offset":0,"length":5}"#, "test"),
+    (true, r#"{"type":"phone_number","offset":0,"length":5}"#, "test"),
+    (true, r#"{"type":"bank_card_number","offset":0,"length":5}"#, "test"),
+    (true, r#"{"type":"ton_address","offset":0,"length":5}"#, "test"),
+    (true, r#"{"type":"text_mention","offset":0,"length":5,"user":{"id":42,"is_bot":false,"first_name":"Test"}}"#, "<a href=\"tg://user?id=42\">test</a>"),
+    (true, r#"{"type":"url","offset":0,"length":5}"#, "test"),
+    (true, r#"{"type":"spoiler","offset":0,"length":5}"#, "<tg-spoiler>test</tg-spoiler>"),
+    (true, r#"{"type":"custom_emoji","offset":0,"length":5,"custom_emoji_id":"42"}"#, "<tg-emoji emoji-id=\"42\">test</tg-emoji>"),
+    (true, r#"{"type":"text_link","offset":0,"length":5,"url":"https://aiogram.dev"}"#, "<a href=\"https://aiogram.dev\">test</a>"),
+    (true, r#"{"type":"blockquote","offset":0,"length":5}"#, "<blockquote>test</blockquote>"),
+    (true, r#"{"type":"expandable_blockquote","offset":0,"length":5}"#, "<blockquote expandable>test</blockquote>"),
+    (true, r#"{"type":"date_time","offset":0,"length":5,"unix_time":42,"date_time_format":"yMd"}"#, "<tg-time unix=\"42\" format=\"yMd\">test</tg-time>"),
+    (false, r#"{"type":"text_link","offset":0,"length":5,"url":"https://a.b/x_(y))*b*[c](https://e/\\"}"#, "[test](https://a.b/x_(y\\)\\)*b*[c](https://e/\\\\)"),
+    (false, r#"{"type":"pre","offset":0,"length":5,"language":"py```[x](https://e/)```"}"#, "```\ntest\n```"),
+    (false, r#"{"type":"pre","offset":0,"length":5,"language":"py thon"}"#, "```\ntest\n```"),
+    (false, r#"{"type":"bold","offset":0,"length":5}"#, "*test*"),
+    (false, r#"{"type":"italic","offset":0,"length":5}"#, "_\rtest_\r"),
+    (false, r#"{"type":"code","offset":0,"length":5}"#, "`test`"),
+    (false, r#"{"type":"pre","offset":0,"length":5}"#, "```\ntest\n```"),
+    (false, r#"{"type":"pre","offset":0,"length":5,"language":"python"}"#, "```python\ntest\n```"),
+    (false, r#"{"type":"underline","offset":0,"length":5}"#, "__\rtest__\r"),
+    (false, r#"{"type":"strikethrough","offset":0,"length":5}"#, "~test~"),
+    (false, r#"{"type":"hashtag","offset":0,"length":5}"#, "test"),
+    (false, r#"{"type":"cashtag","offset":0,"length":5}"#, "test"),
+    (false, r#"{"type":"bot_command","offset":0,"length":5}"#, "test"),
+    (false, r#"{"type":"email","offset":0,"length":5}"#, "test"),
+    (false, r#"{"type":"phone_number","offset":0,"length":5}"#, "test"),
+    (false, r#"{"type":"bank_card_number","offset":0,"length":5}"#, "test"),
+    (false, r#"{"type":"ton_address","offset":0,"length":5}"#, "test"),
+    (false, r#"{"type":"spoiler","offset":0,"length":5}"#, "||test||"),
+    (false, r#"{"type":"custom_emoji","offset":0,"length":5,"custom_emoji_id":"42"}"#, "![test](tg://emoji?id=42)"),
+    (false, r#"{"type":"text_mention","offset":0,"length":5,"user":{"id":42,"is_bot":false,"first_name":"Test"}}"#, "[test](tg://user?id=42)"),
+    (false, r#"{"type":"blockquote","offset":0,"length":5}"#, ">test"),
+    (false, r#"{"type":"expandable_blockquote","offset":0,"length":5}"#, ">test||"),
+    (false, r#"{"type":"date_time","offset":0,"length":5,"unix_time":42,"date_time_format":"yMd"}"#, "![test](tg://time?unix=42&format=yMd)"),
+    (true, r#"{"type":"date_time","offset":0,"length":5,"unix_time":42}"#, "<tg-time unix=\"42\">test</tg-time>"),
+    (false, r#"{"type":"date_time","offset":0,"length":5,"unix_time":42}"#, "![test](tg://time?unix=42)"),
+]
+// (HTML or MarkdownV2, before, after).
+priv const QUOTES: [(bool, str, str); 10] = [
+    (true, "test", "test"),
+    (true, "test < test", "test &lt; test"),
+    (true, "test > test", "test &gt; test"),
+    (true, "test & test", "test &amp; test"),
+    (true, "test @ test", "test @ test"),
+    (false, "test", "test"),
+    (false, "[test]", "\\[test\\]"),
+    (false, "test ` test", "test \\` test"),
+    (false, "test * test", "test \\* test"),
+    (false, "test _ test", "test \\_ test"),
+]
+// (HTML or MarkdownV2, text, entities, markup).
+priv const UNPARSED: [(bool, str, str, str); 26] = [
+    (true, "test", r#"[]"#, "test"),
+    (true, "test", r#"[]"#, "test"),
+    (true, "test1 test2 test3 test4 test5 test6 test7", r#"[{"type":"bold","offset":6,"length":29},{"type":"underline","offset":12,"length":5},{"type":"italic","offset":24,"length":5}]"#, "test1 <b>test2 <u>test3</u> test4 <i>test5</i> test6</b> test7"),
+    (true, "test1 test2 test3 test4 test5", r#"[{"type":"bold","offset":6,"length":17},{"type":"underline","offset":12,"length":5}]"#, "test1 <b>test2 <u>test3</u> test4</b> test5"),
+    (true, "test1 test2 test3 test4", r#"[{"type":"bold","offset":6,"length":11},{"type":"underline","offset":12,"length":5}]"#, "test1 <b>test2 <u>test3</u></b> test4"),
+    (true, "test1 test2 test3", r#"[{"type":"bold","offset":6,"length":5}]"#, "test1 <b>test2</b> test3"),
+    (true, "test1 test2", r#"[{"type":"bold","offset":0,"length":5}]"#, "<b>test1</b> test2"),
+    (true, "strike bold", r#"[{"type":"strikethrough","offset":0,"length":6},{"type":"bold","offset":7,"length":4}]"#, "<s>strike</s> <b>bold</b>"),
+    (true, "test", r#"[{"type":"strikethrough","offset":0,"length":5},{"type":"bold","offset":0,"length":5}]"#, "<s><b>test</b></s>"),
+    (true, "strikeboldunder", r#"[{"type":"strikethrough","offset":0,"length":15},{"type":"bold","offset":6,"length":9},{"type":"underline","offset":10,"length":5}]"#, "<s>strike<b>bold<u>under</u></b></s>"),
+    (true, "@username", r#"[{"type":"mention","offset":0,"length":9},{"type":"bold","offset":0,"length":9}]"#, "<b>@username</b>"),
+    (true, "/command", r#"[{"type":"bot_command","offset":0,"length":8},{"type":"bold","offset":0,"length":8}]"#, "<b>/command</b>"),
+    (true, "+1-212-555-0123", r#"[{"type":"phone_number","offset":0,"length":15},{"type":"bold","offset":0,"length":15}]"#, "<b>+1-212-555-0123</b>"),
+    (true, "test te👍🏿st test", r#"[{"type":"bold","offset":5,"length":8}]"#, "test <b>te👍🏿st</b> test"),
+    (true, "👋🏾 Hi!", r#"[{"type":"bold","offset":0,"length":8}]"#, "<b>👋🏾 Hi!</b>"),
+    (true, "#test", r#"[{"type":"hashtag","offset":0,"length":5},{"type":"bold","offset":0,"length":5}]"#, "<b>#test</b>"),
+    (true, "$$TEST", r#"[{"type":"cashtag","offset":0,"length":5},{"type":"bold","offset":0,"length":5}]"#, "<b>$$TEST</b>"),
+    (true, "test@example.com", r#"[{"type":"email","offset":0,"length":16},{"type":"bold","offset":0,"length":16}]"#, "<b>test@example.com</b>"),
+    (true, "test", r#"[{"type":"date_time","offset":0,"length":4,"unix_time":42}]"#, "<tg-time unix=\"42\">test</tg-time>"),
+    (true, "test", r#"[{"type":"date_time","offset":0,"length":4,"unix_time":42,"date_time_format":"yMd"}]"#, "<tg-time unix=\"42\" format=\"yMd\">test</tg-time>"),
+    (false, "quoted word\nafter", r#"[{"type":"blockquote","offset":0,"length":12},{"type":"italic","offset":7,"length":4}]"#, ">quoted _\rword_\r\nafter"),
+    (false, "a\n\nafter", r#"[{"type":"blockquote","offset":0,"length":3}]"#, ">a\n>\nafter"),
+    (false, "a\u{2028}b\nafter", r#"[{"type":"blockquote","offset":0,"length":4}]"#, ">a\u{2028}b\nafter"),
+    (false, "a\nb\nafter", r#"[{"type":"expandable_blockquote","offset":0,"length":4}]"#, ">a\n>b||\nafter"),
+    (false, "", r#"[{"type":"blockquote","offset":0,"length":0}]"#, ""),
+    (false, "", r#"[{"type":"expandable_blockquote","offset":0,"length":0}]"#, "||"),
+]
+
+priv fn unparse_as(html: bool, text: str, entities: [aiogram.types.MessageEntity]) -> str fails { aiogram.Error } {
+    if html { unparse(HTML, text, entities)? } else { unparse(MARKDOWN, text, entities)? }
+}
+priv fn entity(json: str) -> aiogram.types.MessageEntity fails { std.json.Bad } { std.json.decode(json)? }
+
+test "apply_entity wraps text into the markup of one entity" {
+    for c in SINGLE {
+        let e = entity(c.1)?
+        let got = if c.0 { apply_entity(HTML, e, "test")? } else { apply_entity(MARKDOWN, e, "test")? }
+        assert got == c.2
+    }
+}
+test "entities that stay as they are aren't escaped again" {
+    for kind in ["bank_card_number", "ton_address"] {
+        let e = aiogram.types.MessageEntity { r#type: kind.clone(), offset: 0, length: 8 }
+        assert apply_entity(HTML, e, "EQ_ab-c&")? == "EQ_ab-c&" && apply_entity(MARKDOWN, e, "EQ_ab-c&")? == "EQ_ab-c&"
+        assert unparse(HTML, "EQ_ab-c&", [e.clone()])? == HTML.quote("EQ_ab-c&")
+        assert unparse(MARKDOWN, "EQ_ab-c&", [e.clone()])? == MARKDOWN.quote("EQ_ab-c&")
+    }
+}
+test "date_time takes a Unix time" {
+    assert HTML.date_time("test", .Some(1704067200), .None) == r#"<tg-time unix="1704067200">test</tg-time>"#
+    assert HTML.date_time("test", .Some(1704067200), .Some("yMd")) == r#"<tg-time unix="1704067200" format="yMd">test</tg-time>"#
+    assert MARKDOWN.date_time("test", .Some(1704067200), .None) == "![test](tg://time?unix=1704067200)"
+    assert MARKDOWN.date_time("test", .Some(1704067200), .Some("yMd")) == "![test](tg://time?unix=1704067200&format=yMd)"
+}
+test "an unknown entity is escaped" {
+    assert apply_entity(HTML, aiogram.types.MessageEntity { r#type: "unknown", offset: 0, length: 5 }, "<test>")? == "&lt;test&gt;"
+}
+test "quote escapes plain text" { for c in QUOTES { assert (if c.0 { HTML.quote(c.1) } else { MARKDOWN.quote(c.1) }) == c.2 } }
+test "unparse gives the markup of every ported case" {
+    for c in UNPARSED {
+        let entities = std.json.decode<Vec<aiogram.types.MessageEntity>>(c.2)?
+        assert unparse_as(c.0, c.1, entities)? == c.3
+    }
+}
+
+// Not in Python's tests: what its code does with broken entities.
+priv fn bold(offset: i64, length: i64) -> aiogram.types.MessageEntity { aiogram.types.MessageEntity { r#type: "bold", offset, length } }
+priv fn message_of(r: Result<str, aiogram.Error>) -> str { match r { .Ok(s) => "ok: $s", .Err(e) => e.to_text() } }
+
+test "offsets count UTF-16 code units" {
+    assert unparse(HTML, "a😀b", [bold(1, 2)])? == "a<b>😀</b>b"
+    assert add_surrogates("a😀") == [0x61, 0xd83d, 0xde00]
+}
+test "an entity that cuts an emoji fails like Python's decoder" {
+    assert message_of(try unparse(HTML, "a😀b", [bold(0, 2)])) == "'utf-16-le' codec can't decode bytes in position 2-3: unexpected end of data"
+    assert message_of(try unparse(HTML, "😀b", [bold(1, 2)])) == "'utf-16-le' codec can't decode bytes in position 0-1: unexpected end of data"
+    assert message_of(try remove_surrogates([0xde00])) == "'utf-16-le' codec can't decode bytes in position 0-1: illegal encoding"
+    assert message_of(try remove_surrogates([0x61, 0xd83d, 0x61])) == "'utf-16-le' codec can't decode bytes in position 2-3: illegal UTF-16 surrogate"
+}
+test "overlapping, distant, empty and negative entities" {
+    assert unparse(HTML, "abcdef", [bold(0, 4), aiogram.types.MessageEntity { r#type: "italic", offset: 2, length: 4 }])? == "<b>ab<i>cdef</i></b>ef"
+    assert unparse(HTML, "abc", [bold(1, 100)])? == "a<b>bc</b>"
+    assert unparse(HTML, "abc", [bold(50, 3)])? == "abc<b></b>"
+    assert unparse(HTML, "abc", [bold(-1, 2)])? == "abc"
+    assert unparse(HTML, "abc", [bold(1, 0)])? == "a<b></b>bc"
+    // The whole text shows up twice; Python's `length or len(text)` does that.
+    assert unparse(HTML, "abc", [bold(0, 0)])? == "<b>abc</b>abc"
+    assert unparse(HTML, "abc", [bold(9_223_372_036_854_775_807, 9_223_372_036_854_775_807)])? == "abc<b></b>"
+}
+test "entities without what their type needs" {
+    let mention = aiogram.types.MessageEntity { r#type: "text_mention", offset: 0, length: 1 }
+    assert message_of(try unparse(HTML, "a", [mention.clone()])) == "'NoneType' object has no attribute 'id'"
+    let link = aiogram.types.MessageEntity { r#type: "text_link", offset: 0, length: 1 }
+    assert unparse(HTML, "a", [link.clone()])? == r#"<a href="None">a</a>"#
+    assert message_of(try unparse(MARKDOWN, "a", [link.clone()])) == "'NoneType' object has no attribute 'replace'"
+}
+
+/// Another dialect is another implementation.
+struct Plain {}
+impl TextDecoration for Plain {
+    fn link(_d: Self, value: str, link: str) -> str { "$value <$link>" }
+    fn bold(_d: Self, value: str) -> str { std.text.upper(value) }
+    fn italic(_d: Self, value: str) -> str { value.clone() }
+    fn code(_d: Self, value: str) -> str { value.clone() }
+    fn pre(_d: Self, value: str) -> str { value.clone() }
+    fn pre_language(_d: Self, value: str, _language: str) -> str { value.clone() }
+    fn underline(_d: Self, value: str) -> str { value.clone() }
+    fn strikethrough(_d: Self, value: str) -> str { value.clone() }
+    fn spoiler(_d: Self, value: str) -> str { value.clone() }
+    fn quote(_d: Self, value: str) -> str { value.clone() }
+    fn custom_emoji(_d: Self, value: str, _id: str) -> str { value.clone() }
+    fn blockquote(_d: Self, value: str) -> str { value.clone() }
+    fn expandable_blockquote(_d: Self, value: str) -> str { value.clone() }
+    fn date_time(_d: Self, value: str, _unix: Option<i64>, _format: Option<str>) -> str { value.clone() }
+}
+test "a program can bring its own markup" {
+    let link = aiogram.types.MessageEntity { r#type: "text_link", offset: 2, length: 1, url: .Some("x") }
+    assert unparse(Plain {}, "a b", [bold(0, 1), move link])? == "A b <x>"
+    assert unparse(HtmlDecoration { bold_tag: "strong" }, "a", [bold(0, 1)])? == "<strong>a</strong>"
+}

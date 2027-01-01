@@ -1,0 +1,617 @@
+/// Builds formatted messages out of nodes, without markup and without escaping.
+///
+/// ```blood
+/// let content = aiogram.utils.formatting.text(("Hello, ", aiogram.utils.formatting.bold(name), "!"))
+/// let k = content.as_kwargs()
+/// bot.send_message(chat_id: .Some(.Id(1)), text: move k.text, entities: .Some(move k.entities), parse_mode: move k.parse_mode)?
+/// ```
+namespace aiogram.utils.formatting
+
+/// A piece of a [[Text]]: plain text or another element.
+@derive(Eq)
+pub enum Node { Str(str), Text(Text) }
+
+/// What an element needs besides its content, such as the URL of a link.
+@derive(Eq)
+pub enum Param {
+    None,
+    Str(str),
+    Int(i64),
+    User(aiogram.types.User),
+    /// A user that [[Text.from_entities]] found; Python keeps it as a `dict`, which differs from a
+    /// `User` when elements are compared or printed.
+    UserFields(aiogram.types.User),
+}
+
+/// An element: nodes with at most one entity around them. Python's `Text`, `Bold`, `TextLink` and
+/// the other classes are one type here, and [[text]], [[bold]], [[text_link]] are its constructors.
+@derive(Eq)
+pub struct Text {
+    /// Type of the entity, such as `bold`; empty for a plain `Text`.
+    priv kind: str,
+    priv body: Vec<Node>,
+    priv params: Vec<(str, Param)>,
+}
+
+/// What can be put into an element: text, an integer, another element, a [[Node]], and a `Vec` or a
+/// tuple of them: `bold(("Total: ", 5u64))`.
+pub trait Content { fn into_nodes(move x: Self) -> Vec<Node>; }
+
+impl Content for str { fn into_nodes(move x: Self) -> Vec<Node> { [.Str(move x)] } }
+impl Content for i64 { fn into_nodes(move x: Self) -> Vec<Node> { [.Str("$x")] } }
+impl Content for u64 { fn into_nodes(move x: Self) -> Vec<Node> { [.Str("$x")] } }
+impl Content for Text { fn into_nodes(move x: Self) -> Vec<Node> { [.Text(move x)] } }
+impl Content for Node { fn into_nodes(move x: Self) -> Vec<Node> { [move x] } }
+impl Content for () { fn into_nodes(move _x: Self) -> Vec<Node> { [] } }
+impl<T: Content> Content for Vec<T> {
+    fn into_nodes(move x: Self) -> Vec<Node> {
+        let out: Vec<Node> = []
+        for one in move x { out.append_move(Content.into_nodes<T>(move one)) }
+        move out
+    }
+}
+impl<A: Content, B: Content> Content for (A, B) {
+    fn into_nodes(move x: Self) -> Vec<Node> {
+        let (a, b) = move x
+        let out = Content.into_nodes<A>(move a)
+        out.append_move(Content.into_nodes<B>(move b))
+        move out
+    }
+}
+impl<A: Content, B: Content, C: Content> Content for (A, B, C) {
+    fn into_nodes(move x: Self) -> Vec<Node> {
+        let (a, b, c) = move x
+        let out = Content.into_nodes<A>(move a)
+        out.append_move(Content.into_nodes<B>(move b))
+        out.append_move(Content.into_nodes<C>(move c))
+        move out
+    }
+}
+impl<A: Content, B: Content, C: Content, D: Content> Content for (A, B, C, D) {
+    fn into_nodes(move x: Self) -> Vec<Node> {
+        let (a, b, c, d) = move x
+        let out = Content.into_nodes<A>(move a)
+        out.append_move(Content.into_nodes<B>(move b))
+        out.append_move(Content.into_nodes<C>(move c))
+        out.append_move(Content.into_nodes<D>(move d))
+        move out
+    }
+}
+impl<A: Content, B: Content, C: Content, D: Content, E: Content> Content for (A, B, C, D, E) {
+    fn into_nodes(move x: Self) -> Vec<Node> {
+        let (a, b, c, d, e) = move x
+        let out = Content.into_nodes<A>(move a)
+        out.append_move(Content.into_nodes<B>(move b))
+        out.append_move(Content.into_nodes<C>(move c))
+        out.append_move(Content.into_nodes<D>(move d))
+        out.append_move(Content.into_nodes<E>(move e))
+        move out
+    }
+}
+impl<A: Content, B: Content, C: Content, D: Content, E: Content, F: Content> Content for (A, B, C, D, E, F) {
+    fn into_nodes(move x: Self) -> Vec<Node> {
+        let (a, b, c, d, e, f) = move x
+        let out = Content.into_nodes<A>(move a)
+        out.append_move(Content.into_nodes<B>(move b))
+        out.append_move(Content.into_nodes<C>(move c))
+        out.append_move(Content.into_nodes<D>(move d))
+        out.append_move(Content.into_nodes<E>(move e))
+        out.append_move(Content.into_nodes<F>(move f))
+        move out
+    }
+}
+impl<A: Content, B: Content, C: Content, D: Content, E: Content, F: Content, G: Content> Content for (A, B, C, D, E, F, G) {
+    fn into_nodes(move x: Self) -> Vec<Node> {
+        let (a, b, c, d, e, f, g) = move x
+        let out = Content.into_nodes<A>(move a)
+        out.append_move(Content.into_nodes<B>(move b))
+        out.append_move(Content.into_nodes<C>(move c))
+        out.append_move(Content.into_nodes<D>(move d))
+        out.append_move(Content.into_nodes<E>(move e))
+        out.append_move(Content.into_nodes<F>(move f))
+        out.append_move(Content.into_nodes<G>(move g))
+        move out
+    }
+}
+impl<A: Content, B: Content, C: Content, D: Content, E: Content, F: Content, G: Content, H: Content> Content for (A, B, C, D, E, F, G, H) {
+    fn into_nodes(move x: Self) -> Vec<Node> {
+        let (a, b, c, d, e, f, g, h) = move x
+        let out = Content.into_nodes<A>(move a)
+        out.append_move(Content.into_nodes<B>(move b))
+        out.append_move(Content.into_nodes<C>(move c))
+        out.append_move(Content.into_nodes<D>(move d))
+        out.append_move(Content.into_nodes<E>(move e))
+        out.append_move(Content.into_nodes<F>(move f))
+        out.append_move(Content.into_nodes<G>(move g))
+        out.append_move(Content.into_nodes<H>(move h))
+        move out
+    }
+}
+impl<A: Content, B: Content, C: Content, D: Content, E: Content, F: Content, G: Content, H: Content, I: Content> Content for (A, B, C, D, E, F, G, H, I) {
+    fn into_nodes(move x: Self) -> Vec<Node> {
+        let (a, b, c, d, e, f, g, h, i) = move x
+        let out = Content.into_nodes<A>(move a)
+        out.append_move(Content.into_nodes<B>(move b))
+        out.append_move(Content.into_nodes<C>(move c))
+        out.append_move(Content.into_nodes<D>(move d))
+        out.append_move(Content.into_nodes<E>(move e))
+        out.append_move(Content.into_nodes<F>(move f))
+        out.append_move(Content.into_nodes<G>(move g))
+        out.append_move(Content.into_nodes<H>(move h))
+        out.append_move(Content.into_nodes<I>(move i))
+        move out
+    }
+}
+impl<A: Content, B: Content, C: Content, D: Content, E: Content, F: Content, G: Content, H: Content, I: Content, J: Content> Content for (A, B, C, D, E, F, G, H, I, J) {
+    fn into_nodes(move x: Self) -> Vec<Node> {
+        let (a, b, c, d, e, f, g, h, i, j) = move x
+        let out = Content.into_nodes<A>(move a)
+        out.append_move(Content.into_nodes<B>(move b))
+        out.append_move(Content.into_nodes<C>(move c))
+        out.append_move(Content.into_nodes<D>(move d))
+        out.append_move(Content.into_nodes<E>(move e))
+        out.append_move(Content.into_nodes<F>(move f))
+        out.append_move(Content.into_nodes<G>(move g))
+        out.append_move(Content.into_nodes<H>(move h))
+        out.append_move(Content.into_nodes<I>(move i))
+        out.append_move(Content.into_nodes<J>(move j))
+        move out
+    }
+}
+impl<A: Content, B: Content, C: Content, D: Content, E: Content, F: Content, G: Content, H: Content, I: Content, J: Content, K: Content> Content for (A, B, C, D, E, F, G, H, I, J, K) {
+    fn into_nodes(move x: Self) -> Vec<Node> {
+        let (a, b, c, d, e, f, g, h, i, j, k) = move x
+        let out = Content.into_nodes<A>(move a)
+        out.append_move(Content.into_nodes<B>(move b))
+        out.append_move(Content.into_nodes<C>(move c))
+        out.append_move(Content.into_nodes<D>(move d))
+        out.append_move(Content.into_nodes<E>(move e))
+        out.append_move(Content.into_nodes<F>(move f))
+        out.append_move(Content.into_nodes<G>(move g))
+        out.append_move(Content.into_nodes<H>(move h))
+        out.append_move(Content.into_nodes<I>(move i))
+        out.append_move(Content.into_nodes<J>(move j))
+        out.append_move(Content.into_nodes<K>(move k))
+        move out
+    }
+}
+impl<A: Content, B: Content, C: Content, D: Content, E: Content, F: Content, G: Content, H: Content, I: Content, J: Content, K: Content, L: Content> Content for (A, B, C, D, E, F, G, H, I, J, K, L) {
+    fn into_nodes(move x: Self) -> Vec<Node> {
+        let (a, b, c, d, e, f, g, h, i, j, k, l) = move x
+        let out = Content.into_nodes<A>(move a)
+        out.append_move(Content.into_nodes<B>(move b))
+        out.append_move(Content.into_nodes<C>(move c))
+        out.append_move(Content.into_nodes<D>(move d))
+        out.append_move(Content.into_nodes<E>(move e))
+        out.append_move(Content.into_nodes<F>(move f))
+        out.append_move(Content.into_nodes<G>(move g))
+        out.append_move(Content.into_nodes<H>(move h))
+        out.append_move(Content.into_nodes<I>(move i))
+        out.append_move(Content.into_nodes<J>(move j))
+        out.append_move(Content.into_nodes<K>(move k))
+        out.append_move(Content.into_nodes<L>(move l))
+        move out
+    }
+}
+
+priv fn element<C: Content>(kind: str, move body: C, move params: Vec<(str, Param)> = []) -> Text {
+    Text { kind: kind.clone(), body: Content.into_nodes<C>(move body), params: move params }
+}
+
+/// Simple text element.
+pub fn text<C: Content>(move body: C) -> Text { element<C>("", move body) }
+/// Bot command, such as `/start`.
+pub fn bot_command<C: Content>(move body: C) -> Text { element<C>("bot_command", move body) }
+/// URL shown as it is.
+pub fn url<C: Content>(move body: C) -> Text { element<C>("url", move body) }
+/// Email address.
+pub fn email<C: Content>(move body: C) -> Text { element<C>("email", move body) }
+/// Phone number.
+pub fn phone_number<C: Content>(move body: C) -> Text { element<C>("phone_number", move body) }
+/// Bank card number.
+pub fn bank_card_number<C: Content>(move body: C) -> Text { element<C>("bank_card_number", move body) }
+/// Address in the TON blockchain.
+pub fn ton_address<C: Content>(move body: C) -> Text { element<C>("ton_address", move body) }
+/// Bold text.
+pub fn bold<C: Content>(move body: C) -> Text { element<C>("bold", move body) }
+/// Italic text.
+pub fn italic<C: Content>(move body: C) -> Text { element<C>("italic", move body) }
+/// Underlined text.
+pub fn underline<C: Content>(move body: C) -> Text { element<C>("underline", move body) }
+/// Strikethrough text.
+pub fn strikethrough<C: Content>(move body: C) -> Text { element<C>("strikethrough", move body) }
+/// Spoiler.
+pub fn spoiler<C: Content>(move body: C) -> Text { element<C>("spoiler", move body) }
+/// Mono-width text.
+pub fn code<C: Content>(move body: C) -> Text { element<C>("code", move body) }
+/// Block quotation.
+pub fn block_quote<C: Content>(move body: C) -> Text { element<C>("blockquote", move body) }
+/// Block quotation that is collapsed at first.
+pub fn expandable_block_quote<C: Content>(move body: C) -> Text { element<C>("expandable_blockquote", move body) }
+/// Hashtag; `#` is added when it is missing.
+pub fn hash_tag(tag: str) -> Text { element<str>("hashtag", prefixed(tag, "#")) }
+/// Cashtag; `$$` is added when it is missing.
+pub fn cash_tag(tag: str) -> Text { element<str>("cashtag", prefixed(tag, "$$")) }
+/// Mono-width block, highlighted as `language` when it is given.
+pub fn pre<C: Content>(move body: C, language: Option<str> = .None) -> Text { element<C>("pre", move body, [("language", str_param(language))]) }
+/// Text that opens `url`.
+pub fn text_link<C: Content>(move body: C, url: str) -> Text { element<C>("text_link", move body, [("url", .Str(url.clone()))]) }
+/// Mention of a user without a username.
+pub fn text_mention<C: Content>(move body: C, user: aiogram.types.User) -> Text { element<C>("text_mention", move body, [("user", .User(user.clone()))]) }
+/// Custom emoji; the body is the ordinary emoji shown where it isn't supported.
+pub fn custom_emoji<C: Content>(move body: C, custom_emoji_id: str) -> Text {
+    element<C>("custom_emoji", move body, [("custom_emoji_id", .Str(custom_emoji_id.clone()))])
+}
+/// A moment, shown to each user in their time zone. The body is what older clients show.
+pub fn date_time<C: Content>(move body: C, unix_time: i64, date_time_format: Option<str> = .None) -> Text {
+    element<C>("date_time", move body, [("unix_time", .Int(unix_time)), ("date_time_format", str_param(date_time_format))])
+}
+
+priv fn prefixed(tag: str, prefix: str) -> str { if tag.starts_with(prefix) { tag.clone() } else { "$prefix$tag" } }
+priv fn str_param(s: Option<str>) -> Param { match s { .Some(x) => .Str(x.clone()), .None => .None } }
+
+/// Type of its entity; empty for a plain `Text`.
+pub fn Text.kind(t: Text) -> view str from { t } { t.kind }
+pub fn Text.body(t: Text) -> [Node] from { t } { t.body }
+/// Takes the nodes out, for example to wrap them into another element.
+pub fn Text.into_body(move t: Text) -> Vec<Node> { move t.body }
+pub fn Text.param(t: Text, name: str) -> Option<view Param> from { t } {
+    for i in 0..t.params.len() { if t.params[i].0 == name { return .Some(t.params[i].1) } }
+    .None
+}
+/// The element with a parameter added or replaced. Names other than the fields of an entity stay in
+/// the element and aren't sent.
+pub fn Text.with_param(move t: Text, name: str, move value: Param) -> Text {
+    for i in 0..t.params.len() {
+        if t.params[i].0 == name {
+            t.params[i].1 = move value
+            return move t
+        }
+    }
+    t.params.push((name.clone(), move value))
+    move t
+}
+
+/// An element of the same type with the same parameters and another body. Fails when the element is
+/// a hashtag or a cashtag and the body isn't exactly one string.
+pub fn Text.replace<C: Content>(t: Text, move body: C) -> Text fails { aiogram.Error } {
+    rebuilt(t.kind, Content.into_nodes<C>(move body), t.params.clone())?
+}
+// What calling the class does in Python, checks included.
+priv fn rebuilt(kind: str, move body: Vec<Node>, move params: Vec<(str, Param)>) -> Text fails { aiogram.Error } {
+    if kind is "hashtag" | "cashtag" {
+        let (name, prefix) = if kind == "hashtag" { ("Hashtag", "#") } else { ("Cashtag", "$$") }
+        if body.len() != 1 { fail .Misuse { message: "$name can contain only one element" } }
+        body = match body[0] {
+            .Str(s) => [.Str(prefixed(s, prefix))],
+            .Text(_) => fail .Misuse { message: "$name can contain only string" },
+        }
+    }
+    Text { kind: kind.clone(), body: move body, params: move params }
+}
+
+/// Reads text with entities, such as `message.text` and `message.entities`, as an element. Fails when
+/// an entity cuts a surrogate pair, or a hashtag or cashtag has entities inside.
+pub fn Text.from_entities(text: str, entities: [aiogram.types.MessageEntity]) -> Text fails { aiogram.Error } {
+    let units = aiogram.utils.text_decorations.add_surrogates(text)
+    let order = aiogram.utils.text_decorations.sorted_by_offset(entities)
+    Text { kind: "", body: nodes_between(units, entities, order, 0, 0)?, params: [] }
+}
+// The same walk as `text_decorations.unparse`, including what it does with overlaps and `end == 0`.
+priv fn nodes_between(units: [u16], entities: [aiogram.types.MessageEntity], order: [u64], start: i64, end: i64) -> Vec<Node> fails { aiogram.Error } {
+    let out: Vec<Node> = []
+    let offset = start
+    let limit = if end == 0 { units.len().to_i64() } else { end }
+    for n in 0..order.len() {
+        let e = entities[order[n]]
+        if e.offset < offset { continue }
+        if e.offset > offset { out.push(.Str(plain(units, offset, e.offset)?)) }
+        offset = aiogram.utils.text_decorations.entity_end(e.offset, e.length)
+        let inside = aiogram.utils.text_decorations.nested_entities(entities, order[n + 1..], offset)
+        out.push(.Text(apply_entity(e, nodes_between(units, entities, inside, e.offset, offset)?)?))
+    }
+    if offset < limit { out.push(.Str(plain(units, offset, limit)?)) }
+    move out
+}
+priv fn plain(units: [u16], from: i64, to: i64) -> str fails { aiogram.Error } {
+    aiogram.utils.text_decorations.remove_surrogates(aiogram.utils.text_decorations.slice_units(units, from, to))?
+}
+priv const KNOWN_KINDS: str = " hashtag cashtag bot_command url email phone_number bank_card_number ton_address bold italic underline strikethrough spoiler code pre text_link text_mention custom_emoji blockquote expandable_blockquote date_time "
+priv fn apply_entity(e: aiogram.types.MessageEntity, move nodes: Vec<Node>) -> Text fails { aiogram.Error } {
+    let kind = if KNOWN_KINDS.contains(" ${e.r#type} ") { e.r#type.clone() } else { "" }
+    rebuilt(kind, move nodes, [
+        ("url", str_param(e.url)),
+        ("user", match aiogram.types.peek(e.user) { .Some(u) => .UserFields(u.to_owned()), .None => .None }),
+        ("language", str_param(e.language)),
+        ("custom_emoji_id", str_param(e.custom_emoji_id)),
+        ("unix_time", match e.unix_time { .Some(n) => .Int(n), .None => .None }),
+        ("date_time_format", str_param(e.date_time_format)),
+    ])?
+}
+
+/// Text and entities of the message, entities sorted by offset.
+pub fn Text.render(t: Text) -> (str, Vec<aiogram.types.MessageEntity>) {
+    let out = ""
+    let entities: Vec<aiogram.types.MessageEntity> = []
+    let _ = render_into(t, 0, mut out, mut entities)
+    entities.sort_by { a, b => a.offset.cmp(b.offset) }
+    (move out, move entities)
+}
+// Returns the offset after the element.
+priv fn render_into(t: Text, start: i64, mut out: str, mut entities: Vec<aiogram.types.MessageEntity>) -> i64 {
+    let offset = start
+    for node in t.body {
+        match node {
+            .Str(s) => {
+                out.push(s)
+                offset += sizeof(s)
+            },
+            .Text(inner) => { offset = render_into(inner, offset, mut out, mut entities) },
+        }
+    }
+    if t.kind.len() > 0 {
+        entities.push(aiogram.types.MessageEntity {
+            r#type: t.kind.clone(), offset: start, length: offset - start,
+            url: t.text_param("url"), language: t.text_param("language"), custom_emoji_id: t.text_param("custom_emoji_id"),
+            date_time_format: t.text_param("date_time_format"),
+            user: match t.param("user") { .Some(.User(u)) | .Some(.UserFields(u)) => .Some(aiogram.types.Ref.new(u.clone())), _ => .None },
+            unix_time: match t.param("unix_time") { .Some(.Int(n)) => .Some(n), _ => .None },
+        })
+    }
+    offset
+}
+priv fn Text.text_param(t: Text, name: str) -> Option<str> { match t.param(name) { .Some(.Str(s)) => .Some(s.clone()), _ => .None } }
+
+/// Length in UTF-16 code units, which is how Telegram counts.
+pub fn sizeof(s: str) -> i64 {
+    let n: i64 = 0
+    for c in s.chars() { n += if c > 0xffff { 2 } else { 1 } }
+    n
+}
+/// Length of the rendered text in UTF-16 code units.
+pub fn Text.len(t: Text) -> i64 {
+    let n: i64 = 0
+    for node in t.body { n += match node { .Str(s) => sizeof(s), .Text(inner) => inner.len() } }
+    n
+}
+
+/// Arguments for a call that takes `text`. `parse_mode` is `.None`, so that the bot's default parse
+/// mode doesn't touch the text; with `replace_parse_mode: false` it stays `.Default`.
+pub struct TextKwargs { pub text: str, pub entities: Vec<aiogram.types.MessageEntity>, pub parse_mode: aiogram.types.Def<str> }
+pub struct CaptionKwargs { pub caption: Option<str>, pub caption_entities: Option<Vec<aiogram.types.MessageEntity>>, pub parse_mode: aiogram.types.Def<str> }
+pub struct PollQuestionKwargs { pub question: str, pub question_entities: Option<Vec<aiogram.types.MessageEntity>>, pub question_parse_mode: aiogram.types.Def<str> }
+pub struct PollExplanationKwargs { pub explanation: Option<str>, pub explanation_entities: Option<Vec<aiogram.types.MessageEntity>>, pub explanation_parse_mode: aiogram.types.Def<str> }
+pub struct GiftTextKwargs { pub text: Option<str>, pub text_entities: Option<Vec<aiogram.types.MessageEntity>>, pub text_parse_mode: aiogram.types.Def<str> }
+
+priv fn mode(replace: bool) -> aiogram.types.Def<str> { if replace { .None } else { .Default } }
+
+pub fn Text.as_kwargs(t: Text, replace_parse_mode: bool = true) -> TextKwargs {
+    let (text, entities) = t.render()
+    TextKwargs { text: move text, entities: move entities, parse_mode: mode(replace_parse_mode) }
+}
+/// Arguments for a call that takes a caption, such as `send_photo`.
+pub fn Text.as_caption_kwargs(t: Text, replace_parse_mode: bool = true) -> CaptionKwargs {
+    let (text, entities) = t.render()
+    CaptionKwargs { caption: .Some(move text), caption_entities: .Some(move entities), parse_mode: mode(replace_parse_mode) }
+}
+/// The question of `send_poll`.
+pub fn Text.as_poll_question_kwargs(t: Text, replace_parse_mode: bool = true) -> PollQuestionKwargs {
+    let (text, entities) = t.render()
+    PollQuestionKwargs { question: move text, question_entities: .Some(move entities), question_parse_mode: mode(replace_parse_mode) }
+}
+/// The explanation of `send_poll`.
+pub fn Text.as_poll_explanation_kwargs(t: Text, replace_parse_mode: bool = true) -> PollExplanationKwargs {
+    let (text, entities) = t.render()
+    PollExplanationKwargs { explanation: .Some(move text), explanation_entities: .Some(move entities), explanation_parse_mode: mode(replace_parse_mode) }
+}
+/// The text of `send_gift`.
+pub fn Text.as_gift_text_kwargs(t: Text, replace_parse_mode: bool = true) -> GiftTextKwargs {
+    let (text, entities) = t.render()
+    GiftTextKwargs { text: .Some(move text), text_entities: .Some(move entities), text_parse_mode: mode(replace_parse_mode) }
+}
+
+/// The element as HTML markup.
+pub fn Text.as_html(t: Text) -> str fails { aiogram.Error } {
+    let (text, entities) = t.render()
+    aiogram.utils.text_decorations.unparse(aiogram.utils.text_decorations.HTML, text, entities)?
+}
+/// The element as MarkdownV2 markup.
+pub fn Text.as_markdown(t: Text) -> str fails { aiogram.Error } {
+    let (text, entities) = t.render()
+    aiogram.utils.text_decorations.unparse(aiogram.utils.text_decorations.MARKDOWN, text, entities)?
+}
+
+/// The tree of elements as Python code.
+pub fn Text.as_pretty_string(t: Text, indent: bool = false) -> str {
+    let sep = if indent { ",\n" } else { ", " }
+    let args: Vec<str> = []
+    for node in t.body { args.push(match node { .Str(s) => aiogram.utils.pyrepr.text(s), .Text(inner) => inner.as_pretty_string(indent) }) }
+    for p in t.params { if !(p.1 is .None) { args.push("${p.0}=${param_repr(p.1)}") } }
+    let inner = std.text.join(args, sep)
+    if indent {
+        // `textwrap.indent` leaves blank lines alone.
+        let out = "\n"
+        for line in inner.split("\n") { if line.len() > 0 { out.push("    $line\n") } else { out.push("\n") } }
+        inner = move out
+    }
+    "${class_name(t.kind)}($inner)"
+}
+priv fn param_repr(p: Param) -> str {
+    match p {
+        .None => "None",
+        .Str(s) => aiogram.utils.pyrepr.text(s),
+        .Int(n) => "$n",
+        .User(u) => "User(${user_fields(u, "", "=")})",
+        .UserFields(u) => "{${user_fields(u, "'", "': ")}}",
+    }
+}
+priv fn user_fields(u: aiogram.types.User, before: str, after: str) -> str {
+    let all: Vec<(str, str)> = [
+        ("id", "${u.id}"), ("is_bot", flag(.Some(u.is_bot))), ("first_name", aiogram.utils.pyrepr.text(u.first_name)), ("last_name", word(u.last_name)),
+        ("username", word(u.username)), ("language_code", word(u.language_code)), ("is_premium", flag(u.is_premium)),
+        ("added_to_attachment_menu", flag(u.added_to_attachment_menu)), ("can_join_groups", flag(u.can_join_groups)),
+        ("can_read_all_group_messages", flag(u.can_read_all_group_messages)), ("supports_guest_queries", flag(u.supports_guest_queries)),
+        ("supports_inline_queries", flag(u.supports_inline_queries)), ("can_connect_to_business", flag(u.can_connect_to_business)),
+        ("has_main_web_app", flag(u.has_main_web_app)), ("has_topics_enabled", flag(u.has_topics_enabled)),
+        ("allows_users_to_create_topics", flag(u.allows_users_to_create_topics)), ("can_manage_bots", flag(u.can_manage_bots)),
+        ("supports_join_request_queries", flag(u.supports_join_request_queries)),
+    ]
+    std.text.join([ "$before${f.0}$after${f.1}" for f in all ], ", ")
+}
+priv fn flag(b: Option<bool>) -> str { match b { .Some(x) => if x { "True" } else { "False" }, .None => "None" } }
+priv fn word(s: Option<str>) -> str { match s { .Some(x) => aiogram.utils.pyrepr.text(x), .None => "None" } }
+priv fn class_name(kind: str) -> str {
+    match kind {
+        "" => "Text",
+        "hashtag" => "HashTag",
+        "cashtag" => "CashTag",
+        "blockquote" => "BlockQuote",
+        "expandable_blockquote" => "ExpandableBlockQuote",
+        _ => {
+            let out = ""
+            for word in kind.split("_") { out.push("${std.text.ascii_upper_str(word[..1].clone())}${word[1..]}") }
+            move out
+        },
+    }
+}
+
+/// Python's `t + other`: joins two elements of the same type and parameters into one, appends a
+/// string to a plain `Text`, and puts anything else side by side in a new `Text`.
+///
+/// Two hashtags don't join: that fails, as it does in Python.
+pub fn Text.add<C: Content>(move t: Text, move other: C) -> Text fails { aiogram.Error } {
+    let nodes = Content.into_nodes<C>(move other)
+    for node in move nodes { t = add_node(move t, move node)? }
+    move t
+}
+priv fn add_node(move t: Text, move other: Node) -> Text fails { aiogram.Error } {
+    let same = match other { .Text(o) => o.kind == t.kind && same_params(o.params, t.params), .Str(_) => t.kind.is_empty() }
+    if !same { return Text { kind: "", body: [.Text(move t), move other], params: [] } }
+    let Text { kind, body, params } = move t
+    match move other {
+        .Str(s) => body.push(.Str(move s)),
+        .Text(o) => body.append_move(Text.into_body(move o)),
+    }
+    rebuilt(kind, move body, move params)?
+}
+// `dict` equality: the order doesn't matter.
+priv fn same_params(a: [(str, Param)], b: [(str, Param)]) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a {
+        let found = false
+        for y in b { if x.0 == y.0 && x.1 == y.1 { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+/// Python's `t[start:stop]`, entities included. Positions are UTF-16 code units, except inside plain
+/// strings, where Python counts characters; so a cut after an emoji can be off, here as there.
+///
+/// Fails when the cut leaves a hashtag or a cashtag inside without text.
+pub fn Text.slice(t: Text, start: Option<i64> = .None, stop: Option<i64> = .None) -> Text fails { aiogram.Error } {
+    let from = start ?? 0
+    if from == 0 && stop is .None { return rebuilt(t.kind, t.body.clone(), t.params.clone())? }
+    let to = stop ?? t.len()
+    if from == to { return rebuilt(t.kind, [], t.params.clone())? }
+    let nodes: Vec<Node> = []
+    let position: i64 = 0
+    for node in t.body {
+        let size = match node { .Str(s) => char_count(s), .Text(inner) => inner.len() }
+        let current = position
+        position += size
+        if position < from { continue }
+        if current > to { break }
+        let a = std.num.max(0, from - current)
+        let b = std.num.min(size, to - current)
+        match node {
+            .Str(s) => {
+                let part = char_slice(s, a, b)
+                if part.len() > 0 { nodes.push(.Str(move part)) }
+            },
+            .Text(inner) => {
+                let part = inner.slice(.Some(a), .Some(b))?
+                if part.len() > 0 { nodes.push(.Text(move part)) }
+            },
+        }
+    }
+    rebuilt(t.kind, move nodes, t.params.clone())?
+}
+priv fn char_count(s: str) -> i64 {
+    let n: i64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+// `0 <= from` and `0 <= to` always hold here.
+priv fn char_slice(s: str, from: i64, to: i64) -> str {
+    let out = ""
+    let i: i64 = 0
+    for c in s.chars() {
+        if i >= from && i < to { std.text.push_char(mut out, c) }
+        i += 1
+    }
+    move out
+}
+
+/// How [[as_line]] joins its items.
+pub struct LineOptions { pub end: str = "\n", pub sep: str = "" }
+/// How [[as_list]] joins its items.
+pub struct ListOptions { pub sep: str = "\n" }
+/// The marker of [[as_marked_list]].
+pub struct MarkedOptions { pub marker: str = "- " }
+/// Numbers of [[as_numbered_list]]: `fmt` is a Python format string such as `{}. ` or `{:02d}) `.
+pub struct NumberedOptions { pub start: i64 = 1, pub fmt: str = "{}. " }
+
+priv fn no_items() -> aiogram.Error { .Misuse { message: "tuple index out of range" } }
+
+/// Puts the items on one line and ends it: `as_line(("a", "b"), sep: " ")`. Fails when `sep` is set
+/// and there are no items.
+pub fn as_line<C: Content>(move items: C, options: LineOptions = LineOptions {}) -> Text fails { aiogram.Error } {
+    let nodes = Content.into_nodes<C>(move items)
+    if options.sep.len() > 0 { nodes = separated(move nodes, options.sep)? }
+    nodes.push(.Str(options.end.clone()))
+    text(move nodes)
+}
+/// Puts each item on a line of its own. Fails without items, as the other lists do.
+pub fn as_list<C: Content>(move items: C, options: ListOptions = ListOptions {}) -> Text fails { aiogram.Error } {
+    text(separated(Content.into_nodes<C>(move items), options.sep)?)
+}
+priv fn separated(move items: Vec<Node>, sep: str) -> Vec<Node> fails { aiogram.Error } {
+    if items.is_empty() { fail no_items() }
+    let out: Vec<Node> = []
+    for one in move items {
+        if out.len() > 0 { out.push(.Str(sep.clone())) }
+        out.push(move one)
+    }
+    move out
+}
+/// A list with the same marker before each item.
+pub fn as_marked_list<C: Content>(move items: C, options: MarkedOptions = MarkedOptions {}) -> Text fails { aiogram.Error } {
+    let out: Vec<Node> = []
+    let nodes = Content.into_nodes<C>(move items)
+    for one in move nodes { out.push(.Text(text((options.marker.clone(), move one)))) }
+    as_list(move out)?
+}
+/// A list with a number before each item.
+pub fn as_numbered_list<C: Content>(move items: C, options: NumberedOptions = NumberedOptions {}) -> Text fails { aiogram.Error } {
+    let out: Vec<Node> = []
+    let number = options.start
+    let nodes = Content.into_nodes<C>(move items)
+    for one in move nodes {
+        out.push(.Text(text((aiogram.utils.pyformat.with_index(options.fmt, number)?, move one))))
+        number += 1
+    }
+    as_list(move out)?
+}
+/// A title and a body below it.
+pub fn as_section<T: Content, C: Content>(move title: T, move body: C) -> Text { text((move title, "\n", move body)) }
+/// A title and a marked list below it.
+pub fn as_marked_section<T: Content, C: Content>(move title: T, move body: C, options: MarkedOptions = MarkedOptions {}) -> Text fails { aiogram.Error } {
+    as_section(move title, as_marked_list<C>(move body, options)?)
+}
+/// A title and a numbered list below it.
+pub fn as_numbered_section<T: Content, C: Content>(move title: T, move body: C, options: NumberedOptions = NumberedOptions {}) -> Text fails { aiogram.Error } {
+    as_section(move title, as_numbered_list<C>(move body, options)?)
+}
+/// `<b>{key}:</b> {value}`.
+pub fn as_key_value<K: Content, V: Content>(move key: K, move value: V) -> Text { text((bold((move key, ":")), " ", move value)) }

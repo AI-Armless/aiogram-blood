@@ -1,0 +1,293 @@
+// Ported from tests/test_utils/test_i18n.py, and tests of the parts that Python takes from gettext and Babel.
+namespace aiogram.utils.i18n
+
+/// A minimal `.mo` file. Plural entries have a NUL between the ids and between the forms.
+priv fn mo_file(catalog: [(str, str)]) -> Vec<u8> {
+    let rows: Vec<(str, str)> = catalog.to_vec()
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    let n = rows.len()
+    let out = std.bytes.Bytes.new()
+    for x in [0x950412deu32, 0, n.to_u32(), 28, 28 + 8 * n.to_u32(), 0, 0] { out.push_u32_le(x) }
+    let at = 28 + 16 * n
+    for r in rows {
+        out.push_u32_le(r.0.len().to_u32())
+        out.push_u32_le(at.to_u32())
+        at += r.0.len() + 1
+    }
+    for r in rows {
+        out.push_u32_le(r.1.len().to_u32())
+        out.push_u32_le(at.to_u32())
+        at += r.1.len() + 1
+    }
+    for r in rows { out.push_str("${r.0}\0") }
+    for r in rows { out.push_str("${r.1}\0") }
+    // No string may end at the end of the file.
+    out.push_str("\0\0\0\0")
+    std.bytes.Bytes.into_vec(move out)
+}
+priv const HEADER: str = "Content-Type: text/plain; charset=utf-8\n"
+
+/// Writes `locales` below `dir`.
+priv fn install(dir: str, locales: [(str, Vec<(str, str)>)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for l in locales {
+        std.sys.Fs.make_dir_all("$dir/${l.0}/LC_MESSAGES")?
+        let rows: Vec<(str, str)> = [("", HEADER.clone())]
+        rows.append_cloned(l.1)
+        std.sys.Fs.write("$dir/${l.0}/LC_MESSAGES/messages.mo", mo_file(rows))?
+    }
+}
+priv fn standard(dir: str) -> I18n needs { std.sys.Fs } fails { std.sys.IoError, aiogram.Error } {
+    install(dir, [("en", []), ("uk", [("test", "тест")])])?
+    std.sys.write_text("$dir/messages.pot", "")?
+    I18n.load(dir)?
+}
+
+test "load finds the compiled locales" {
+    provide { std.sys.MemFs } {
+        let i = standard("/locales")?
+        assert i.available_locales() == ["en", "uk"] && i.current_locale == "en" && i.domain == "messages"
+        install("/locales", [("pl", [("test", "próba")])])?
+        i.reload()?
+        // The order is that of the directory.
+        let names = i.available_locales()
+        names.sort()
+        assert names == ["en", "pl", "uk"] && i.gettext("test", locale: .Some("pl")) == "próba"
+    }
+}
+test "a locale that isn't compiled is an error" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l/uk/LC_MESSAGES")?
+        std.sys.write_text("/l/uk/LC_MESSAGES/messages.po", "")?
+        assert (try I18n.load("/l")) is .Err(e) && e.to_text().contains("Found locale 'uk' but this language is not compiled!")
+        assert (try I18n.load("/nowhere")) is .Err(.File { .. })
+    }
+}
+test "current_locale and use_locale" {
+    provide { std.sys.MemFs } {
+        let i = standard("/locales")?
+        i.current_locale = "uk"
+        assert i.gettext("test") == "тест"
+        i.current_locale = "en"
+        let seen = i.use_locale("uk") { mut a =>
+            let inner = a.use_locale("it") { mut b => b.current_locale.clone() }
+            (inner, a.current_locale.clone(), a.gettext("test"))
+        }
+        assert seen == ("it", "uk", "тест") && i.current_locale == "en"
+    }
+}
+test "gettext and lazy_gettext" {
+    provide { std.sys.MemFs } {
+        let i = standard("/locales")?
+        // (current locale, plural, n, locale, text of "test").
+        let cases: Vec<((str, Option<str>), (i64, Option<str>, str))> = [
+            (("en", .None), (1, .None, "test")), (("en", .None), (1, .Some("uk"), "тест")), (("uk", .None), (1, .Some("uk"), "тест")), (("uk", .None), (1, .None, "тест")),
+            (("it", .None), (1, .None, "test")), (("en", .None), (2, .None, "test")), (("en", .None), (2, .Some("uk"), "тест")), (("uk", .None), (2, .Some("uk"), "тест")),
+            (("uk", .None), (2, .None, "тест")), (("it", .None), (2, .None, "test")), (("en", .Some("test2")), (2, .None, "test2")),
+            (("en", .Some("test2")), (2, .Some("uk"), "test2")), (("uk", .Some("test2")), (2, .Some("uk"), "test2")), (("uk", .Some("test2")), (2, .None, "test2")),
+            (("it", .Some("test2")), (2, .None, "test2")),
+        ]
+        for c in cases {
+            let ((current, plural), (n, locale, want)) = c
+            i.current_locale = current.clone()
+            assert i.gettext("test", plural: plural.clone(), n: n, locale: locale.clone()) == want
+            assert lazy_gettext("test", plural: plural.clone(), n: n, locale: locale.clone()).text(i) == want
+        }
+    }
+}
+
+priv fn context(language: Option<str>) -> aiogram.Context fails { aiogram.Error, std.json.Bad } {
+    let raw = r#"{"update_id":42}"#
+    let user: Option<aiogram.types.Ref<aiogram.types.User>> = match language {
+        .Some(l) => .Some(aiogram.types.Ref.new(aiogram.types.User { id: 42, is_bot: false, first_name: "Test", language_code: .Some(l.clone()) })),
+        .None => .None,
+    }
+    aiogram.Context {
+        bot: aiogram.Bot.new("42:TEST")?, update: std.json.decode(raw)?, raw: std.json.Value.parse(raw)?, event_type: "message",
+        event_context: aiogram.EventContext { user: move user },
+    }
+}
+/// The text a handler sends below the middleware.
+priv fn answer(o: aiogram.Outcome) -> str { match o { .Value(v) => v.as_str() ?? "?", .Failed(e) => "!${e.to_text()}", _ => "?" } }
+priv fn handler(i: I18n, ctx: aiogram.Context) -> aiogram.Outcome {
+    match try i.gettext_in(ctx, "test") { .Ok(s) => .Value(.Str(s.clone())), .Err(e) => .Value(.Str("!${e.to_text()}")) }
+}
+
+test "SimpleI18nMiddleware speaks the language of the user" {
+    provide { std.sys.MemFs } {
+        let i = standard("/locales")?
+        let m = SimpleI18nMiddleware {}
+        for c in [("", "test"), ("uk", "тест"), ("it", "test"), ("unknown", "test")] {
+            let ctx = context(if c.0.is_empty() { .None } else { .Some(c.0.clone()) })?
+            assert answer(m.run(i, mut ctx, { mut x => handler(i, x) })?) == c.1
+            // Outside there is no locale again.
+            assert (try i.gettext_in(ctx, "test")) is .Err(e) && e.to_text() == "I18n context is not set"
+        }
+    }
+}
+test "a middleware leaves itself in the data" {
+    provide { std.sys.MemFs } {
+        let i = standard("/locales")?
+        let ctx = context(.Some("uk"))?
+        let _ = SimpleI18nMiddleware {}.run(i, mut ctx, { mut x => handler(i, x) })?
+        assert ctx.data.get_view("i18n") is .Some(v)
+            && std.json.encode(v) == r#"{"current_locale":"uk","default_locale":"en","domain":"messages","path":"/locales","available_locales":["en","uk"]}"#
+        assert ctx.get<str>("i18n_middleware") == .Some("SimpleI18nMiddleware")
+        let other = context(.None)?
+        let _ = SimpleI18nMiddleware { keys: Keys { i18n_key: "translator", middleware_key: "middleware" } }.run(i, mut other, { mut x => handler(i, x) })?
+        assert other.data.contains("translator") && other.data.contains("middleware") && !other.data.contains("i18n") && !other.data.contains("i18n_middleware")
+    }
+}
+test "setup registers the middleware for every event but the excluded ones" {
+    let r = aiogram.Router.new("root")
+    setup(mut r, "i18n", ["message"])
+    for event in aiogram.event_types() {
+        assert r.observer(event) is .Some(o) && o.outer_middlewares.len() == (if event == "message" { 0u64 } else { 1 })
+    }
+}
+test "the territory of the language is kept when it is loaded" {
+    provide { std.sys.MemFs } {
+        install("/t", [("pt_BR", [("test", "teste")]), ("pt", [("test", "teste-pt")]), ("en", [("test", "test")])])?
+        let i = I18n.load("/t")?
+        for c in [("pt-br", "pt_BR"), ("pt-BR", "pt_BR"), ("pt", "pt"), ("uk-UA", "en"), ("it-IT", "en"), ("unknown", "en")] {
+            assert SimpleI18nMiddleware {}.get_locale(i, context(.Some(c.0.clone()))?)? == c.1
+        }
+        for c in [("pt-br", "teste"), ("pt", "teste-pt")] {
+            let ctx = context(.Some(c.0.clone()))?
+            assert answer(SimpleI18nMiddleware {}.run(i, mut ctx, { mut x => handler(i, x) })?) == c.1
+        }
+        // Not a language code at all: Python raises ValueError out of the middleware.
+        assert (try SimpleI18nMiddleware {}.get_locale(i, context(.Some("e1"))?)) is .Err(e) && e.to_text() == "expected only letters, got 'e1'"
+    }
+}
+test "ConstI18nMiddleware always speaks one language" {
+    provide { std.sys.MemFs } {
+        let i = standard("/locales")?
+        let ctx = context(.Some("it"))?
+        assert answer(ConstI18nMiddleware { locale: "uk" }.run(i, mut ctx, { mut x => handler(i, x) })) == "тест"
+        assert answer(ConstI18nMiddleware { locale: "" }.run(i, mut ctx, { mut x => handler(i, x) })) == "test"
+    }
+}
+
+/// Keeps the data of one key.
+layer Storage.One: aiogram.fsm.Storage {
+    let data: std.sync.Shared<std.sync.Mutex<Map<str, std.json.Value>>> = std.sync.Shared.new_mutex<Map<str, std.json.Value>>(Map.new())
+    fn set_state(_key: aiogram.fsm.StorageKey, _state: Option<str>) {}
+    fn get_state(_key: aiogram.fsm.StorageKey) -> Option<str> { .None }
+    fn set_data(_key: aiogram.fsm.StorageKey, new: Map<str, std.json.Value>) { data.with_mutex { mut d => d = new.clone() } }
+    fn get_data(_key: aiogram.fsm.StorageKey) -> Map<str, std.json.Value> { data.with_mutex { mut d => d.clone() } }
+    fn update_data(_key: aiogram.fsm.StorageKey, new: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+        data.with_mutex { mut d =>
+            new.for_each { k, v => d.insert(k.clone(), v.clone()) }
+            d.clone()
+        }
+    }
+}
+test "FSMI18nMiddleware remembers the language" {
+    provide { std.sys.MemFs, Storage.One } {
+        let i = standard("/locales")?
+        let m = FSMI18nMiddleware {}
+        let ctx = context(.Some("it"))?
+        ctx.state = .Some(aiogram.fsm.FSMContext { key: aiogram.fsm.StorageKey { bot_id: 42, chat_id: 42, user_id: 42 } })
+        assert answer(m.run(i, mut ctx, { mut x => handler(i, x) })?) == "test"
+        assert ctx.state is .Some(s) && s.get_value<str>("locale")? == .Some("en")
+        m.set_locale(i, mut ctx, "uk")?
+        assert current_locale(ctx)? == "uk" && i.gettext_in(ctx, "test")? == "тест"
+        let again = context(.Some("it"))?
+        again.state = ctx.state.clone()
+        assert answer(m.run(i, mut again, { mut x => handler(i, x) })?) == "тест"
+    }
+}
+test "FSMI18nMiddleware works without a state" {
+    provide { std.sys.MemFs, Storage.One } {
+        let i = standard("/locales")?
+        let ctx = context(.Some("it"))?
+        assert answer(FSMI18nMiddleware {}.run(i, mut ctx, { mut x => handler(i, x) })?) == "test"
+    }
+}
+
+/// The way a program uses it: the middleware and the texts go through its `App` layer.
+layer App.Polyglot(locales: str): aiogram.App needs { std.sys.Fs } fails { aiogram.Error } {
+    let i18n: I18n = I18n.load(locales)?
+    fn routes(mut dp: aiogram.Router) {
+        setup(mut dp, "i18n")
+        dp.message.register("hello")
+    }
+    fn around(_name: str, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome fails { aiogram.Error } {
+        SimpleI18nMiddleware {}.run(i18n, mut ctx, next)?
+    }
+    fn handle(_name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } { .Value(.Str(i18n.gettext_in(ctx, "test")?)) }
+}
+test "a program's App runs the middleware" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, aiogram.client.Session.Offline } {
+        let _ = standard("/locales")?
+        provide { App.Polyglot("/locales") } {
+            let dp = aiogram.Router.new("root")
+            aiogram.App.routes(mut dp)
+            let ctx = context(.Some("uk"))?
+            assert answer(dp.propagate_event("message", [], mut ctx)) == "тест"
+        }
+    }
+}
+
+test "catalogues have plural forms and contexts" {
+    let rows = [
+        ("", "Content-Type: text/plain; charset=UTF-8\nPlural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\nLanguage: ru\n"),
+        ("apple\0apples", "яблоко\0яблока\0яблок"), ("menu\u{4}open", "открыть"), ("menu\u{4}file\0files", "файл\0файла\0файлов"), ("open", "открыто"),
+    ]
+    let t = Translations.parse(mo_file(rows))?
+    for c in [(1i64, "яблоко"), (2, "яблока"), (5, "яблок"), (11, "яблок"), (21, "яблоко"), (104, "яблока"), (0, "яблок")] { assert t.ngettext("apple", "apples", c.0) == c.1 }
+    assert t.gettext("open") == "открыто" && t.pgettext("menu", "open") == "открыть" && t.npgettext("menu", "file", "files", 3) == "файла"
+    assert t.gettext("apple") == "яблоко" && t.gettext("none") == "none" && t.pgettext("menu", "none") == "none" && t.npgettext("x", "file", "files", 3) == "files"
+    assert t.info.get_view("language") is .Some(l) && l == "ru"
+}
+priv fn refused(bytes: [u8]) -> str { match try Translations.parse(bytes, "x.mo") { .Ok(_) => "", .Err(e) => e.to_text() } }
+test "broken catalogues are refused" {
+    let good = mo_file([("a", "b")])
+    let magic = good.clone()
+    magic[0] = 1
+    let version = good.clone()
+    version[6] = 2
+    assert refused([1, 2]) == "x.mo: File is corrupt" && refused(magic) == "x.mo: Bad magic number" && refused(version) == "x.mo: Bad version number 2"
+    assert refused(good[..good.len() - 5]) == "x.mo: File is corrupt" && refused(good) == ""
+    assert refused(mo_file([("", "Content-Type: text/plain; charset=klingon\n")])) == "x.mo: unknown encoding: klingon"
+    assert refused(mo_file([("", "Plural-Forms: nplurals=1; plural=x;\n")])) == "x.mo: invalid token in plural form: x"
+    assert refused(mo_file([("é", "b")])) == "x.mo: 'ascii' codec can't decode byte in position 0: ordinal not in range(128)"
+}
+test "a form that divides by zero is a missing translation" {
+    let t = Translations.parse(mo_file([("", "Plural-Forms: nplurals=2; plural=1/n;\n"), ("a\0b", "one\0two")]))?
+    assert t.ngettext("a", "b", 1) == "two" && t.ngettext("a", "b", 0) == "b"
+}
+
+priv fn form(text: str, n: i64) -> str {
+    match try Plural.parse(text) {
+        .Ok(p) => match try p.form(n) { .Ok(x) => "$x", .Err(e) => e.to_text() },
+        .Err(e) => e.to_text(),
+    }
+}
+test "plural expressions" {
+    assert form("(n != 1)", 1) == "0" && form("(n != 1)", 2) == "1" && form("0", 7) == "0" && form("n==1 ? 0 : n==2 ? 1 : 2", 2) == "1"
+    assert form("!n", 0) == "1" && form("!!n", 5) == "1" && form("n % 10 * 2 + 1", 13) == "7" && form("2 < n == 1", 3) == "1" && form("-n", 1) == "unexpected token in plural form: -"
+    // `||` and `&&` give an operand and `/` rounds down, because Python evaluates the expression.
+    assert form("n || 5", 0) == "5" && form("n && 5", 3) == "5" && form("(0-n)/2", 3) == "-2" && form("(0-n)%3", 1) == "2"
+    assert form("n/0", 1) == "integer division or modulo by zero"
+}
+test "broken plural expressions fail with the text of Python" {
+    for c in [
+        ("", "unexpected end of plural form"), ("n ? 1", "unexpected end of plural form"), ("(n", "unbalanced parenthesis in plural form"), ("n n", "unexpected token in plural form: n"),
+        ("5n", "invalid token in plural form: 5n"), ("n = 1", "invalid token in plural form: ="), ("m", "invalid token in plural form: m"),
+        ("${"(".repeat(21)}n${")".repeat(21)}", "plural form expression is too complex"), ("n+".repeat(600), "plural form expression is too long"),
+    ] { assert form(c.0, 1) == c.1 }
+    assert form("${"(".repeat(20)}n${")".repeat(20)}", 4) == "4"
+}
+
+priv fn parsed(identifier: str, sep: str) -> str {
+    match try Locale.parse(identifier, sep) { .Ok(.Some(l)) => "${l.identifier()}/${l.territory ?? "-"}", .Ok(.None) => "unknown", .Err(e) => "!${e.to_text()}" }
+}
+test "locales are those of Babel" {
+    for c in [
+        ("pt-br", "pt_BR/BR"), ("zh-hans", "zh_Hans/-"), ("zh-TW", "zh_Hant_TW/TW"), ("zh-hant-hk", "zh_Hant_HK/HK"), ("iw", "he_IL/IL"), ("no", "no/-"), ("es-419", "es_419/419"),
+        ("xx", "unknown"), ("unknown", "unknown"), ("ca-es-valencia", "ca_ES_VALENCIA/ES"), ("C", "!expected only letters, got 'en_us_posix'"), ("en-", "!'en-' is not a valid locale identifier"),
+    ] { assert parsed(c.0, "-") == c.1 }
+    assert parsed("en_US.UTF-8", "_") == "en_US/US" && parsed("de_DE@euro", "_") == "de_DE@euro/DE" && parsed("C", "_") == "en_US_POSIX/US"
+    assert parsed("", "_").starts_with("!Empty locale identifier value: ''")
+}
