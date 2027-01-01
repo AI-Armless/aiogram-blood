@@ -1,0 +1,343 @@
+/// Feeding updates, looking at the world, states, and adding to a running world.
+namespace aiogram.testing.toolkit_tests
+
+test "chats, users and bindings" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        assert s.env.chat(s.alice)?.id == s.alice && s.env.user(s.alice).user_id == s.alice
+        // Binding makes another actor; an actor without one is in the private chat.
+        let actor = s.env.user(s.alice)
+        let bound = actor.in_(s.team)
+        assert bound.chat()?.id == s.team && actor.chat()?.id == s.alice
+        assert s.env.bot_user().user_id == s.alice && s.env.bot_user().chat_id == .Some(s.alice) && s.env.bot_chat()?.id == s.alice
+        assert lacks(wrong(try s.env.chat(-999)), "Chat -999 is not declared") == "" && wrong(try s.env.chat(s.env.bot().id())).contains("not declared")
+        assert wrong(try s.env.user(-5).send("hi")) == "WorldLookupError: User -5 is not declared in the blueprint"
+        assert wrong(try actor.in_(-5).send("hi")).contains("Chat -5 is not declared")
+        assert wrong(try actor.in_(s.team, business: .Some("nope")).send("hi")).starts_with("WorldLookupError")
+    }
+}
+
+test "a private chat opens when it is looked at" {
+    provide { Bench, App.Listener } {
+        let b = aiogram.testing.Blueprint.new()
+        let lonely = b.add_user("Lonely")?
+        let env = aiogram.testing.build_environment(mut b)?
+        env.world() { w => assert w.chats.is_empty() }
+        assert env.user(lonely).chat()?.r#type == "private" && env.chat(lonely)?.id == lonely
+        env.world() { w => assert w.chats.len() == 1 && w.chats[0].id == lonely }
+        let other = aiogram.testing.build_environment(mut b)?
+        assert other.chat(lonely)?.r#type == "private" && wrong(try other.last_message(lonely)).contains("holds no messages")
+    }
+}
+
+test "a message is stored and handled, and what it passes on the way" {
+    provide { Bench, App.Gated } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        let d = alice.send("expected")?
+        assert match d.outcome { .Some(.Value(v)) => v.as_str() == .Some("handled by from middleware"), _ => false }
+        assert s.env.last_text(s.alice)? == "expected"
+        assert match aiogram.types.peek(s.env.last_message(s.alice)?.from_user) { .Some(u) => u.id == s.alice, .None => false }
+        // Filters hold as in production.
+        assert !alice.send("something else")?.is_handled()
+        // What the program would be given from outside comes with the update.
+        let given = alice.send("expected", data: told("repository", "value"))?
+        assert match given.outcome { .Some(.Value(v)) => v.as_str() == .Some("VALUE"), _ => false }
+    }
+}
+/// A middleware's value reaches the handler, and a filter decides.
+layer App.Gated: aiogram.App {
+    fn routes(mut dp: aiogram.Router) {
+        dp.message.outer_middleware("inject")
+        dp.message.register("handler", [.Magic(aiogram.magic.F.path("text").eq("expected"))])
+    }
+    fn handle(_name: str, mut ctx: aiogram.Context) -> aiogram.Outcome {
+        if ctx.get<str>("repository") is .Some(text) { return .Value(.Str(text.upper())) }
+        .Value(.Str("handled by ${ctx.get<str>("injected") ?? "nothing"}"))
+    }
+    fn around(_name: str, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome {
+        ctx.put("injected", "from middleware")
+        let outcome = next(mut ctx)
+        move outcome
+    }
+}
+
+priv fn hand_made(id: i64, chat: aiogram.types.Chat, user: i64, text: str) -> aiogram.types.Message {
+    aiogram.types.Message {
+        message_id: id, date: aiogram.testing.BASE_DATE, chat: chat.clone(), text: .Some(text.clone()),
+        from_user: .Some(aiogram.types.Ref.new(aiogram.types.User { id: user, is_bot: false, first_name: "Alice" })),
+    }
+}
+priv fn carrying(id: i64, message: aiogram.types.Message) -> aiogram.types.Update {
+    aiogram.types.Update { update_id: id, message: .Some(aiogram.types.Ref.new(message.clone())) }
+}
+priv fn texts(env: aiogram.testing.BotTestEnvironment, chat: i64) -> str needs { aiogram.testing.Env } fails { aiogram.Error } {
+    std.text.join(["${m.message_id} ${m.text.clone() ?? ""}" for m in env.chat(chat)?.messages], ", ")
+}
+
+test "an update made by hand puts its message into the chat" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let private = s.env.chat(s.alice)?.as_chat()
+        // The bot's answer gets a number of its own.
+        s.env.feed(carrying(7, hand_made(17, private, s.alice, "ping")), told("answer", "pong"))?
+        assert texts(s.env, s.alice)? == "17 ping, 18 pong" && s.env.calls().count<aiogram.methods.SendMessage>() == 1
+        // Older ones go where they belong.
+        s.env.feed(carrying(8, hand_made(5, private, s.alice, "before")))?
+        assert texts(s.env, s.alice)? == "5 before, 17 ping, 18 pong"
+        // The same again is nothing new; another message with the number is a mistake.
+        s.env.feed(carrying(9, hand_made(5, private, s.alice, "before")))?
+        assert s.env.chat(s.alice)?.messages.len() == 3
+        assert lacks(wrong(try s.env.feed(carrying(10, hand_made(5, private, s.alice, "after")))), "already holds a different message under id 5") == ""
+        // A chat nobody declared isn't invented.
+        let elsewhere = aiogram.types.Chat { id: -999999, r#type: "supergroup" }
+        s.env.feed(carrying(11, hand_made(3, elsewhere, s.alice, "elsewhere")))?
+        s.env.world() { w => assert w.find_chat(-999999) is .None }
+        // An edited message takes the place of the one that is there.
+        let edited = aiogram.types.Update { update_id: 12, edited_message: .Some(aiogram.types.Ref.new(hand_made(17, private, s.alice, "after"))) }
+        s.env.feed(edited)?
+        assert texts(s.env, s.alice)? == "5 before, 17 after, 18 pong" && saw("edited_message", "text") == "after"
+        // So does a guest's message.
+        let guest = aiogram.types.Update { update_id: 13, guest_message: .Some(aiogram.types.Ref.new(hand_made(50, private, s.alice, "from outside"))) }
+        s.env.feed(guest)?
+        assert s.env.last_text(s.alice)? == "from outside" && s.env.chat(s.alice)?.last_message_id == 50
+
+        // The next environment starts from the blueprint and knows nothing of this.
+        let other = stage()?
+        assert other.env.chat(other.alice)?.messages.is_empty() && other.env.calls().count<aiogram.methods.SendMessage>() == 0
+    }
+}
+
+test "a post made by hand is in its channel" {
+    provide { Bench, App.Listener } {
+        let (b, _, _, _) = declared()?
+        let news = b.add_channel("News")?
+        let env = aiogram.testing.build_environment(mut b)?
+        let post = aiogram.types.Message { message_id: 17, date: aiogram.testing.BASE_DATE, chat: aiogram.types.Chat { id: news, r#type: "channel" }, text: .Some("headline") }
+        env.feed(aiogram.types.Update { update_id: 1, channel_post: .Some(aiogram.types.Ref.new(post.clone())) })?
+        assert env.chat(news)?.messages == [post] && env.chat(news)?.last_message_id == 17
+    }
+}
+
+test "editing, querying, and coming and going" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        alice.send("before")?
+        alice.edit(s.env.last_message(s.alice)?, "after")?
+        assert saw("edited_message", "text") == "after" && s.env.last_text(s.alice)? == "after"
+        alice.send_with(.Some("hi")) { m => m.message_thread_id = .Some(7) }?
+        assert s.env.last_message(s.alice)?.message_thread_id == .Some(7)
+        alice.inline_query("search")?
+        assert saw("inline_query", "query") == "search"
+        let bob = alice.in_(s.team)
+        bob.leave()?
+        assert s.env.member(s.team, s.alice)?.status == "left"
+        bob.join()?
+        assert s.env.member(s.team, s.alice)?.status == "member"
+        assert saw("chat_member", "old_chat_member.status") == "administrator, left" && saw("chat_member", "new_chat_member.status") == "left, member"
+    }
+}
+
+test "pressing buttons" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        assert wrong(try alice.click("missing")).contains("carries a button")
+        let link = aiogram.types.InlineKeyboardButton { text: "Open", url: .Some("https://example.com") }
+        assert wrong(try alice.click_button(.Inline(link))).contains("no callback_data")
+
+        let menu = offer(s.env, s.alice, "pick", "go")?
+        alice.send("chatter")?
+        // The newest message has no keyboard, so it is looked past.
+        alice.click("go")?
+        alice.click_button(.Inline(aiogram.types.InlineKeyboardButton { text: "Go", callback_data: .Some("go") }))?
+        alice.click("go", message: .Some(menu.clone()))?
+        assert saw("callback_query", "data") == "go, go, go" && saw("callback_query", "message.message_id") == "${menu.message_id}, ${menu.message_id}, ${menu.message_id}"
+
+        // A given message counts as the chat has it now.
+        let bot = s.env.bot()
+        bot.edit_message_text(chat_id: .Some(.Id(s.alice)), message_id: .Some(menu.message_id), text: .Some("step 2"), reply_markup: .Some(aiogram.types.Ref.new(inline("Back", "back"))))?
+        alice.click("back", message: .Some(menu.clone()))?
+        assert saw("callback_query", "message.text") == "pick, pick, pick, step 2"
+        assert lacks(wrong(try alice.click("go", message: .Some(menu.clone()))), "edited since") == ""
+        let bogus = wrong(try alice.click("bogus", message: .Some(menu.clone())))
+        assert bogus.contains("carries no button") && !bogus.contains("edited since")
+        assert wrong(try alice.click("x", message: .Some(s.env.last_message(s.alice)?))).contains("carries no button")
+        let group = offer(s.env, s.team, "menu", "go")?
+        assert wrong(try alice.click("go", message: .Some(group.clone()))).contains("bind it with `.in_")
+        bot.delete_message(chat_id: .Id(s.alice), message_id: menu.message_id)?
+        assert wrong(try alice.click("back", message: .Some(menu.clone()))).contains("does not exist")
+
+        // A button that is in another chat is pointed at.
+        let hint = wrong(try alice.click("go"))
+        assert hint.contains("a button with this callback_data exists in chat ${s.team}") && hint.contains("'Team'") && hint.contains("bind the actor with `.in_(...)`")
+        let nowhere = wrong(try alice.click("never-existed"))
+        assert nowhere.contains("callback_data='never-existed'") && !nowhere.contains("exists in chat")
+    }
+}
+
+test "a reply names the message it answers" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        alice.send("question")?
+        let question = s.env.last_message(s.alice)?
+        alice.reply(question, "answer")?
+        assert replied_to(s.env.last_message(s.alice)?) == "question"
+        alice.send("by number", reply_to: .Some(.Id(question.message_id)))?
+        assert replied_to(s.env.last_message(s.alice)?) == "question"
+        alice.send("by message", reply_to: .Some(.Message(question.clone())), data: told("marker", "x"))?
+        assert replied_to(s.env.last_message(s.alice)?) == "question"
+        // What the test fills in wins.
+        let other = s.env.last_message(s.alice)?
+        alice.send_with(.Some("both"), reply_to: .Some(.Message(question.clone()))) { m => m.reply_to_message = .Some(aiogram.types.Ref.new(other.clone())) }?
+        assert replied_to(s.env.last_message(s.alice)?) == "by message"
+        assert wrong(try alice.send("orphan", reply_to: .Some(.Id(999)))).contains("does not exist in chat")
+        // A reply to a reply carries the first only, as Telegram sends it.
+        alice.reply(question, "first reply")?
+        let first = s.env.last_message(s.alice)?
+        alice.reply(first, "second reply")?
+        let second = s.env.last_message(s.alice)?
+        assert replied_to(second) == "first reply" && replied_to(first) == "question"
+        assert match aiogram.types.peek(second.reply_to_message) { .Some(m) => m.reply_to_message is .None, .None => false }
+    }
+}
+priv fn replied_to(m: aiogram.types.Message) -> str {
+    match aiogram.types.peek(m.reply_to_message) { .Some(r) => r.text.clone() ?? "", .None => "-" }
+}
+
+test "states, by the key the dispatcher uses" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        alice.send("hi", data: told("state", "Form:name"))?
+        assert s.env.state(s.alice)?.get_state()? == .Some("Form:name") && alice.state()?.get_state()? == .Some("Form:name")
+        assert s.env.state(s.alice)?.key.chat_id == s.alice && s.env.state(s.alice, chat: .Some(s.team))?.get_state()? is .None
+        s.env.state(s.alice, chat: .Some(s.team))?.set_raw_state(.Some("Form:age"))?
+        assert alice.in_(s.team).state()?.get_state()? == .Some("Form:age")
+
+        // The topic is a part of the key for some strategies, the business connection for all.
+        let business = alice.in_(s.alice, business: .Some(s.connection.clone()))
+        business.send("hello", data: told("state", "asked"))?
+        assert s.env.state(s.alice, business_connection: .Some(s.connection.clone()))?.get_state()? == .Some("asked")
+        assert business.state()?.key.business_connection_id == .Some(s.connection.clone()) && alice.state()?.get_state()? == .Some("Form:name")
+
+        for strategy in [aiogram.fsm.Strategy.UserInTopic, .ChatTopic] {
+            let b = aiogram.testing.Blueprint.new()
+            let user = b.add_user("Alice")?
+            let chat = b.add_supergroup("Team")?
+            let topic = b.add_topic(chat, "Support")
+            let env = aiogram.testing.build_environment(mut b, dispatcher: .Some(aiogram.Dispatcher.new(fsm: aiogram.FsmConfig { strategy })))?
+            let thread = b.topics[topic].message_thread_id
+            let actor = env.user(user).in_(chat, topic: thread)
+            actor.send("hello", data: told("state", "in topic"))?
+            let found = env.state(user, chat: .Some(chat), topic: thread)?
+            assert found.key.thread_id == thread && found.get_state()? == .Some("in topic") && actor.state()?.get_state()? == .Some("in topic")
+            assert env.state(user, chat: .Some(chat))?.get_state()? is .None
+        }
+
+        let off = stage(dispatcher: .Some(aiogram.Dispatcher.new(fsm: aiogram.FsmConfig { disabled: true })))?
+        let _ = off.env.user(off.alice).send("hi")?
+    }
+}
+
+test "users and chats join a running world" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let first = s.env.add_user("Bob", last_name: .Some("B"), username: .Some("bob"), language_code: .Some("de"))?
+        s.env.world() { w =>
+            let u = w.users[w.users.len() - 1].clone()
+            assert u.id == first && u.first_name == "Bob" && u.last_name == .Some("B") && u.username == .Some("bob") && u.language_code == .Some("de") && !u.is_bot
+        }
+        assert first == s.alice + 1 && s.env.add_user("C")? == s.alice + 2
+        s.env.add_user("Pinned", id: .Some(s.alice + 3))?
+        assert s.env.add_user("Next")? == s.alice + 4
+        assert wrong(try s.env.add_user("Twin", id: .Some(s.alice))).contains("User ${s.alice} already exists") && wrong(try s.env.add_user("Bot", id: .Some(s.env.bot().id()))).contains("already exists")
+        s.env.user(first).send("hello")?
+        assert saw("message", "from.id") == "$first" && s.env.chat(first)?.first_name == .Some("Bob") && s.env.chat(first)?.r#type == "private"
+        let late = s.env.add_user("Late", is_bot: true, bot_to_bot_mode: true)?
+        s.env.world() { w => assert match w.find_user_at(late) { .Some(u) => w.users[u].is_bot && w.users[u].bot_to_bot_mode, .None => false } }
+
+        // Chats are shaped as a blueprint declares them.
+        let twin = aiogram.testing.Blueprint.new()
+        let forum = s.env.add_supergroup("Chat", bot_status: .Some("administrator"), is_forum: true)?
+        twin.add_supergroup("Chat", bot_status: .Some("administrator"), is_forum: true, id: .Some(forum))?
+        let group = s.env.add_group("Chat", bot_status: .Some("administrator"))?
+        twin.add_group("Chat", bot_status: .Some("administrator"), id: .Some(group))?
+        let channel = s.env.add_channel("Chat", bot_status: .Some("administrator"))?
+        twin.add_channel("Chat", bot_status: .Some("administrator"), id: .Some(channel))?
+        let built = twin.build()?
+        for id in [forum, group, channel] { assert s.env.chat(id)? == built.chat(id)?.to_owned() }
+        assert group < 0 && forum < -1000000000000 && channel < -1000000000000 && forum != channel
+
+        let bot = s.env.bot()
+        let team = s.env.add_supergroup("Team", members: [(s.alice, "administrator"), (first, "member"), (late, "creator")])?
+        assert s.env.member(team, s.alice)?.status == "administrator" && s.env.member(team, first)?.status == "member" && s.env.member(team, late)?.status == "creator" && s.env.member(team, bot.id())?.status == "member"
+        assert s.env.member(s.env.add_group("G", members: [(bot.id(), "administrator")])?, bot.id())?.status == "administrator"
+        assert s.env.member(s.env.add_channel("N", bot_status: .Some("administrator"))?, bot.id())?.status == "administrator"
+        assert wrong(try s.env.add_group("G", members: [(bot.id(), "administrator")], bot_status: .Some("administrator"))).contains("pass only one")
+        let unknown = wrong(try s.env.add_group("G", members: [(999, "member")]))
+        assert unknown.contains("User 999") && unknown.contains("env.add_user")
+        assert s.env.add_supergroup("S", id: .Some(-100777))? == -100777 && wrong(try s.env.add_group("again", id: .Some(-100777))).contains("Chat -100777 already exists")
+        let next = s.env.add_supergroup("Next")?
+        s.env.add_supergroup("Pinned", id: .Some(next - 1))?
+        assert s.env.add_supergroup("After")? < next - 1
+        let quiet = s.env.add_supergroup("Quiet", permissions: .Some(aiogram.types.ChatPermissions { can_send_messages: .Some(true), can_send_polls: .Some(false) }), is_forum: true)?
+        assert s.env.chat(quiet)?.is_forum && (match s.env.chat(quiet)?.permissions { .Some(p) => p.can_send_polls == .Some(false), .None => false })
+        assert s.env.chat(s.env.add_group("G")?)?.permissions == .Some(aiogram.testing.default_chat_permissions())
+
+        // The bot and the actors work in them.
+        bot.send_message(chat_id: .Some(.Id(team)), text: "hi")?
+        assert s.env.last_text(team)? == "hi" && bot.get_chat(chat_id: .Id(team))?.title == .Some("Team")
+        s.env.user(first).in_(team).send("hello")?
+        assert saw("message", "chat.id") == "$first, $team"
+        assert match bot.get_chat_member(chat_id: .Id(team), user_id: s.alice)? { .Administrator(m) => m.can_delete_messages, _ => false }
+        let owner = s.env.add_user("Owner")?
+        let own = s.env.add_supergroup("Own", members: [(owner, "creator")], is_forum: true)?
+        let thread = s.env.user(owner).in_(own).create_topic("Bugs")?
+        assert s.env.topic(own, .Some(thread))?.name == "Bugs"
+    }
+}
+
+test "opening a private chat by hand" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let bob = s.env.add_user("Bob", username: .Some("bob"))?
+        assert s.env.add_private_chat(bob)? == bob
+        let twin = aiogram.testing.Blueprint.new()
+        twin.add_private_chat(twin.add_user("Bob", username: .Some("bob"), id: .Some(bob))?)?
+        let built = twin.build()?
+        assert s.env.chat(bob)? == built.chat(bob)?.to_owned() && s.env.member(bob, bob)?.status == "member"
+        assert wrong(try s.env.add_private_chat(bob)).contains("open already") && wrong(try s.env.add_private_chat(4242)).contains("User 4242")
+        // The blueprint stays as it was declared.
+        let next = stage()?
+        next.env.world() { w => assert w.users.len() == 1 && w.chats.len() == 2 }
+    }
+}
+
+test "what the bot posts can be acted on" {
+    provide { Bench, App.Listener } {
+        let (b, alice, team, _) = declared()?
+        b.set_member(team, b.bot.id, status: .Some("administrator"))?
+        let env = aiogram.testing.build_environment(mut b)?
+        let bot = env.bot()
+        bot.send_invoice(
+            chat_id: .Id(alice), title: "Tea", description: "Green", payload: "tea", currency: "XTR", prices: [aiogram.types.LabeledPrice { label: "Tea", amount: 1 }],
+            reply_markup: .Some(aiogram.types.Ref.new(inline("Pay", "pay"))),
+        )?
+        env.user(alice).click("pay")?
+        assert saw("callback_query", "data") == "pay"
+        // A message that was waited for is a message as any other.
+        env.user(alice).send("ping")?
+        let ping = env.wait_for_message(.Chat(alice), "the ping") { m => m.text == .Some("ping") }?
+        let _ = ping.answer("pong").emit(bot)?
+        assert env.last_text(alice)? == "pong"
+        // What the bot changes in a chat is told there, and not to the bot.
+        let member = env.user(alice).in_(team)
+        member.send("before")?
+        bot.set_chat_title(chat_id: .Id(team), title: "Renamed")?
+        member.send("after")?
+        assert std.text.join([m.new_chat_title.clone() ?? "-" for m in env.chat(team)?.messages], ", ") == "-, Renamed, -" && saw("message", "text") == "ping, before, after"
+    }
+}

@@ -1,0 +1,488 @@
+/// Votes, reactions, payments, business and ephemeral messages, and what a bot does about them.
+namespace aiogram.testing.toolkit_tests
+
+@derive(Copy)
+struct Ballot { anonymous: bool = false, multiple: bool = false, revoting: Option<bool> = .None, quiz: bool = false }
+/// The bot asks a question with three answers and returns the message.
+fn ask_all(env: aiogram.testing.BotTestEnvironment, chat: i64, ballot: Ballot = Ballot {}) -> aiogram.types.Message
+    needs { aiogram.testing.Env, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error }
+{
+    env.bot().send_poll(
+        chat_id: .Id(chat), question: "Tabs or spaces?", options: [.InputPollOption(aiogram.types.InputPollOption { text: text.clone() }) for text in ["Tabs", "Spaces", "Both"]],
+        is_anonymous: .Some(ballot.anonymous), allows_multiple_answers: .Some(ballot.multiple), allows_revoting: ballot.revoting,
+        r#type: if ballot.quiz { .Some("quiz") } else { .None }, correct_option_ids: if ballot.quiz { .Some([1]) } else { .None },
+    )?
+}
+fn poll_of(m: aiogram.types.Message) -> str { match aiogram.types.peek(m.poll) { .Some(p) => p.id.clone(), .None => "" } }
+/// How many votes each option has.
+fn counts(env: aiogram.testing.BotTestEnvironment, poll: str) -> Vec<i64> needs { aiogram.testing.Env } {
+    let out: Vec<i64> = []
+    env.world() { w => { for p in w.polls { if p.id == poll { out = [o.voter_count for o in p.as_poll().options] } } } }
+    move out
+}
+
+test "voting" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        let bot = s.env.bot()
+        let plain = ask_all(s.env, s.alice, revoting: .Some(true))?
+        let id = poll_of(plain)
+        alice.vote(id, [1])?
+        assert counts(s.env, id) == [0, 1, 0]
+        alice.vote(id, [0])?
+        s.env.world() { w => { for p in mut w.polls { if p.id == id { p.votes.insert(999, [0]) } } } }
+        alice.vote(id, [])?
+        assert counts(s.env, id) == [1, 0, 0] && saw("poll_answer", "option_ids") == "[1], [0], []"
+        assert lacks(wrong(try alice.vote(id, [3])), "no option(s) [3]") == "" && lacks(wrong(try alice.vote(id, [-1])), "no option(s) [-1]") == "" && wrong(try alice.vote(id, [0, 1])).contains("does not allow multiple answers")
+        assert counts(s.env, id) == [1, 0, 0]
+        // The poll goes on without its message, until the bot stops it.
+        bot.delete_message(chat_id: .Id(s.alice), message_id: plain.message_id)?
+        alice.vote(id, [0])?
+        assert counts(s.env, id) == [2, 0, 0]
+
+        let several = poll_of(ask_all(s.env, s.alice, multiple: true)?)
+        alice.vote(several, [0, 2])?
+        assert counts(s.env, several) == [1, 0, 1]
+        for once in [Ballot { revoting: .Some(false) }, Ballot { quiz: true }] {
+            let fixed = poll_of(ask_all(s.env, s.alice, once)?)
+            alice.vote(fixed, [0])?
+            // The same vote again is no change.
+            alice.vote(fixed, [0])?
+            for told in [wrong(try alice.vote(fixed, [1])), wrong(try alice.vote(fixed, []))] { assert lacks(told, "does not allow revoting") == "" }
+            assert counts(s.env, fixed) == [1, 0, 0]
+        }
+        let closed = ask_all(s.env, s.alice)?
+        bot.stop_poll(chat_id: .Id(s.alice), message_id: closed.message_id)?
+        assert wrong(try alice.vote(poll_of(closed), [0])).contains("is closed")
+        let secret = poll_of(ask_all(s.env, s.alice, anonymous: true)?)
+        assert wrong(try alice.vote(secret, [0])).contains("anonymous")
+        alice.poll_update(secret)?
+        assert saw("poll", "id") == secret
+    }
+}
+
+test "reacting" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        let id = s.env.bot().send_message(chat_id: .Some(.Id(s.alice)), text: "hi")?.message_id
+        alice.react(id, .Emoji("👍"))?
+        alice.reaction_count(id)?
+        alice.react(id, .Types([.Emoji(aiogram.types.ReactionTypeEmoji { emoji: "❤" })]))?
+        assert saw("message_reaction", "old_reaction.0.emoji") == "-, 👍" && saw("message_reaction", "new_reaction.0.emoji") == "👍, ❤"
+        assert saw("message_reaction_count", "reactions.0.type.emoji") == "👍" && saw("message_reaction_count", "reactions.0.total_count") == "1"
+        assert s.env.chat(s.alice)?.reactions_for(id).len() == 1
+        alice.react(id, .Nothing)?
+        assert s.env.chat(s.alice)?.reactions_for(id).is_empty() && saw("message_reaction", "new_reaction").ends_with(", []")
+        assert wrong(try alice.react(999, .Emoji("👍"))).contains("does not exist")
+    }
+}
+
+test "subscriptions and payments" {
+    provide { Bench, App.Listener } {
+        let b = aiogram.testing.Blueprint.new()
+        let customer = b.add_user("Customer")?
+        b.add_private_chat(customer)?
+        b.set_star_balance(1000)
+        let env = aiogram.testing.build_environment(mut b)?
+        let they = env.user(customer)
+        they.pay("order-1", total_amount: 250)?
+        they.pay("order-2", currency: "EUR", total_amount: 500)?
+        assert env.bot().get_my_star_balance(aiogram.methods.GetMyStarBalance {})?.amount == 1250
+        assert saw("message", "successful_payment.is_recurring") == "-, -" && saw("message", "successful_payment.subscription_expiration_date") == "-, -"
+
+        they.pay("sub-1", is_subscription: true)?
+        they.pay("other", is_subscription: true)?
+        they.pay("sub-1", is_subscription: true)?
+        assert saw("message", "successful_payment.is_recurring") == "-, -, true, true, true" && saw("message", "successful_payment.is_first_recurring") == "-, -, true, true, -"
+        let expires = aiogram.testing.date_of(std.time.Timestamp { ns: env.now().ns + aiogram.testing.SUBSCRIPTION_PERIOD * 1_000_000_000 })
+        let last = env.last_message(customer)?
+        assert match aiogram.types.peek(last.successful_payment) { .Some(p) => p.subscription_expiration_date == .Some(expires.unix), .None => false }
+
+        they.update_subscription("sub-1")?
+        they.update_subscription("sub-1", state: "canceled")?
+        they.update_subscription("sub-1", state: "failed")?
+        assert saw("subscription", "state") == "active, canceled, failed"
+        assert lacks(wrong(try they.update_subscription("sub-1", state: "state")), "not 'state'") == "" && saw("subscription", "state") == "active, canceled, failed"
+    }
+}
+
+test "inline queries and guests" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        alice.inline_query("search")?
+        alice.in_(s.alice).inline_query("search")?
+        alice.in_(s.team).inline_query("search")?
+        alice.inline_query_with("search") { q =>
+            q.chat_type = .Some("private")
+            q.location = .Some(aiogram.types.Ref.new(aiogram.types.Location { latitude: 1.5, longitude: 2.5 }))
+        }?
+        assert saw("inline_query", "chat_type") == "sender, sender, supergroup, private" && saw("inline_query", "location.latitude") == "-, -, -, 1.5"
+
+        alice.guest_message("one")?
+        alice.guest_message("two")?
+        alice.guest_message_with(.Some("hi")) { m => m.guest_query_id = .Some("fixed") }?
+        let ids = std.text.split(saw("guest_message", "guest_query_id"), ", ")
+        assert ids[0] != ids[1] && ids[0] != "-" && ids[2] == "fixed" && s.env.last_message(s.alice)?.guest_query_id == .Some("fixed")
+        s.env.bot().answer_guest_query(guest_query_id: ids[0].clone(), result: .Article(aiogram.types.InlineQueryResultArticle {
+            id: "1", title: "Hi", input_message_content: .Text(aiogram.types.InputTextMessageContent { message_text: "hello" }),
+        }))?
+        assert s.env.calls().last<aiogram.methods.AnswerGuestQuery>()?.guest_query_id == ids[0]
+    }
+}
+
+test "a business chat" {
+    provide { Bench, App.Listener } {
+        let b = aiogram.testing.Blueprint.new()
+        let owner = b.add_user("Alice")?
+        let customer = b.add_user("Bob")?
+        b.add_private_chat(owner)?
+        b.add_private_chat(customer)?
+        let connection = b.add_business_connection(owner)
+        let env = aiogram.testing.build_environment(mut b)?
+        let plain = env.user(customer)
+        let bob = plain.in_(customer, business: .Some(connection.clone()))
+        assert bob.business == .Some(connection.clone()) && plain.business is .None && wrong(try plain.disable_business_connection()).contains("not bound to a business connection")
+        let sent = env.bot().send_message(business_connection_id: .Some(connection.clone()), chat_id: .Some(.Id(owner)), text: "hi")?
+        bob.send("before")?
+        // The account numbers its messages, in whichever chat they are.
+        assert saw("business_message", "business_connection_id") == connection && saw("business_message", "from.id") == "$customer" && env.last_message(customer)?.message_id > sent.message_id
+        bob.edit(env.last_message(customer)?, "after")?
+        assert saw("edited_business_message", "text") == "after"
+        bob.disable_business_connection()?
+        assert !env.business_connection(connection)?.is_enabled
+        bob.enable_business_connection()?
+        assert env.business_connection(connection)?.is_enabled && saw("business_connection", "is_enabled") == "false, true"
+        // Whoever speaks through it, the connection is its owner's.
+        assert saw("business_connection", "user.id") == "$owner, $owner"
+        let id = env.last_message(customer)?.message_id
+        bob.delete_business_messages([id])?
+        bob.delete_business_messages([404])?
+        assert saw("deleted_business_messages", "message_ids") == "[$id], [404]" && env.chat(customer)?.messages.is_empty()
+        // Of two messages with one id, which only a test can make, the bot deletes one at a time.
+        bob.send("one")?
+        let twin = env.last_message(customer)?.message_id
+        bob.send_with(.Some("other"), deliver: false) { m => m.message_id = twin }?
+        env.bot().delete_business_messages(business_connection_id: connection.clone(), message_ids: [twin, twin])?
+        assert env.chat(customer)?.messages.len() == 1 && env.last_text(customer)? == "other"
+    }
+}
+
+test "chats and communities" {
+    provide { Bench, App.Listener } {
+        let b = aiogram.testing.Blueprint.new()
+        let alice = b.add_user("Alice")?
+        let team = b.add_supergroup("Team")?
+        let guild = b.add_community("Guild", [team])
+        let free = b.add_supergroup("Unattached")?
+        let env = aiogram.testing.build_environment(mut b)?
+        env.user(alice).in_(free).add_chat_to_community(guild)?
+        assert saw("message", "community_chat_added.community.name") == "Guild" && env.chat(free)?.community_id == .Some(guild) && env.community(guild)?.chat_ids == [team, free]
+        env.user(alice).in_(team).add_chat_to_community(guild)?
+        assert env.community(guild)?.chat_ids == [team, free]
+        env.user(alice).in_(team).remove_chat_from_community(guild)?
+        assert env.last_message(team)?.community_chat_removed is .Some(_) && env.chat(team)?.community_id is .None && env.community(guild)?.chat_ids == [free]
+        assert env.user(alice).in_(team).remove_chat_from_community(guild)?.is_handled()
+    }
+}
+
+/// Alice, Bob and Carol with a forum, where the bot writes to one of them only.
+struct Whispers { env: aiogram.testing.BotTestEnvironment, team: i64, thread: i64, alice: i64, bob: i64, carol: i64, connection: str }
+fn whispers() -> Whispers
+    needs { aiogram.testing.Env, aiogram.testing.UnderTest, aiogram.App, std.sys.Clock } fails { aiogram.Error, aiogram.testing.DeclarationError }
+{
+    let b = aiogram.testing.Blueprint.new()
+    let alice = b.add_user("Alice")?
+    let bob = b.add_user("Bob")?
+    let carol = b.add_user("Carol")?
+    let team = b.add_supergroup("Team", members: [(alice, "member"), (bob, "member")])?
+    let topic = b.add_topic(team, "Support")
+    b.add_private_chat(alice)?
+    let connection = b.add_business_connection(alice)
+    let env = aiogram.testing.build_environment(mut b)?
+    Whispers { env: move env, team, thread: b.topics[topic].message_thread_id ?? 0, alice, bob, carol, connection: move connection }
+}
+fn whisper(w: Whispers, to: i64, text: str, button: aiogram.types.InlineKeyboardButton) -> aiogram.types.Message
+    needs { aiogram.testing.Env, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error }
+{
+    w.env.bot().send_message(
+        chat_id: .Some(.Id(w.team)), text: text.clone(), ephemeral_message_parameters: .Some(aiogram.types.Ref.new(aiogram.types.EphemeralMessageParameters { receiver_user_id: .Some(to) })),
+        reply_markup: .Some(aiogram.types.Ref.new(.InlineKeyboardMarkup(aiogram.types.InlineKeyboardMarkup { inline_keyboard: [[button.clone()]] }))),
+    )?
+}
+fn ok() -> aiogram.types.InlineKeyboardButton { aiogram.types.InlineKeyboardButton { text: "OK", callback_data: .Some("ok") } }
+
+/// An ephemeral command made by hand.
+fn whispered(w: Whispers, id: i64, from: Option<i64>) -> aiogram.types.Update {
+    aiogram.types.Update { update_id: 90, message: .Some(aiogram.types.Ref.new(aiogram.types.Message {
+        message_id: 0, ephemeral_message_id: .Some(id), date: aiogram.testing.BASE_DATE, chat: aiogram.types.Chat { id: w.team, r#type: "supergroup" }, text: .Some("/fed"),
+        from_user: match from { .Some(user) => .Some(aiogram.types.Ref.new(aiogram.types.User { id: user, is_bot: false, first_name: "Alice" })), .None => .None },
+    })) }
+}
+
+test "buttons of an ephemeral message" {
+    provide { Bench, App.Listener } {
+        let w = whispers()?
+        let alice = w.env.user(w.alice).in_(w.team)
+        let bob = w.env.user(w.bob).in_(w.team)
+        let _ = offer(w.env, w.team, "public", "ok")?
+        let sent = whisper(w, w.alice, "psst", ok())?
+        // The receiver's own comes before the shared history.
+        alice.click("ok")?
+        alice.click("ok", message: .Some(sent.clone()))?
+        let number = match sent.ephemeral_message_id { .Some(n) => "$n", .None => "-" }
+        assert saw("callback_query", "message.ephemeral_message_id") == "$number, $number" && saw("callback_query", "message.receiver_user.id") == "${w.alice}, ${w.alice}"
+        assert wrong(try bob.click("ok", message: .Some(sent.clone()))).contains("is not addressed to user")
+
+        let private = whisper(w, w.alice, "only", aiogram.types.InlineKeyboardButton { text: "Mine", callback_data: .Some("mine") })?
+        assert lacks(wrong(try bob.click("mine")), "addressed to user ${w.alice}") == "" && !wrong(try alice.click("missing")).contains("addressed to user")
+        let _ = whisper(w, w.carol, "for Carol", ok())?
+        let for_bob = whisper(w, w.bob, "for Bob", ok())?
+        let told = wrong(try alice.click("ok", message: .Some(for_bob.clone())))
+        assert told.contains("addressed to user ${w.bob}") && !told.contains("${w.carol}")
+
+        let link = aiogram.types.InlineKeyboardButton { text: "Go", url: .Some("https://t.me/test_bot?start=abc") }
+        let invite = whisper(w, w.alice, "come", link)?
+        alice.follow_deep_link()?
+        assert w.env.last_text(w.alice)? == "/start abc" && wrong(try bob.follow_deep_link(message: .Some(invite.clone()))).contains("is not addressed to user")
+
+        w.env.bot().delete_ephemeral_message(chat_id: .Id(w.team), receiver_user_id: w.alice, ephemeral_message_id: private.ephemeral_message_id ?? 0)?
+        let gone = wrong(try alice.click("mine", message: .Some(private.clone())))
+        assert gone.contains("Ephemeral message") && gone.contains("does not exist")
+        alice.send("/x", ephemeral: true)?
+        let commands = w.env.chat(w.team)?.ephemeral_commands(w.alice)
+        assert wrong(try alice.click("ok", message: .Some(commands[0].clone()))).contains("is not addressed to user")
+    }
+}
+
+test "ephemeral commands" {
+    provide { Bench, App.Listener } {
+        let w = whispers()?
+        let actor = w.env.user(w.alice).in_(w.team)
+        let shared = w.env.chat(w.team)?.messages.len()
+        actor.send("/one", ephemeral: true)?
+        actor.send("/two", ephemeral: true)?
+        assert saw("message", "message_id") == "0, 0" && saw("message", "ephemeral_message_id") == "1, 2" && w.env.chat(w.team)?.messages.len() == shared
+        actor.in_(w.team, topic: .Some(w.thread)).send("/x", ephemeral: true)?
+        assert saw("message", "message_thread_id") == "-, -, ${w.thread}"
+        let command = w.env.chat(w.team)?.ephemeral_commands(w.alice)[0].clone()
+        assert wrong(try actor.edit(command, "changed")).contains("cannot be edited") && wrong(try actor.reply(command, "answer")).contains("cannot be replied to")
+        assert wrong(try w.env.user(w.alice).send("/x", ephemeral: true)).contains("groups and supergroups only") && wrong(try actor.in_(w.team, business: .Some(w.connection.clone())).send("/x", ephemeral: true)).contains("business connection")
+
+        // One made by hand is kept once; its number must be free.
+        w.env.feed(whispered(w, 7, .Some(w.alice)))?
+        w.env.feed(whispered(w, 7, .Some(w.alice)))?
+        assert w.env.chat(w.team)?.ephemeral_commands(w.alice).len() == 4
+        let sent = whisper(w, w.bob, "psst", ok())?
+        assert sent.ephemeral_message_id == .Some(8)
+        for taken in [1i64, 8] { assert lacks(wrong(try w.env.feed(whispered(w, taken, .Some(w.alice)))), "different ephemeral message") == "" }
+        assert lacks(wrong(try w.env.feed(whispered(w, 20, .None))), "names no sender") == ""
+        // So must one the test chooses for an actor's command.
+        actor.send("/raw", ephemeral_message_id: .Some(15))?
+        for taken in [15i64, 8] { assert lacks(wrong(try actor.send("/again", ephemeral_message_id: .Some(taken))), "already holds an ephemeral message") == "" }
+        let all = w.env.chat(w.team)?
+        assert all.ephemeral_commands(w.alice).len() == 5
+        for m in all.messages { assert m.message_id != 0 }
+    }
+}
+
+/// The length of a message's first entity.
+fn marked(m: aiogram.types.Message) -> i64 { match m.entities { .Some(e) if e.len() > 0 => e[0].length, _ => 0 } }
+
+test "commands in what a user writes are marked" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        let bold = aiogram.types.MessageEntity { r#type: "bold", offset: 0, length: 3 }
+        alice.send("/start")?
+        alice.send("hello")?
+        alice.send_with(.Some("/go")) { m => m.entities = .Some([bold.clone()]) }?
+        alice.send_with(.Some("/go")) { m => m.entities = .Some([]) }?
+        alice.send_with(.None) { m => m.text = .Some("/start") }?
+        assert saw("message", "entities.0.type") == "bot_command, -, bold, -, bot_command" && saw("message", "entities.0.length") == "6, -, 3, -, 6"
+        let captions = stage()?
+        let user = captions.env.user(captions.alice)
+        user.send_with(.None) { m => m.caption = .Some("see /start") }?
+        assert match captions.env.last_message(captions.alice)?.caption_entities { .Some(e) => e.len() == 1 && e[0].offset == 4 && e[0].length == 6, .None => false }
+        user.send_with(.None) { m =>
+            m.caption = .Some("/start")
+            m.caption_entities = .Some([])
+        }?
+        assert captions.env.last_message(captions.alice)?.caption_entities == .Some([])
+
+        // Everywhere a user writes, and again after an edit.
+        let team = user.in_(captions.team)
+        team.send("/start@bot")?
+        assert marked(captions.env.last_message(captions.team)?) == 10
+        team.reply(captions.env.last_message(captions.team)?, "/answer")?
+        assert marked(captions.env.last_message(captions.team)?) == 7
+        team.send("/mine", ephemeral: true)?
+        assert marked(captions.env.chat(captions.team)?.ephemeral_commands(captions.alice)[0]) == 5
+        user.in_(captions.alice, business: .Some(captions.connection.clone())).send("/biz")?
+        assert marked(captions.env.last_message(captions.alice)?) == 4
+
+        user.send("/old")?
+        user.edit(captions.env.last_message(captions.alice)?, "now /new")?
+        assert match captions.env.last_message(captions.alice)?.entities { .Some(e) => e.len() == 1 && e[0].offset == 4 && e[0].length == 4, .None => false }
+        user.edit_with(captions.env.last_message(captions.alice)?, .None) { m => m.caption = .Some("x") }?
+        assert marked(captions.env.last_message(captions.alice)?) == 4
+        user.edit(captions.env.last_message(captions.alice)?, "plain")?
+        assert marked(captions.env.last_message(captions.alice)?) == 0
+        user.edit_with(captions.env.last_message(captions.alice)?, .Some("/new")) { m => m.entities = .Some([]) }?
+        assert captions.env.last_message(captions.alice)?.entities == .Some([])
+    }
+}
+
+test "what a user may edit" {
+    provide { Bench, App.Listener } {
+        let (b, alice, team, _) = declared()?
+        let news = b.add_channel("News", members: [(alice, "creator")], bot_status: .Some("administrator"))?
+        let env = aiogram.testing.build_environment(mut b)?
+        let user = env.user(alice)
+        user.send("before")?
+        env.advance_time(std.time.seconds(60))?
+        user.edit(env.last_message(alice)?, "after")?
+        let edited = env.last_message(alice)?
+        assert edited.edit_date == .Some(aiogram.testing.date_of(env.now()).unix) && saw("edited_message", "edit_date") == "${aiogram.testing.date_of(env.now()).unix}"
+        user.edit_with(edited, .None) { m => m.reply_markup = .Some(aiogram.types.Ref.new(inline("X", "x"))) }?
+        assert env.last_text(alice)? == "after" && env.last_message(alice)?.reply_markup is .Some(_)
+
+        let bots = env.bot().send_message(chat_id: .Some(.Id(alice)), text: "mine")?
+        let told = wrong(try user.edit(bots, "hijacked"))
+        assert told.contains("sent by user ${env.bot().id()}, not by user") && env.last_text(alice)? == "mine"
+        user.send_with(.Some("passed on")) { m => m.forward_origin = .Some(aiogram.types.Ref.new(.User(aiogram.types.MessageOriginUser { date: aiogram.testing.BASE_DATE, sender_user: aiogram.types.User { id: -7, is_bot: false, first_name: "Carol" } }))) }?
+        assert wrong(try user.edit(env.last_message(alice)?, "changed")).contains("a forward cannot be edited")
+        user.in_(team).send("in the team")?
+        let elsewhere = env.last_message(team)?
+        assert wrong(try user.edit(elsewhere, "changed")).contains("bind it with `.in_")
+        let unknown = edited.clone()
+        unknown.message_id = 404
+        assert wrong(try user.edit(unknown, "changed")).contains("does not exist")
+        // Messages of a linked chat and of nobody.
+        for (id, sender, expected) in [(500i64, Option<i64>.Some(-100777), "sent by chat -100777"), (501, .None, "sent by no one")] {
+            let stored = aiogram.types.Message {
+                message_id: id, date: aiogram.testing.BASE_DATE, chat: aiogram.types.Chat { id: team, r#type: "supergroup" }, text: .Some("x"),
+                sender_chat: match sender { .Some(from) => .Some(aiogram.types.Ref.new(aiogram.types.Chat { id: from, r#type: "channel", title: .Some("Linked") })), .None => .None },
+            }
+            env.world() { w => { if w.find_chat(team) is .Some(c) { let _ = w.chats[c].add_message(stored.clone()) } } }
+            assert lacks(wrong(try user.in_(team).edit(stored, "changed")), expected) == ""
+        }
+        // A post is the channel's, whoever wrote it.
+        let post = env.bot().send_message(chat_id: .Some(.Id(news)), text: "by the bot")?
+        user.in_(news).edit(post, "by an admin")?
+        assert saw("edited_channel_post", "text") == "by an admin"
+    }
+}
+
+fn words(text: str) -> aiogram.types.Ref<aiogram.types.RichTextUnion> { aiogram.types.Ref.new(.Text(text.clone())) }
+fn rich_button(data: str) -> aiogram.types.InputRichBlockUnion {
+    .Buttons(aiogram.types.InputRichBlockButtons { buttons: [aiogram.types.RichMessageButton { text: words("Go"), callback_data: .Some(data.clone()) }] })
+}
+/// The bot sends a rich message of one block.
+fn show(s: Stage, chat: i64, block: aiogram.types.InputRichBlockUnion) -> i64 needs { aiogram.testing.Env, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    s.env.bot().send_rich_message(chat_id: .Some(.Id(chat)), rich_message: aiogram.types.InputRichMessage { blocks: .Some([block.clone()]) })?.message_id
+}
+
+test "buttons inside rich messages" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        let first = show(s, s.alice, rich_button("go"))?
+        alice.click("go")?
+        let inside: aiogram.types.InputRichBlockUnion = .Paragraph(aiogram.types.InputRichBlockParagraph { text: .List([.Text("press "), .Bold(aiogram.types.RichTextBold { text: aiogram.types.Ref.new(.Button(aiogram.types.RichTextButton { button: aiogram.types.Ref.new(aiogram.types.RichMessageButton { text: words("here"), callback_data: .Some("deep") }) })) })]) })
+        let second = show(s, s.alice, .Details(aiogram.types.InputRichBlockDetails { summary: .Text("more"), blocks: [inside.clone()] }))?
+        alice.click("deep")?
+        let third = show(s, s.alice, .List(aiogram.types.InputRichBlockList { items: [aiogram.types.InputRichBlockListItem { blocks: [inside.clone()] }] }))?
+        alice.click("deep")?
+        assert saw("callback_query", "message.message_id") == "$first, $second, $third"
+        alice.click_button(.Rich(aiogram.types.RichMessageButton { text: words("Go"), callback_data: .Some("go") }))?
+        assert saw("callback_query", "data") == "go, deep, deep, go"
+        show(s, s.team, rich_button("elsewhere"))?
+        assert lacks(wrong(try alice.click("elsewhere")), "exists in chat ${s.team}") == ""
+
+        let link = aiogram.types.RichMessageButton { text: words("Go"), url: .Some("https://t.me/test_bot?start=promo") }
+        s.env.bot().send_rich_message(
+            chat_id: .Some(.Id(s.alice)), rich_message: aiogram.types.InputRichMessage { blocks: .Some([.Buttons(aiogram.types.InputRichBlockButtons { buttons: [link.clone()] })]) },
+            reply_markup: .Some(aiogram.types.Ref.new(.InlineKeyboardMarkup(links(["https://example.com/k"])))),
+        )?
+        // The keyboard comes before the blocks.
+        let buttons = aiogram.testing.buttons_of(s.env.last_message(s.alice)?)
+        assert buttons.len() == 2 && buttons[0] is .Inline(_) && buttons[1] is .Rich(_)
+        alice.follow_deep_link()?
+        alice.follow_deep_link(button: .Some(.Rich(link.clone())))?
+        assert saw("message", "text") == "/start promo, /start promo" && wrong(try alice.follow_deep_link(button: .Some(.Rich(aiogram.types.RichMessageButton { text: words("x"), callback_data: .Some("y") })))).contains("carries no url")
+    }
+}
+
+/// A bot that minds what Telegram answers it.
+layer App.Careful: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage, std.sys.Clock, Notes } {
+    fn routes(mut dp: aiogram.Router) {
+        dp.message.register("paid", [.Magic(aiogram.magic.F.path("successful_payment"))])
+        dp.message.register("careless", [aiogram.filters.command("broken")])
+        dp.message.register("careful")
+        dp.error.register("on_error")
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        if name == "on_error" { return .Value(.Str("handled by error handler")) }
+        let message = ctx.message()?
+        match name {
+            "paid" => {
+                let charge = match aiogram.types.peek(message.successful_payment) { .Some(p) => p.telegram_payment_charge_id.clone(), .None => "" }
+                ctx.bot.refund_star_payment(user_id: ctx.event_context.user_id() ?? 0, telegram_payment_charge_id: charge)?
+            },
+            "careless" => { let _ = ctx.bot.edit_message_text(chat_id: .Some(.Id(message.chat.id)), message_id: .Some(404), text: .Some("nope"))? },
+            _ => match message.text.clone() ?? "" {
+                "/secret" => { let _ = message.reply("only for you").emit(ctx.bot)? },
+                "/public" => { let _ = message.answer("for everyone").emit(ctx.bot)? },
+                "/vote" => if (try message.answer("Vote counted").emit(ctx.bot)) is .Err(e) { return .Value(.Str(rejected(Result<(), aiogram.Error>.Err(e.clone())))) },
+                "/delete" => if (try ctx.bot.delete_message(chat_id: .Id(message.chat.id), message_id: 999)) is .Err(e) {
+                    return .Value(.Str(if e.to_text().contains("message to delete not found") { "recognised" } else { "generic" }))
+                },
+                _ => {},
+            },
+        }
+        .Done
+    }
+}
+fn answered(d: aiogram.testing.Delivery) -> str { match d.outcome { .Some(.Value(.Str(text))) => text.clone(), _ => "-" } }
+
+test "a handler meets the errors of Telegram" {
+    provide { Bench, App.Careful } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        assert answered(alice.send("/broken")?) == "handled by error handler" && answered(alice.send("/delete")?) == "recognised"
+        assert match s.env.all_routes()[0].exception { .Some(.Api(e)) => e.kind is .BadRequest, _ => false }
+        // A refusal the test declares leaves the world alone.
+        s.env.declare(aiogram.testing.on<aiogram.methods.SendMessage>().raises(.Forbidden, .Some("Forbidden: blocked")))
+        let before = s.env.chat(s.alice)?.messages.len()
+        alice.send("/vote")?
+        assert s.env.chat(s.alice)?.messages.len() == before + 1
+
+        let odd = stage(perturb_rejection_descriptions: true)?
+        assert answered(odd.env.user(odd.alice).send("/delete")?) == "generic"
+    }
+}
+
+test "a bot that missed the closing of a topic learns it from the refusal" {
+    provide { Bench, App.Careful } {
+        let c = crowd()?
+        c.env.user(c.owner).in_(c.chat).close_topic(.Some(c.thread), deliver: false)?
+        assert answered(c.env.user(c.alice).in_(c.chat, topic: .Some(c.thread)).send("/vote")?) == "TOPIC_CLOSED" && c.env.last_text(c.chat)? == "/vote"
+    }
+}
+
+test "answering a command only its sender sees, and refunding a payment" {
+    provide { Bench, App.Careful } {
+        let w = whispers()?
+        let alice = w.env.user(w.alice).in_(w.team)
+        alice.send("/secret", ephemeral: true)?
+        let seen = w.env.chat(w.team)?.ephemeral_messages(w.alice)
+        assert seen.len() == 1 && seen[0].text == .Some("only for you") && seen[0].reply_to_message is .None && seen[0].ephemeral_message_id is .Some(_)
+        alice.send("/public", ephemeral: true)?
+        assert w.env.last_text(w.team)? == "for everyone"
+        w.env.user(w.alice).pay("order-1", total_amount: 250)?
+        w.env.world() { world => assert world.stars.charges.len() == 1 && world.stars.charges[0].is_refunded && world.stars.balance() == 0 }
+    }
+}

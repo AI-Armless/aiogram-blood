@@ -1,0 +1,329 @@
+/// Waiting for what the program does by itself, in simulated time.
+namespace aiogram.testing.toolkit_tests
+
+layer Simulated = { aiogram.testing.FakeTelegram.Simulated, Notes.InMemory, App.Listener }
+
+fn write(env: aiogram.testing.BotTestEnvironment, chat: i64, text: str, thread: Option<i64> = .None) -> i64
+    needs { aiogram.testing.FakeTelegram, std.sys.Clock } fails { aiogram.Error }
+{
+    env.bot().send_message(chat_id: .Some(.Id(chat)), text: text.clone(), message_thread_id: thread)?.message_id
+}
+/// What a timer of the program does: it waits and then writes.
+fn write_later(env: aiogram.testing.BotTestEnvironment, chat: i64, seconds: i64, text: str)
+    needs { aiogram.testing.FakeTelegram, std.sys.Clock } fails { aiogram.Error }
+{
+    std.sys.Clock.sleep(std.time.seconds(seconds))
+    let _ = write(env, chat, text)?
+}
+/// A timer that does nothing, and a task with a mistake in it.
+fn idle(wait: std.time.Duration) needs { std.tasks.Tasks } fails { aiogram.Error } { let _ = try std.tasks.sleep(wait) }
+fn broken(class: str, message: str) fails { aiogram.Error } { fail .Raised { class: class.clone(), message: message.clone() } }
+fn seconds_now() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1_000_000_000.0 }
+fn has_text(m: aiogram.types.Message, text: str) -> bool { match m.text { .Some(t) => t.starts_with(text), .None => false } }
+
+test "what is there already costs no time" {
+    provide { Simulated } {
+        let s = stage()?
+        let start = seconds_now()
+        assert s.env.wait_for_value("a value") { => Option.Some("value") }? == "value"
+        s.env.wait_for("nothing") { => true }?
+        let id = write(s.env, s.alice, "already here")?
+        assert s.env.wait_for_message(.Chat(s.alice), "it") { m => has_text(m, "already here") }?.message_id == id
+        let _ = write(s.env, s.alice, "tick 1")?
+        let _ = write(s.env, s.alice, "tick 2")?
+        assert s.env.wait_for_message(.Chat(s.alice), "a tick") { m => has_text(m, "tick") }?.text == .Some("tick 2")
+        // Python's messages are in order too, whatever order the list is in.
+        s.env.world() { w => { if w.find_chat(s.alice) is .Some(c) { w.chats[c].messages.reverse() } } }
+        assert s.env.wait_for_message(.Chat(s.alice)) { _ => true }?.text == .Some("tick 2")
+        assert seconds_now() == start
+    }
+}
+
+test "waiting for a timer of the program" {
+    provide { Simulated } {
+        let s = stage()?
+        let start = seconds_now()
+        let flag = std.sync.Atomic.new(false)
+        scope {
+            let tasks = aiogram.testing.BackgroundTasks.new()
+            defer tasks.close()
+            tasks.add("night", fork { write_later(s.env, s.alice, 15, "Night falls.")? })
+            tasks.add("flag", fork {
+                idle(std.time.seconds(20))?
+                flag.store(true, .SeqCst)
+            })
+            s.env.user(s.alice).send("/start")?
+            let night = s.env.wait_for_message(.Chat(s.alice), "the night", timeout: .Some(20.0), interval: 0.5) { m => has_text(m, "Night falls.") }?
+            assert night.text == .Some("Night falls.") && seconds_now() - start >= 14.9 && seconds_now() - start < 15.6
+            s.env.wait_for("the flag", timeout: .Some(20.0)) { => flag.load(.SeqCst) }?
+            assert s.env.wait_for_background_tasks(mut tasks)? == 2
+        }
+        let _ = std.sync.Atomic.into_inner(move flag)
+    }
+}
+
+test "a wait that gives up says what it waited for" {
+    provide { Simulated } {
+        let s = stage(default_wait_timeout: 0.05)?
+        let start = seconds_now()
+        assert wrong(try s.env.wait_for("the night phase", interval: 1.0) { => false }) == "WaitTimeoutError: Timed out after 0.05s waiting for the night phase."
+        // The last look is at the deadline, however coarse the interval.
+        assert seconds_now() - start < 0.06
+        assert lacks(wrong(try s.env.wait_for("x", timeout: .Some(0.01)) { => false }), "after 0.01s") == ""
+        let inner = wrong(try s.env.wait_for("x") { => fail aiogram.Error.Raised { class: "TimeoutError", message: "inner" } })
+        assert inner == "TimeoutError: inner"
+
+        let usual = stage()?
+        usual.env.world() { w => assert w.default_wait_timeout == 5.0 }
+        assert wrong(try usual.env.wait_for("x") { => false }).contains("after 5.0s")
+    }
+}
+
+test "a wait for a message shows what came instead" {
+    provide { Simulated } {
+        let s = stage(default_wait_timeout: 0.05)?
+        let empty = wrong(try s.env.wait_for_message(.Chat(s.alice)) { _ => true })
+        assert lacks(empty, "waiting for any message in chat ${s.alice}") == "" && empty.contains("holds no messages")
+        let _ = write(s.env, s.alice, "hello")?
+        let pick = offer(s.env, s.alice, "pick one", "go")?.message_id
+        let dice = s.env.bot().send_dice(chat_id: .Id(s.alice))?.message_id
+        let _ = write(s.env, s.alice, std.text.repeat("x", 200))?
+        let told = wrong(try s.env.wait_for_message(.Chat(s.alice), "the dawn announcement") { _ => false })
+        for part in ["waiting for the dawn announcement", "chat ${s.alice}", "after 0.05s", "'hello'", "#$pick 'pick one' [inline keyboard]", "#$dice <no text>", "${std.text.repeat("x", 60)}'..."] { assert lacks(told, part) == "" }
+        assert !told.contains(std.text.repeat("x", 100))
+        assert wrong(try s.env.wait_for_message(.Chat(-5)) { _ => true }).contains("Chat -5 is not declared")
+    }
+}
+
+test "waiting in a topic" {
+    provide { Simulated } {
+        let b = aiogram.testing.Blueprint.new()
+        let chat = b.add_supergroup("Team")?
+        b.add_topic(chat, "Support")
+        b.add_topic(chat, "Random")
+        let env = aiogram.testing.build_environment(mut b, default_wait_timeout: 0.05)?
+        let support = b.topics[0].message_thread_id
+        let view = aiogram.testing.Watch.Topic { chat_id: chat, message_thread_id: support }
+        let id = write(env, chat, "Night falls", support)?
+        assert env.wait_for_message(view, "the night") { m => has_text(m, "Night") }?.message_id == id
+        let _ = write(env, chat, "elsewhere", b.topics[1].message_thread_id)?
+        let told = wrong(try env.wait_for_message(view, "the ticket reply") { m => has_text(m, "elsewhere") })
+        assert lacks(told, "topic #${support ?? 0} 'Support' of chat $chat") == "" && told.contains("The topic holds 2 message(s)") && !told.contains("elsewhere") && told.contains("waiting for the ticket reply")
+        let general = wrong(try env.wait_for_message(.Topic { chat_id: chat, message_thread_id: .None }) { _ => true })
+        assert lacks(general, "the General topic of chat $chat") == "" && general.contains("The topic holds no messages")
+        assert env.wait_for_message_in([view], "the night") { m => has_text(m, "Night") }?.get_cloned(chat) is .Some(_)
+    }
+}
+
+test "watched chats are shown when a wait gives up" {
+    provide { Simulated } {
+        let s = stage(default_wait_timeout: 0.02)?
+        assert wrong(try s.env.wait_for("anything", watch: [.Chat(s.alice)]) { => false }).contains("holds no messages")
+        let _ = write(s.env, s.alice, "in private")?
+        let _ = write(s.env, s.team, "in the group")?
+        let told = wrong(try s.env.wait_for("the phase", watch: [.Chat(s.alice), .Topic { chat_id: s.team, message_thread_id: .None }]) { => false })
+        for part in ["waiting for the phase", "In chat ${s.alice}:", "in private", "In the General topic", "in the group"] { assert lacks(told, part) == "" }
+        assert s.env.wait_for_value("it", watch: [.Chat(s.alice)]) { => Option.Some("done") }? == "done"
+    }
+}
+
+test "waiting for a message in many chats" {
+    provide { Simulated } {
+        let b = aiogram.testing.Blueprint.new()
+        let (alice, bob, carol) = (b.add_user("Alice")?, b.add_user("Bob")?, b.add_user("Carol")?)
+        let team = b.add_supergroup("Team")?
+        let env = aiogram.testing.build_environment(mut b, default_wait_timeout: 0.05)?
+        let all: Vec<aiogram.testing.Watch> = [.Chat(alice), .Chat(bob), .Chat(carol)]
+        for user in [alice, bob, carol] { env.user(user).send("hello?")? }
+        let _ = write(env, alice, "Night falls")?
+        let _ = write(env, bob, "something else")?
+        let told = wrong(try env.wait_for_message_in(all, "the night keyboard") { m => has_text(m, "Night") })
+        assert lacks(told, "waiting for the night keyboard in all 3 watched chat(s)") == "" && lacks(told, "Still missing in chat $bob, chat $carol") == ""
+        assert told.contains("something else") && !told.contains("In chat $alice")
+        assert lacks(wrong(try env.wait_for_message_in(all, "any message", timeout: .Some(0.01)) { _ => false }), "after 0.01s waiting for any message") == ""
+        assert wrong(try env.wait_for_message_in([]) { _ => true }).starts_with("WaitTimeoutError")
+        assert wrong(try env.wait_for_message_in([.Chat(team), .Topic { chat_id: team, message_thread_id: .None }]) { _ => true }).contains("cannot hold them both")
+
+        // Each comes at its own time, and the newest of each is returned.
+        scope {
+            let tasks = aiogram.testing.BackgroundTasks.new()
+            defer tasks.close()
+            for (i, user) in [(1i64, alice), (2, bob), (3, carol)] { tasks.add("deal $i", fork { write_later(env, user, i, "Night falls again")? }) }
+            let found = env.wait_for_message_in(all, "the night", timeout: .Some(5.0)) { m => has_text(m, "Night falls again") }?
+            assert found.len() == 3
+            for user in [alice, bob, carol] { assert match found.get_cloned(user) { .Some(m) => m.text == .Some("Night falls again"), .None => false } }
+        }
+    }
+}
+
+test "waiting for what only one user sees" {
+    provide { Simulated } {
+        let w = whispers()?
+        let _ = whisper(w, w.alice, "first", ok())?
+        let _ = whisper(w, w.alice, "second", ok())?
+        let view = aiogram.testing.Watch.Ephemeral { chat_id: w.team, receiver: w.alice }
+        assert w.env.wait_for_message(view) { _ => true }?.text == .Some("second")
+        assert w.env.wait_for_message(view) { m => m.text == .Some("first") }?.text == .Some("first")
+        let shared = wrong(try w.env.wait_for_message(.Chat(w.team), "it", timeout: .Some(0.05)) { m => m.text == .Some("second") })
+        assert lacks(shared, "phemeral") == ""
+        assert lacks(wrong(try w.env.wait_for_message(.Ephemeral { chat_id: w.team, receiver: w.bob }, "it", timeout: .Some(0.05)) { _ => true }), "as seen by user") == ""
+    }
+}
+
+test "a timeout names the declared answers that never matched" {
+    provide { Simulated } {
+        let s = stage(default_wait_timeout: 0.01)?
+        s.env.declare(aiogram.testing.on<aiogram.methods.SendMessage>().field("chat_id", s.alice + 999)?.raises(.Forbidden))
+        for told in [wrong(try s.env.wait_for("something") { => false }), wrong(try s.env.wait_for_message_in([.Chat(s.alice)]) { _ => true })] {
+            assert lacks(told, "never matched a call") == "" && lacks(told, "SendMessage(chat_id=") == ""
+        }
+        assert wrong(try s.env.assert_overrides_consumed()).contains("never matched a call")
+
+        // A block is a situation and no expectation.
+        let other = stage(default_wait_timeout: 0.01)?
+        other.env.while_blocked(other.alice) { =>
+            assert wrong(try write(other.env, other.alice, "hi")).contains("Forbidden")
+            let told = wrong(try other.env.wait_for("the night to fall") { => false })
+            assert !told.contains("never matched a call") && !told.contains("SendPhoto")
+            other.env.assert_overrides_consumed()?
+        }?
+        assert wrong(try write(other.env, other.alice, "hi")) == "-"
+        let handle = other.env.blocked(other.alice)
+        assert wrong(try write(other.env, other.alice, "hi")).contains("Forbidden")
+        other.env.cancel(handle)
+        assert wrong(try write(other.env, other.alice, "hi")) == "-"
+    }
+}
+
+test "the program's tasks run to their end" {
+    provide { Simulated } {
+        let s = stage(default_wait_timeout: 0.02)?
+        scope {
+            let tasks = aiogram.testing.BackgroundTasks.new()
+            defer tasks.close()
+            assert s.env.wait_for_background_tasks(mut tasks)? == 0 && s.env.drain(mut tasks)? == 0
+            tasks.add("broadcast", fork {
+                for line in ["Town wins", "Mafia: Bob"] { write_later(s.env, s.alice, 1, line)? }
+            })
+            let early = wrong(try s.env.wait_for_background_tasks(mut tasks))
+            for part in ["Timed out after 0.02s", "1 still running:\n  broadcast\n", "Nothing was cancelled"] { assert lacks(early, part) == "" }
+            assert s.env.wait_for_background_tasks(mut tasks, .Some(5.0))? == 1 && s.env.last_text(s.alice)? == "Mafia: Bob" && s.env.chat(s.alice)?.messages.len() == 2
+
+            // One that failed is named, before the wait or during it, and only once.
+            tasks.add("night timer", fork { broken("KeyError", "no such player")? })
+            tasks.add("fine", fork { idle(std.time.millis(10))? })
+            let failed = wrong(try s.env.wait_for_background_tasks(mut tasks))
+            assert failed == "BackgroundTaskError: 1 background task(s) ended with an exception:\n  night timer: KeyError: no such player"
+            assert s.env.drain(mut tasks)? == 0
+
+            // Both at once.
+            tasks.add("stuck", fork { idle(std.time.seconds(3600))? })
+            tasks.add("broadcast", fork { broken("RuntimeError", "broadcast failed")? })
+            let both = wrong(try s.env.wait_for_background_tasks(mut tasks))
+            assert lacks(both, "1 still running:\n  stuck\n") == "" && lacks(both, "broadcast: RuntimeError: broadcast failed") == ""
+        }
+    }
+}
+
+test "tasks that are still running are stopped and counted" {
+    provide { Simulated } {
+        let s = stage()?
+        let start = seconds_now()
+        scope {
+            let tasks = aiogram.testing.BackgroundTasks.new()
+            defer tasks.close()
+            for i in 0..3 { tasks.add("timer $i", fork { idle(std.time.seconds(3600))? }) }
+            tasks.add("done", fork { idle(std.time.nanos(1))? })
+            std.sys.Clock.sleep(std.time.millis(1))
+            assert s.env.drain(mut tasks)? == 3 && s.env.drain(mut tasks)? == 0
+            tasks.add("night timer", fork { broken("KeyError", "blew up")? })
+            tasks.add("timer", fork { idle(std.time.seconds(3600))? })
+            std.sys.Clock.sleep(std.time.millis(1))
+            let told = wrong(try s.env.drain(mut tasks))
+            assert told.starts_with("DrainedTaskError") && told.contains("ended with an exception") && told.contains("night timer: KeyError: blew up")
+        }
+        assert seconds_now() - start < 1.0
+    }
+}
+
+// -- the world's clock
+
+/// Takes its time over a closed poll, and fails over one named boom.
+layer App.Pollster: aiogram.App needs { std.sys.Clock, Notes } {
+    fn routes(mut dp: aiogram.Router) {
+        dp.poll.register("closed")
+        dp.message.register("on_text")
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        if name == "closed" {
+            let question = field(ctx.event_value().to_owned(), "question")
+            std.sys.Clock.sleep(std.time.seconds(1))
+            Notes.add(Note { handler: name.clone(), event: .Str(question.clone()) })
+            if question == "boom" { fail .Raised { class: "RuntimeError", message: "boom" } }
+        }
+        .Done
+    }
+}
+fn open_poll(env: aiogram.testing.BotTestEnvironment, chat: i64, question: str, seconds: i64) -> aiogram.types.Message
+    needs { aiogram.testing.Env, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error }
+{
+    env.bot().send_poll(
+        chat_id: .Id(chat), question: question.clone(), options: [.InputPollOption(aiogram.types.InputPollOption { text: "Yes" }), .InputPollOption(aiogram.types.InputPollOption { text: "No" })],
+        open_period: .Some(seconds), is_anonymous: .Some(false),
+    )?
+}
+
+test "what falls due while the clock moves" {
+    provide { aiogram.testing.FakeTelegram.Simulated, Notes.InMemory, App.Pollster } {
+        let s = stage(clock_start: .Some(aiogram.testing.BASE_TIME))?
+        let alice = s.env.user(s.alice)
+        assert s.env.now() == aiogram.testing.BASE_TIME
+        alice.send("hello")?
+        s.env.advance_time(std.time.seconds(3600))?
+        assert s.env.now().ns - aiogram.testing.BASE_TIME.ns == 3_600_000_000_000 && s.env.handled_by("on_text")?.handled
+        assert wrong(try s.env.advance_time(std.time.seconds(-1))).contains("cannot go backwards")
+
+        let poll = poll_of(open_poll(s.env, s.alice, "Tonight?", 60)?)
+        alice.vote(poll, [0])?
+        s.env.advance_time(std.time.seconds(59))?
+        alice.vote(poll, [0])?
+        s.env.advance_time(std.time.seconds(1))?
+        assert wrong(try alice.vote(poll, [1])).contains("closed") && s.env.handled_by("closed")?.event_type == .Some("poll")
+        // A poll stopped earlier closes nothing later.
+        let stopped = open_poll(s.env, s.alice, "Now?", 60)?
+        s.env.bot().stop_poll(chat_id: .Id(s.alice), message_id: stopped.message_id)?
+        alice.send("hello")?
+        s.env.advance_time(std.time.seconds(60))?
+        s.env.assert_handled_by("on_text")?
+    }
+}
+
+test "a failure stops the clock at its moment" {
+    provide { aiogram.testing.FakeTelegram.Simulated, Notes.InMemory, App.Pollster } {
+        let s = stage(clock_start: .Some(aiogram.testing.BASE_TIME))?
+        let _ = open_poll(s.env, s.alice, "boom", 5)?
+        let _ = open_poll(s.env, s.alice, "later", 10)?
+        assert wrong(try s.env.advance_time(std.time.seconds(60))) == "RuntimeError: boom" && s.env.now().ns - aiogram.testing.BASE_TIME.ns == 5_000_000_000
+        s.env.assert_unhandled()?
+        s.env.advance_time(std.time.seconds(60))?
+        assert Notes.all().len() == 2 && s.env.now().ns - aiogram.testing.BASE_TIME.ns == 65_000_000_000
+
+        // The handler takes a second, and meanwhile nobody else moves the clock.
+        let _ = open_poll(s.env, s.alice, "slow", 5)?
+        scope {
+            let moving = fork { wrong(try s.env.advance_time(std.time.seconds(10))) }
+            std.sys.Clock.sleep(std.time.millis(500))
+            let refused = wrong(try s.env.advance_time(std.time.seconds(1)))
+            let moved = std.tasks.Task.join(move moving)
+            assert refused.contains("already running") && moved == .Ok("-")
+        }
+        assert s.env.now().ns - aiogram.testing.BASE_TIME.ns == 75_000_000_000
+    }
+}
+
+test "a clock that stands still doesn't make a wait endless" {
+    provide { std.sys.Clock.Fixed, aiogram.testing.FakeTelegram, Notes.InMemory, App.Listener } {
+        let s = stage(default_wait_timeout: 0.05)?
+        assert wrong(try s.env.wait_for("x") { => false }).contains("after 0.05s")
+    }
+}

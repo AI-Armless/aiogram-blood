@@ -1,0 +1,162 @@
+/// Whole conversations with a bot that knows nothing of its test.
+namespace aiogram.testing.toolkit_tests
+
+/// Asks for a name and an age, and has a menu and two scenes.
+layer App.Registration: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage, std.sys.Clock, std.Log } {
+    fn routes(mut dp: aiogram.Router) {
+        dp.message.outer_middleware("role")
+        dp.message.register("start", [aiogram.filters.command("register")])
+        dp.message.register("menu", [aiogram.filters.command("menu")])
+        dp.message.register("scene", [aiogram.filters.command("scene")])
+        dp.message.register("admin_only", [.Custom("is admin"), .Magic(text_starts("!"))])
+        dp.message.register("got_name", [.State(aiogram.filters.StateFilter.new([.Name("Registration:name")]))])
+        dp.message.register("got_age", [.State(aiogram.filters.StateFilter.new([.Name("Registration:age")])), .Magic(aiogram.magic.F.path("text").regexp("^\\d+$$"))])
+        dp.message.register("bad_age", [.State(aiogram.filters.StateFilter.new([.Name("Registration:age")]))])
+        dp.callback_query.register("answered", [.Magic(aiogram.magic.F.path("data").startswith("answer:"))])
+    }
+    fn around(_name: str, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome fails { aiogram.Error } {
+        ctx.put("role", if has_text(ctx.message()?, "!") { "admin" } else { "user" })
+        let outcome = next(mut ctx)
+        move outcome
+    }
+    fn check(_name: str, mut ctx: aiogram.Context) -> bool { ctx.get<str>("role") == .Some("admin") }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        if name == "answered" {
+            let choice = (ctx.callback_query()?.data.clone() ?? "").replace("answer:", "")
+            let pressed = match ctx.callback_query()?.message { .Some(m) => match aiogram.types.Ref.view(m) { .Message(x) => x.message_id, .InaccessibleMessage(x) => x.message_id }, .None => 0 }
+            let _ = ctx.bot.edit_message_text(chat_id: .Some(.Id(ctx.event_context.chat_id() ?? 0)), message_id: .Some(pressed), text: .Some("You chose $choice"))?
+            let answer = ctx.callback_query()?.answer()
+            answer.text = .Some("Saved")
+            answer.emit(ctx.bot)?
+            return .Done
+        }
+        let text = ctx.message()?.text.clone() ?? ""
+        match name {
+            "start" => {
+                ctx.fsm()?.set_raw_state(.Some("Registration:name"))?
+                say(mut ctx, "What is your name?")?
+            },
+            "got_name" => {
+                ctx.fsm()?.put("name", text)?
+                ctx.fsm()?.set_raw_state(.Some("Registration:age"))?
+                say(mut ctx, "Nice to meet you, $text. How old are you?")?
+            },
+            "got_age" => {
+                let known = ctx.fsm()?.get_value<str>("name")? ?? ""
+                ctx.fsm()?.clear()?
+                say(mut ctx, "Registered $known, $text")?
+            },
+            "bad_age" => say(mut ctx, "Digits only, please")?,
+            "admin_only" => say(mut ctx, "hello ${ctx.get<str>("role") ?? ""}")?,
+            "menu" => {
+                let menu = ctx.message()?.answer("Choose:")
+                menu.reply_markup = .Some(aiogram.types.Ref.new(.InlineKeyboardMarkup(aiogram.types.InlineKeyboardMarkup { inline_keyboard: [[
+                    aiogram.types.InlineKeyboardButton { text: "Yes", callback_data: .Some("answer:yes") }, aiogram.types.InlineKeyboardButton { text: "No", callback_data: .Some("answer:no") },
+                ]] })))
+                let _ = menu.emit(ctx.bot)?
+            },
+            "scene" => provide { App.Registration } { aiogram.fsm.scenes.enter(mut ctx, "greeting")? },
+            "entered greeting" => say(mut ctx, "Welcome to the scene")?,
+            "go next" => provide { App.Registration } { aiogram.fsm.wizard.goto(mut ctx, "farewell")? },
+            "entered farewell" => say(mut ctx, "Goodbye")?,
+            _ => return .Unhandled,
+        }
+        .Done
+    }
+}
+fn say(mut ctx: aiogram.Context, text: str) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } { let _ = ctx.message()?.answer(text.clone()).emit(ctx.bot)? }
+fn greetings() -> aiogram.fsm.SceneRegistry fails { aiogram.Error } {
+    let greeting = aiogram.fsm.Scene.new("Greeting", state: .Some("greeting"))
+    greeting.on_enter("message", "entered greeting")
+    greeting.on("message", "go next", [.Magic(aiogram.magic.F.path("text").eq("next"))])
+    let farewell = aiogram.fsm.Scene.new("Farewell", state: .Some("farewell"))
+    farewell.on_enter("message", "entered farewell")
+    aiogram.fsm.SceneRegistry.new([move greeting, move farewell])?
+}
+
+test "a conversation of several steps, with scenes and a menu" {
+    let registry = greetings()?
+    provide { std.sys.Clock.Test, aiogram.testing.FakeTelegram, App.Registration, aiogram.App.Scenes(registry) } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        for (text, answer) in [
+            ("/register", "What is your name?"), ("Alice", "Nice to meet you, Alice. How old are you?"), ("not a number", "Digits only, please"), ("30", "Registered Alice, 30"),
+            ("!promote", "hello admin"), ("/scene", "Welcome to the scene"), ("next", "Goodbye"),
+        ] {
+            alice.send(text)?
+            let got = s.env.last_text(s.alice)?
+            assert lacks(got, answer) == ""
+        }
+        assert s.env.state(s.alice)?.get_state()? == .Some("farewell")
+
+        // A test can begin in the middle, and states don't outlive an environment.
+        let other = stage()?
+        let state = other.env.state(other.alice)?
+        assert state.get_state()? is .None
+        state.set_raw_state(.Some("Registration:age"))?
+        state.put("name", "Bob")?
+        other.env.user(other.alice).send("41")?
+        assert other.env.last_text(other.alice)? == "Registered Bob, 41"
+
+        other.env.user(other.alice).send("/menu")?
+        other.env.user(other.alice).click("answer:no")?
+        assert other.env.last_text(other.alice)? == "You chose no" && other.env.chat(other.alice)?.messages.len() == 4
+        assert other.env.calls().last<aiogram.methods.AnswerCallbackQuery>()?.text == .Some("Saved") && other.env.calls().count<aiogram.methods.SendMessage>() == 2
+    }
+}
+
+test "how an environment starts" {
+    provide { Bench, App.Listener } {
+        let b = aiogram.testing.default_blueprint()?
+        let plain = aiogram.testing.build_environment(mut b)?
+        assert plain.bot_user().send("hi")?.is_handled() && plain.bot_chat()?.messages.len() == 1
+        Env_with() { e => assert e.enforce_bot_rights && e.deliver_service_messages_from_bots && !e.perturb_rejection_descriptions && e.world.default_wait_timeout == aiogram.testing.DEFAULT_WAIT_TIMEOUT }
+        let changed = aiogram.testing.build_environment(
+            mut b, default_wait_timeout: 12.5, clock_start: .Some(aiogram.testing.BASE_TIME), enforce_bot_rights: false, rate_limits: .Some(aiogram.testing.RateLimits {}), deliver_service_messages_from_bots: false,
+            perturb_rejection_descriptions: true,
+        )?
+        assert changed.now() == aiogram.testing.BASE_TIME
+        Env_with() { e => assert !e.enforce_bot_rights && !e.deliver_service_messages_from_bots && e.perturb_rejection_descriptions && e.world.default_wait_timeout == 12.5 }
+
+        let first = b.users[0].id
+        let _ = write(changed, first, "one")?
+        assert wrong(try write(changed, first, "two")).starts_with("TelegramRetryAfter")
+
+        let nobody = aiogram.testing.Blueprint.new()
+        let lonely = nobody.add_user("Lonely")?
+        let quiet = aiogram.testing.build_environment(mut nobody)?
+        assert quiet.bot_user().user_id == lonely && quiet.bot_user().chat()?.id == lonely && wrong(try aiogram.testing.build_environment(mut aiogram.testing.Blueprint.new())?.bot_chat()).contains("declares no chat")
+    }
+}
+fn Env_with(act: (mut aiogram.testing.Environment) -> ()) needs { aiogram.testing.Env } { aiogram.testing.Env.with { e => act(mut e) } }
+
+/// Your own test for a declared answer.
+layer Conditions.Questions: aiogram.testing.Conditions needs { aiogram.testing.Conditions } {
+    fn passes(name: str, call: aiogram.client.Request) -> bool {
+        if name != "is a question" { return aiogram.testing.Conditions.passes(name, call) }
+        match call.field("text") { .Some(.Str(text)) => text.ends_with("?"), _ => false }
+    }
+}
+/// Counts what it is asked to keep.
+layer Storage.Counted: aiogram.fsm.Storage needs { aiogram.fsm.Storage, Notes } {
+    fn set_state(key: aiogram.fsm.StorageKey, state: Option<str>) fails { aiogram.Error } {
+        Notes.add(Note { handler: "stored", event: .Str(state.clone() ?? "-") })
+        aiogram.fsm.Storage.set_state(key, state)?
+    }
+    ..
+}
+
+test "the program's own storage, log and conditions" {
+    provide {
+        std.sys.Clock.Test, std.sys.SystemStdio, Notes.InMemory, aiogram.testing.FakeTelegram.Parts, Conditions.Questions,
+        aiogram.fsm.Storage.Memory, Storage.Counted, aiogram.fsm.EventIsolation.Simple, std.Log.Sim, App.Listener,
+    } {
+        let s = stage()?
+        s.env.user(s.alice).send("hi", data: told("state", "asked"))?
+        assert saw_stored() == "asked" && s.env.user(s.alice).state()?.get_state()? == .Some("asked")
+        s.env.declare(aiogram.testing.on<aiogram.methods.SendMessage>().when("is a question").raises(.BadRequest, .Some("Bad Request: no questions")))
+        assert wrong(try write(s.env, s.alice, "Why?")).contains("no questions") && wrong(try write(s.env, s.alice, "Because.")) == "-"
+        assert std.sim.Log.len() > 0
+    }
+}
+fn saw_stored() -> str needs { Notes } { std.text.join([n.event.as_str() ?? "" for n in Notes.all() if n.handler == "stored"], ", ") }

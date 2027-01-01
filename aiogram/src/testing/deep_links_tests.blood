@@ -1,0 +1,206 @@
+/// Following the links behind buttons.
+namespace aiogram.testing.toolkit_tests
+
+priv fn links(urls: [str]) -> aiogram.types.InlineKeyboardMarkup {
+    aiogram.types.InlineKeyboardMarkup { inline_keyboard: [[aiogram.types.InlineKeyboardButton { text: "Button", url: .Some(url.clone()) }] for url in urls] }
+}
+/// The bot posts a button for each link into the group, which holds nothing else then.
+priv fn post(s: Stage, urls: [str]) -> aiogram.types.Message needs { aiogram.testing.Env, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    s.env.world() { w => { if w.find_chat(s.team) is .Some(c) { w.chats[c].messages = [] } } }
+    s.env.bot().send_message(chat_id: .Some(.Id(s.team)), text: "Join us!", reply_markup: .Some(aiogram.types.Ref.new(.InlineKeyboardMarkup(links(urls)))))?
+}
+/// What the bot got when Alice pressed a button of the group: `/start x`, or why they couldn't.
+priv fn followed(s: Stage, options: aiogram.testing.DeepLinkOptions = aiogram.testing.DeepLinkOptions {}) -> str
+    needs { aiogram.testing.Env, aiogram.testing.UnderTest } fails { aiogram.Error }
+{
+    match try s.env.user(s.alice).in_(s.team).follow_deep_link(options) {
+        .Ok(delivery) => {
+            let message = delivery.update()?
+            let m = aiogram.types.peek(message.message) ?? return "no message"
+            if m.chat.id == s.alice { m.text.clone() ?? "" } else { "sent to ${m.chat.id}" }
+        },
+        .Err(e) => "${aiogram.error_class(e)}: ${e.to_text()}",
+    }
+}
+priv fn followed_url(s: Stage, url: str) -> str needs { aiogram.testing.Env, aiogram.testing.UnderTest, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let _ = post(s, [url.clone()])?
+    followed(s, url: .Some(url.clone()))?
+}
+priv fn scanned(s: Stage, urls: [str]) -> str needs { aiogram.testing.Env, aiogram.testing.UnderTest, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let _ = post(s, urls)?
+    followed(s)?
+}
+
+test "links that start the bot" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let long = std.text.repeat("a", 64)
+        for (url, text) in [
+            ("https://t.me/test_bot?start=team-42", "/start team-42"), ("tg://resolve?domain=test_bot&start=team-42", "/start team-42"),
+            ("https://t.me/test_bot", "/start"), ("tg://resolve?domain=test_bot", "/start"),
+            ("https://t.me/test_bot?utm_source=newsletter&start=team-9", "/start team-9"),
+            ("https://t.me/test_bot?start=team-9&startapp=abc", "/start team-9"), ("https://t.me/test_bot?startapp=abc&start=team-9", "/start team-9"),
+            ("https://t.me/test_bot?startgroup=g&start=team-9&startchannel=c", "/start team-9"),
+            ("tg://resolve?domain=test_bot&startapp=abc&start=team-9", "/start team-9"),
+            ("https://t.me/test_bot?start=$long", "/start $long"), ("https://t.me/test_bot?start=a-b_c", "/start a-b_c"),
+            ("https://t.me/test_bot?start=MjAyNS0wMS0wMQ", "/start MjAyNS0wMS0wMQ"),
+            ("https://t.me/test_bot?start=", "/start"), ("https://t.me/test_bot?start", "/start"), ("https://t.me/test_bot?start=&utm_source=x", "/start"),
+            ("tg://resolve?domain=test_bot&start=", "/start"),
+        ] {
+            assert scanned(s, [url.clone()])? == text
+            assert followed_url(s, url)? == text
+        }
+        assert s.env.last_text(s.alice)? == "/start" && saw("message", "text").starts_with("/start team-42, /start team-42, ")
+    }
+}
+
+test "links that don't start the bot are named as what they are" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let long = std.text.repeat("a", 65)
+        for (url, expected) in [
+            ("https://t.me/other_bot?start=team-42", "other_bot"), ("https://t.me/test_bot?startgroup=team-42", "is a `startgroup` link"),
+            ("https://t.me/test_bot?startchannel=abc", "is a `startchannel` link"), ("https://t.me/test_bot?startattach=abc", "is a `startattach` link"),
+            ("https://t.me/test_bot?startapp=abc", "startapp"), ("https://t.me/somechat?attach=test_bot", "is a `attach` link"),
+            ("https://t.me/test_bot?utm_source=newsletter", "utm_source=newsletter"), ("https://t.me/test_bot?utm_source=x&fbclid=abc", "utm_source=x&fbclid=abc"),
+            ("https://t.me/test_bot/shop/cart", "extra path segments"), ("https://t.me/+AbCdEfGhIj", "a chat invite link"), ("https://t.me/joinchat/AbCdEfGhIj", "chat invite link"),
+            // Not a link into Telegram at all.
+            ("https://example.com/promo", "not a Telegram deep-link url"), ("https://t.me/", "not a Telegram deep-link url"), ("tg://resolve?domain=", "not a Telegram deep-link url"),
+            ("tg://resolve?phone=", "not a Telegram deep-link url"), ("ftp://t.me/test_bot", "not a Telegram deep-link url"), ("http://[", "not a Telegram deep-link url"),
+            // Each format of core.telegram.org/api/links.
+            ("https://t.me/test_bot/shop", "opens one of the bot's Mini Apps directly"), ("tg://resolve?domain=test_bot&appname=shop&startapp=ref", "opens one of the bot's Mini Apps directly"),
+            ("https://t.me/test_bot/42", "a message link"), ("https://t.me/test_bot/9/42", "a message link"), ("https://t.me/c/1234567/42", "a message link"),
+            ("tg://privatepost?channel=1234567&post=42", "a message link"), ("https://t.me/durov/s/5", "a story link"),
+            ("https://t.me/share?url=https%3A%2F%2Fexample.com", "a share link"), ("https://t.me/share/url?url=x&text=hi", "a share link"),
+            ("https://t.me/msg/url?url=x", "a share link"), ("tg://msg_url?url=x&text=hi", "a share link"),
+            ("https://t.me/$$AbCdEfGhIj", "an invoice link"), ("https://t.me/$$AbCdEfGhIj", "use `pay()` to complete a payment"),
+            ("https://t.me/invoice/AbCdEfGhIj", "an invoice link"), ("tg://invoice?slug=AbCdEfGhIj", "an invoice link"),
+            ("https://t.me/boost/durov", "a boost link"), ("https://t.me/boost/durov", "use `boost()` to deliver"), ("https://t.me/test_bot?boost", "a boost link"),
+            ("https://t.me/boost?c=1234567", "a boost link"), ("tg://boost?domain=durov", "a boost link"),
+            ("https://t.me/durov?videochat", "a video-chat link"), ("https://t.me/durov?livestream", "a video-chat link"), ("https://t.me/durov?voicechat=hash", "a video-chat link"),
+            ("https://t.me/m/AbCdEfGhIj", "a business chat link"), ("tg://message?slug=AbCdEfGhIj", "a business chat link"),
+            ("https://t.me/addstickers/AnimatedEmojies", "a sticker- or emoji-set link"), ("https://t.me/addemoji/CustomPack", "a sticker- or emoji-set link"),
+            ("tg://addstickers?set=AnimatedEmojies", "a sticker- or emoji-set link"), ("https://t.me/test_bot?game=chess", "share the bot's `chess` game"),
+            ("https://t.me/test_bot?text=hi%20there", "waiting as an unsent draft"), ("https://t.me/test_bot?text=hi%20there", "'hi there'"),
+            ("https://t.me/test_bot?ref=affiliate-7", "crediting `affiliate-7`"), ("https://t.me/test_bot?profile", "opens the profile page rather than the chat view"),
+            ("https://t.me/proxy?server=1.2.3.4&port=443&secret=ee", "a Telegram service link"), ("https://t.me/setlanguage/klingon", "a Telegram service link"),
+            ("https://t.me/login/12345", "a Telegram service link"), ("https://t.me/addlist/AbCdEfGhIj", "a Telegram service link"),
+            ("https://t.me/+15551234567", "a phone-number link"), ("tg://resolve?phone=15551234567", "a phone-number link"),
+            ("tg://join?invite=AbCdEfGhIj", "a chat invite link"), ("tg://user?id=42", "entity reference"), ("tg://settings/privacy", "a Telegram service link"),
+            ("tg://proxy?server=1.2.3.4&port=443&secret=ee", "a Telegram service link"), ("tg://stars", "a Telegram service link"),
+            ("https://t.me/s/durov", "web-preview link"), ("https://t.me/s/durov/45", "web-preview link"), ("https://t.me/s", "web-preview link"),
+            // Payloads Telegram wouldn't deliver.
+            ("https://t.me/test_bot?start=$long", "1-64 characters"), ("https://t.me/test_bot?start=team%2042", "'team 42'"), ("https://t.me/test_bot?start=привет", "'привет'"),
+            ("tg://resolve?domain=test_bot&start=a+b", "'a b'"),
+            // Parameters that come along with others.
+            ("https://t.me/test_bot?startgroup=team&admin=delete_messages+ban_users", "is a `startgroup` link"), ("https://t.me/test_bot?startchannel&admin=post_messages", "is a `startchannel` link"),
+            ("tg://resolve?domain=test_bot&startgroup&admin=change_info", "is a `startgroup` link"),
+            ("https://t.me/+15551234567?attach=test_bot", "attachment menu of @test_bot"), ("tg://resolve?domain=somechat&attach=test_bot", "attachment menu of @test_bot"),
+            ("tg://resolve?phone=15551234567&attach=test_bot", "attachment menu of @test_bot"), ("https://t.me/somechat?attach=other_bot", "deep-links to @other_bot, not to this bot"),
+            ("https://t.me/somechat?attach=test_bot&startattach=promo", "is a `attach` link"), ("https://t.me/test_bot?startattach", "is a `startattach` link"),
+            ("https://t.me/test_bot?startattach=promo&choose=users+groups", "is a `startattach` link"), ("tg://resolve?domain=test_bot&startattach", "is a `startattach` link"),
+            ("https://t.me/other_bot?startattach=promo", "deep-links to @other_bot"),
+            ("https://t.me/test_bot?startapp=x&text=hi", "opens the bot's main Mini App"), ("https://t.me/test_bot?text=hi&startapp=x", "opens the bot's main Mini App"),
+            ("https://t.me/test_bot?startattach&text=hi", "is a `startattach` link"), ("https://t.me/test_bot?text=hi&profile", "opens the profile page rather than the chat view"),
+            ("https://t.me/test_bot?startgroup=g&text=hi", "is a `startgroup` link"), ("https://t.me/test_bot?startapp=x", "opens the bot's main Mini App"),
+            ("https://t.me/test_bot?start=&startapp=y", "opens the bot's main Mini App"), ("https://t.me/test_bot?startapp=y&start=", "opens the bot's main Mini App"),
+            ("https://t.me/test_bot?start&startgroup=g", "is a `startgroup` link"), ("https://t.me/test_bot?start=&text=hi", "waiting as an unsent draft"),
+            ("tg://resolve?domain=test_bot&start=&startapp=y", "opens the bot's main Mini App"),
+        ] {
+            let told = followed_url(s, url)?
+            assert told.starts_with("WorldLookupError: ") && lacks(told, expected) == ""
+        }
+        assert saw("message", "text") == ""
+        let phone = followed_url(s, "https://t.me/+15551234567")?
+        assert !phone.contains("invite")
+        assert !followed_url(s, "https://t.me/+AbCdEfGhIj")?.contains("phone") && !followed_url(s, "https://t.me/+15551234567?attach=test_bot")?.contains("a phone-number link")
+        assert followed_url(s, "https://t.me/test_bot?text=hi%20there")?.contains("send(")
+    }
+}
+
+test "looking for a button to follow" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        assert followed(s)?.contains("deep-link button")
+        // The newest, past those that lead elsewhere.
+        let _ = post(s, ["https://t.me/test_bot?start=old"])?
+        s.env.bot().send_message(chat_id: .Some(.Id(s.team)), text: "New", reply_markup: .Some(aiogram.types.Ref.new(.InlineKeyboardMarkup(links(["https://t.me/test_bot?start=new"])))))?
+        let _ = offer(s.env, s.team, "Menu", "go")?
+        assert followed(s)? == "/start new"
+        for other in ["https://t.me/test_bot?utm_source=x", "https://t.me/test_bot?startapp=abc", "https://t.me/other_bot?start=nope", "https://example.com/promo"] {
+            assert scanned(s, [other.clone(), "https://t.me/test_bot?start=ours"])? == "/start ours"
+        }
+        // Only links that can't be followed: each is named, unless it leads to somebody else.
+        let both = scanned(s, ["https://t.me/test_bot?startapp=abc", "https://t.me/test_bot?startgroup=x"])?
+        assert both.contains("only unfollowable ones") && both.contains("startapp") && both.contains("startgroup")
+        assert scanned(s, ["https://t.me/test_bot?utm_source=x"])?.contains("utm_source=x")
+        assert scanned(s, ["https://t.me/test_bot/shop"])?.contains("Mini Apps")
+        assert scanned(s, ["https://t.me/somechat?attach=test_bot"])?.contains("attachment menu of @test_bot")
+        for other in ["https://t.me/durov?videochat", "https://t.me/somechat?attach=other_bot"] {
+            let told = scanned(s, [other.clone()])?
+            assert told.contains("carries a deep-link button") && !told.contains("unfollowable")
+        }
+        assert scanned(s, ["https://t.me/test_bot?start=team%2042"])?.contains("Telegram would not deliver")
+    }
+}
+
+test "a named message, url or button" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        assert followed(s, url: .Some("https://t.me/test_bot?start=nope"))?.contains("carries a button with url")
+        assert followed(s, button: .Some(.Inline(aiogram.types.InlineKeyboardButton { text: "Go", callback_data: .Some("go") })))?.contains("carries no url")
+        let app_only = post(s, ["https://t.me/test_bot?startapp=abc"])?
+        let told = followed(s, message: .Some(app_only.clone()))?
+        assert told.contains("startapp") && told.contains("${app_only.message_id}")
+
+        let invite = post(s, ["https://t.me/test_bot?start=only-here"])?
+        let plain = s.env.bot().send_message(chat_id: .Some(.Id(s.team)), text: "No button here")?
+        assert followed(s, message: .Some(plain.clone()))?.contains("Message ${plain.message_id}")
+        assert followed(s, url: .Some("https://t.me/test_bot?start=only-here"), message: .Some(plain.clone()))?.contains("Message ${plain.message_id} does not carry")
+        // An actor outside the group follows it too, and the message comes to their private chat.
+        let d = s.env.user(s.alice).follow_deep_link(message: .Some(invite.clone()))?
+        assert d.is_handled() && s.env.last_text(s.alice)? == "/start only-here"
+        // What counts is the message as the chat has it now.
+        s.env.bot().edit_message_reply_markup(chat_id: .Some(.Id(s.team)), message_id: .Some(invite.message_id))?
+        assert followed(s, message: .Some(invite.clone()))?.contains("Message ${invite.message_id}")
+        // A message of a chat this world doesn't have is taken as it is.
+        let handmade = aiogram.types.Message {
+            message_id: 1, date: aiogram.testing.BASE_DATE, chat: aiogram.types.Chat { id: -1009999, r#type: "channel", title: .Some("Elsewhere") }, text: .Some("Join"),
+            reply_markup: .Some(aiogram.types.Ref.new(links(["https://t.me/test_bot?start=handmade"]))),
+        }
+        assert followed(s, message: .Some(handmade))? == "/start handmade"
+    }
+}
+
+test "following a link opens the private chat" {
+    provide { Bench, App.Listener } {
+        let b = aiogram.testing.Blueprint.new()
+        let bob = b.add_user("Bob", username: .Some("bob"))?
+        let team = b.add_supergroup("Team", members: [(bob, "member")])?
+        let env = aiogram.testing.build_environment(mut b)?
+        env.bot().send_message(chat_id: .Some(.Id(team)), text: "Join us!", reply_markup: .Some(aiogram.types.Ref.new(.InlineKeyboardMarkup(links(["https://t.me/test_bot?start=x"])))))?
+        env.world() { w => assert w.find_chat(bob) is .None }
+        env.user(bob).in_(team).follow_deep_link()?
+        assert env.chat(bob)?.r#type == "private" && env.chat(bob)?.username == .Some("bob") && env.last_text(bob)? == "/start x"
+
+        let again = aiogram.testing.build_environment(mut b)?
+        again.user(bob).send("/start")?
+        assert again.chat(bob)?.r#type == "private" && again.last_text(bob)? == "/start"
+    }
+}
+
+test "a payload Telegram wouldn't deliver, on purpose" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        for payload in ["MjAyNS0wMS0wMQ==", "v1.2.3", std.text.repeat("a", 100)] {
+            let url = "https://t.me/test_bot?start=$payload"
+            let _ = post(s, [url.clone()])?
+            assert followed(s, url: .Some(url.clone()))?.contains("Telegram would not deliver")
+            assert followed(s, url: .Some(url.clone()), validate_payload: false)? == "/start $payload"
+            assert followed(s, validate_payload: false)? == "/start $payload"
+        }
+        let app = "https://t.me/test_bot?startapp=abc"
+        let _ = post(s, [app.clone()])?
+        assert followed(s, url: .Some(app.clone()), validate_payload: false)?.contains("startapp")
+    }
+}

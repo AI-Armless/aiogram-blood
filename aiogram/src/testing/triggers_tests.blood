@@ -1,0 +1,248 @@
+/// Every kind of update, and what the less common methods of an actor do.
+namespace aiogram.testing.toolkit_tests
+
+/// Does what makes one kind of update.
+priv fn cause(event_type: str, env: aiogram.testing.BotTestEnvironment, user: i64, channel: i64, connection: str) -> aiogram.testing.Delivery
+    needs { aiogram.testing.Env, aiogram.testing.UnderTest, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error }
+{
+    let plain = env.user(user).in_(user)
+    let author = env.user(user).in_(channel)
+    let business = env.user(user).in_(user, business: .Some(connection.clone()))
+    match event_type {
+        "message" => plain.send("hi")?,
+        "edited_message" => { plain.send("original")?; plain.edit(env.last_message(user)?, "edited")? },
+        "channel_post" => author.send("headline")?,
+        "edited_channel_post" => { author.send("headline")?; author.edit(env.last_message(channel)?, "corrected")? },
+        "business_connection" => business.enable_business_connection()?,
+        "business_message" => business.send("hi")?,
+        "edited_business_message" => {
+            business.send("original")?
+            let chat = business.chat()?
+            business.edit(chat.messages[chat.messages.len() - 1], "edited")?
+        },
+        "deleted_business_messages" => business.delete_business_messages([1])?,
+        "guest_message" => plain.guest_message("let me in")?,
+        "inline_query" => plain.inline_query("search")?,
+        "chosen_inline_result" => plain.chosen_inline_result("result-1")?,
+        "callback_query" => {
+            let _ = offer(env, user, "hi", "go")?
+            plain.click("go")?
+        },
+        "shipping_query" => plain.shipping_query()?,
+        "pre_checkout_query" => plain.pre_checkout_query()?,
+        "purchased_paid_media" => plain.purchase_paid_media()?,
+        "my_chat_member" => plain.add_bot()?,
+        "chat_member" => plain.join()?,
+        "chat_join_request" => plain.request_join()?,
+        "chat_boost" => plain.boost()?,
+        "removed_chat_boost" => plain.remove_boost()?,
+        "managed_bot" => plain.manage_bot()?,
+        "subscription" => plain.update_subscription()?,
+        "poll" => plain.poll_update(asked(env, user, true)?)?,
+        "poll_answer" => plain.vote(asked(env, user, false)?, [0])?,
+        "message_reaction" => { plain.send("react to me")?; plain.react(env.last_message(user)?.message_id, .Emoji("👍"))? },
+        "message_reaction_count" => { plain.send("react to me")?; plain.reaction_count(env.last_message(user)?.message_id)? },
+        "stopped_message_generation" => plain.stop_message_generation()?,
+        "widget_query" => plain.widget_query()?,
+        "shared_widget_query" => plain.shared_widget_query()?,
+        _ => fail .Misuse { message: "nothing causes `$event_type`" },
+    }
+}
+priv fn asked(env: aiogram.testing.BotTestEnvironment, chat: i64, anonymous: bool) -> str
+    needs { aiogram.testing.Env, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error }
+{
+    let sent = env.bot().send_poll(
+        chat_id: .Id(chat), question: "Tabs or spaces?", is_anonymous: .Some(anonymous),
+        options: [.InputPollOption(aiogram.types.InputPollOption { text: "Tabs" }), .InputPollOption(aiogram.types.InputPollOption { text: "Spaces" })],
+    )?
+    match aiogram.types.peek(sent.poll) { .Some(poll) => poll.id.clone(), .None => "" }
+}
+
+test "an actor causes every kind of update, and the route log sees each" {
+    provide { Bench, App.Listener } {
+        for event_type in aiogram.event_types() {
+            if event_type == "error" { continue }
+            let b = aiogram.testing.Blueprint.new()
+            let ann = b.add_user("Ann")?
+            b.add_private_chat(ann)?
+            let channel = b.add_channel("News")?
+            let connection = b.add_business_connection(ann)
+            let env = aiogram.testing.build_environment(mut b)?
+            let delivery = cause(event_type, env, ann, channel, connection)?
+            assert delivery.update()?.event_type() == .Some(event_type.clone()) && delivery.is_handled()
+            // The recorder stands on every observer, so it knows the handler of each kind.
+            let route = env.handled_by(event_type)?
+            assert route.event_type == .Some(event_type.clone()) && route.router == .Some("dispatcher")
+        }
+    }
+}
+
+test "a query can be answered once, and only as what it is" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        let bot = s.env.bot()
+        let _ = offer(s.env, s.alice, "hi", "go")?
+        alice.click("go")?
+        let id = saw("callback_query", "id")
+        assert bot.answer_callback_query(callback_query_id: id.clone())?
+        let late = rejected(try bot.answer_callback_query(callback_query_id: id))
+        assert late == "QUERY_TOO_OLD"
+        assert rejected(try bot.answer_callback_query(callback_query_id: "never-issued")) == "QUERY_TOO_OLD"
+
+        // Being asked about a query as another kind uses it up, as in Python.
+        alice.inline_query("search")?
+        let inline = saw("inline_query", "id")
+        assert rejected(try bot.answer_callback_query(callback_query_id: inline.clone())) == "QUERY_TOO_OLD"
+        alice.inline_query("more")?
+        assert bot.answer_inline_query(inline_query_id: saw("inline_query", "id").replace("$inline, ", ""), results: [])?
+        assert rejected(try bot.answer_shipping_query(shipping_query_id: "never-issued", ok: true)) == "QUERY_TOO_OLD"
+        assert rejected(try bot.answer_pre_checkout_query(pre_checkout_query_id: "never-issued", ok: true)) == "QUERY_TOO_OLD"
+
+        // A new environment knows nothing of the queries of the one before.
+        alice.inline_query("search")?
+        let old = s.env.user(s.alice)
+        let other = stage()?
+        assert rejected(try other.env.bot().answer_inline_query(inline_query_id: "2", results: [])) == "QUERY_TOO_OLD"
+        assert old.user_id == other.alice
+    }
+}
+
+test "join requests are kept until the bot decides" {
+    provide { Bench, App.Listener } {
+        let b = aiogram.testing.Blueprint.new()
+        let outsider = b.add_user("Outsider")?
+        let club = b.add_supergroup("Club", bot_status: .Some("administrator"))?
+        let env = aiogram.testing.build_environment(mut b)?
+        let bot = env.bot()
+        assert rejected(try bot.approve_chat_join_request(chat_id: .Id(club), user_id: outsider)) == "JOIN_REQUEST_NOT_PENDING"
+        assert rejected(try bot.decline_chat_join_request(chat_id: .Id(club), user_id: outsider)) == "JOIN_REQUEST_NOT_PENDING"
+
+        env.user(outsider).in_(club).request_join()?
+        assert saw("chat_join_request", "from.id") == "$outsider"
+        assert env.chat(club)?.join_requests.contains(outsider) && env.member(club, outsider)?.status == "left"
+        bot.decline_chat_join_request(chat_id: .Id(club), user_id: outsider)?
+        assert !env.chat(club)?.join_requests.contains(outsider) && env.member(club, outsider)?.status == "left"
+
+        env.user(outsider).in_(club).request_join()?
+        bot.approve_chat_join_request(chat_id: .Id(club), user_id: outsider)?
+        assert !env.chat(club)?.join_requests.contains(outsider) && env.member(club, outsider)?.status == "member"
+    }
+}
+
+test "a post in a channel is the channel's" {
+    provide { Bench, App.Listener } {
+        let b = aiogram.testing.Blueprint.new()
+        let user = b.add_user("Author")?
+        let channel = b.add_channel("News")?
+        let env = aiogram.testing.build_environment(mut b)?
+        let author = env.user(user).in_(channel)
+        author.send("headline")?
+        assert saw("channel_post", "text") == "headline" && saw("message", "text") == ""
+        let stored = env.last_message(channel)?
+        assert stored.from_user is .None && stored.author_signature == .Some("Author")
+        assert match aiogram.types.peek(stored.sender_chat) { .Some(chat) => chat.id == channel, .None => false }
+        author.edit(stored, "corrected")?
+        assert saw("edited_channel_post", "text") == "corrected"
+    }
+}
+
+test "a payment reaches every handler, and each query is answered once" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        let bot = s.env.bot()
+        alice.shipping_query("order-1")?
+        bot.answer_shipping_query(shipping_query_id: saw("shipping_query", "id"), ok: true, shipping_options: .Some([]))?
+        alice.pre_checkout_query("order-1")?
+        let checkout = saw("pre_checkout_query", "id")
+        bot.answer_pre_checkout_query(pre_checkout_query_id: checkout.clone(), ok: true)?
+        alice.pay("order-1")?
+        assert saw("shipping_query", "invoice_payload") == "order-1"
+        assert saw("pre_checkout_query", "invoice_payload") == "order-1"
+        assert saw("message", "successful_payment.invoice_payload") == "order-1"
+        s.env.world() { w => assert w.pending_queries.is_empty() }
+        assert match aiogram.types.peek(s.env.last_message(s.alice)?.successful_payment) { .Some(paid) => paid.invoice_payload == "order-1", .None => false }
+
+        alice.pre_checkout_query("order-2")?
+        let second = saw("pre_checkout_query", "id").replace("$checkout, ", "")
+        bot.answer_pre_checkout_query(pre_checkout_query_id: second.clone(), ok: false, error_message: .Some("Out of stock"))?
+        assert rejected(try bot.answer_pre_checkout_query(pre_checkout_query_id: second, ok: true)) == "QUERY_TOO_OLD"
+    }
+}
+
+test "what the rarer updates carry" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        alice.chosen_inline_result("result-1", query: "search")?
+        assert saw("chosen_inline_result", "result_id") == "result-1" && saw("chosen_inline_result", "query") == "search"
+        alice.purchase_paid_media("media-1")?
+        assert saw("purchased_paid_media", "paid_media_payload") == "media-1"
+        alice.in_(s.team).boost()?
+        alice.in_(s.team).remove_boost()?
+        assert saw("chat_boost", "chat.id") == "${s.team}" && saw("removed_chat_boost", "chat.id") == "${s.team}"
+        alice.guest_message("let me in")?
+        assert saw("guest_message", "text") == "let me in" && s.env.last_text(s.alice)? == "let me in"
+        alice.manage_bot()?
+        assert saw("managed_bot", "user.id") == "${s.alice}" && saw("managed_bot", "bot.is_bot") == "true"
+        alice.update_subscription("sub-1")?
+        assert saw("subscription", "invoice_payload") == "sub-1"
+        alice.stop_message_generation(7, data: told("state", "stopped"))?
+        assert saw("stopped_message_generation", "draft_id") == "7" && saw("stopped_message_generation", "chat.id") == "${s.alice}"
+        assert alice.state()?.get_state()? == .Some("stopped")
+        assert wrong(try alice.in_(s.team).stop_message_generation()).contains("own private chat")
+        // The user is found for all of them.
+        for note in Notes.all() { assert note.user == .Some(s.alice) || note.handler == "removed_chat_boost" || note.handler == "chat_boost" }
+    }
+}
+
+test "the bot's own membership is another update than a user's" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let alice = s.env.user(s.alice).in_(s.team)
+        alice.add_bot()?
+        alice.remove_bot()?
+        let bot = s.env.bot().id()
+        assert s.env.member(s.team, bot)?.status == "left"
+        alice.join()?
+        assert saw("my_chat_member", "new_chat_member.status") == "member, left"
+        // Alice is an administrator, and joining doesn't change that.
+        assert saw("chat_member", "new_chat_member.status") == "administrator"
+
+        // Leaving changes the status, and the rights that came with it stay known.
+        s.env.world() { w =>
+            let c = try w.chat_at(s.team)
+            if c is .Ok(i) {
+                let m = w.member_at(i, bot)
+                w.chats[i].members[m].set_status("administrator")
+                w.chats[i].members[m].rights = .Some(aiogram.types.ChatAdministratorRights { can_promote_members: true, ..aiogram.testing.administrator_rights() })
+            }
+        }
+        s.env.bot().promote_chat_member(chat_id: .Id(s.team), user_id: s.alice, can_delete_messages: .Some(true))?
+        alice.leave()?
+        assert saw("chat_member", "old_chat_member.can_delete_messages").ends_with(", true")
+        assert saw("chat_member", "old_chat_member.can_manage_chat").ends_with(", false")
+        assert saw("chat_member", "new_chat_member.status").ends_with(", left")
+    }
+}
+
+test "fields of a message a test fills in" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        alice.send_with(.Some("menu")) { m => m.reply_markup = .Some(aiogram.types.Ref.new(inline("Go", "go"))) }?
+        assert match aiogram.types.peek(s.env.last_message(s.alice)?.reply_markup) { .Some(k) => k.inline_keyboard[0][0].callback_data == .Some("go"), .None => false }
+        alice.send("first")?
+        alice.edit(s.env.last_message(s.alice)?, "first, edited")?
+        let first = s.env.last_message(s.alice)?
+        alice.send("second")?
+        alice.edit_with(s.env.last_message(s.alice)?, .Some("second, edited")) { m =>
+            m.reply_to_message = .Some(aiogram.types.Ref.new(first.clone()))
+            m.reply_markup = .Some(aiogram.types.Ref.new(inline("Go", "on")))
+        }?
+        let second = s.env.last_message(s.alice)?
+        assert second.text == .Some("second, edited") && second.reply_markup is .Some(_)
+        assert match aiogram.types.peek(second.reply_to_message) { .Some(m) => m.text == .Some("first, edited"), .None => false }
+    }
+}

@@ -1,0 +1,211 @@
+/// Where the updates a test fed went, and which handler took them.
+///
+/// A dispatcher answers with a result and not with a route: an update a middleware swallowed, one a
+/// catch-all handler took and one that reached the handler under test look the same. Two middlewares,
+/// run by [[App.Recorded]], write down who ran.
+namespace aiogram.testing
+
+/// Where one fed update went, see [[BotTestEnvironment.last_route]].
+pub struct RouteRecord {
+    pub update_id: i64,
+    /// `message`, `callback_query`, ...; `.None` for a type this aiogram doesn't know.
+    pub event_type: Option<str> = .None,
+    /// Whether the dispatcher considers the update handled. A middleware that doesn't go on counts as
+    /// handling it, and `handler` says whether a handler ran. An update whose handler failed isn't
+    /// handled, whatever an error handler answered.
+    pub handled: bool = false,
+    /// The name the handler that took the update is registered by.
+    pub handler: Option<str> = .None,
+    /// Name of the router that handler is registered on.
+    pub router: Option<str> = .None,
+    /// The failure of a middleware, filter or handler, even if an error handler took it.
+    pub exception: Option<aiogram.Error> = .None,
+}
+/// A few lines saying where the update went, for a failure message.
+pub fn RouteRecord.describe(r: RouteRecord) -> str {
+    let out = "update id=${r.update_id} (${r.event_type ?? "unknown type"}) was ${if r.handled { "handled" } else { "NOT handled" }}"
+    if r.handler is .Some(name) { out.push("\n  handler: $name\n  router:  ${r.router ?? "None"}") }
+    if r.exception is .Some(e) { out.push("\n  raised:  ${aiogram.error_class(e)}: ${e.to_text()}") }
+    move out
+}
+priv fn described(records: [RouteRecord]) -> str { std.text.join([r.describe() for r in records], "\n") }
+
+/// The records of one trigger: one thing the test did, which may feed several updates.
+pub struct TriggerRecord {
+    /// In the order the updates were done with.
+    pub routes: Vec<RouteRecord> = [],
+    /// Whether the test said it meant this to go unhandled or to fail.
+    pub expected_unhandled: bool = false,
+}
+/// What [[BotTestEnvironment.assert_updates_handled]] flags: every record when none of them was
+/// handled, else only those that failed. A trigger is one thing, and a join whose service message
+/// nobody wants was still handled.
+pub fn TriggerRecord.unhandled(t: TriggerRecord) -> Vec<RouteRecord> {
+    let any = false
+    for r in t.routes { if r.handled { any = true } }
+    [r.clone() for r in t.routes if !any || r.exception is .Some(_)]
+}
+
+/// Every trigger of an environment's life, in the order they began.
+pub struct RouteLog {
+    pub triggers: Vec<TriggerRecord> = [],
+    /// The trigger that ended last.
+    priv last: Option<u64> = .None,
+    /// Updates on their way, by their number.
+    priv running: Map<u64, RouteRecord> = Map.new(),
+    priv started: u64 = 0,
+}
+/// Begins a trigger and returns its place.
+priv fn open_trigger(mut log: RouteLog) -> u64 {
+    log.triggers.push(TriggerRecord {})
+    log.triggers.len() - 1
+}
+priv fn close_trigger(mut log: RouteLog, trigger: u64) { log.last = .Some(trigger) }
+
+priv fn start_route(mut log: RouteLog, update: aiogram.types.Update) -> u64 {
+    log.started += 1
+    log.running.insert(log.started, RouteRecord { update_id: update.update_id, event_type: update.event_type() })
+    log.started
+}
+priv fn change_route(mut log: RouteLog, route: u64, change: (mut RouteRecord) -> ()) { let _ = log.running.modify(route) { mut r => change(mut r) } }
+/// Files the record of an update that is done. Without a trigger the update didn't come through
+/// [[BotTestEnvironment.feed]]; it is still one thing that happened.
+priv fn finish_route(mut log: RouteLog, route: u64, trigger: Option<u64>) {
+    let .Some(record) = log.running.shift_remove(route) else { return }
+    match trigger {
+        .Some(t) if t < log.triggers.len() => log.triggers[t].routes.push(move record),
+        _ => {
+            let own = open_trigger(mut log)
+            log.triggers[own].routes.push(move record)
+            close_trigger(mut log, own)
+        },
+    }
+}
+
+/// The record that answers "where did that go": the newest one that failed, else the newest handled
+/// one, else the newest.
+priv fn telling_route(records: [RouteRecord]) -> Option<RouteRecord> {
+    let found: Option<u64> = .None
+    for i in 0..records.len() { if records[i].exception is .Some(_) { found = .Some(i) } }
+    if found is .None { for i in 0..records.len() { if records[i].handled { found = .Some(i) } } }
+    if records.is_empty() { .None } else { .Some(records[found ?? (records.len() - 1)].clone()) }
+}
+
+// -- the middlewares
+
+/// Outer middleware of the dispatcher that opens a record and closes it.
+priv const ROUTE_MIDDLEWARE: str = "aiogram.testing.route"
+/// Inner middleware of every event type that names the handler that won.
+priv const HANDLER_MIDDLEWARE: str = "aiogram.testing.handler"
+/// What `ctx.data` holds on the way between them: the number of the trigger, then that of the record.
+priv const ROUTE_KEY: str = "aiogram_testing_route"
+
+/// Registers the two middlewares. They come after those the program registered itself.
+priv fn record_routes(mut dp: aiogram.Dispatcher) {
+    dp.update.outer_middleware(ROUTE_MIDDLEWARE)
+    // Not `error`: an error handler isn't where the update went, it ran after the update failed to get
+    // anywhere.
+    dp.router.message.middleware(HANDLER_MIDDLEWARE)
+    dp.router.edited_message.middleware(HANDLER_MIDDLEWARE)
+    dp.router.channel_post.middleware(HANDLER_MIDDLEWARE)
+    dp.router.edited_channel_post.middleware(HANDLER_MIDDLEWARE)
+    dp.router.inline_query.middleware(HANDLER_MIDDLEWARE)
+    dp.router.chosen_inline_result.middleware(HANDLER_MIDDLEWARE)
+    dp.router.callback_query.middleware(HANDLER_MIDDLEWARE)
+    dp.router.shipping_query.middleware(HANDLER_MIDDLEWARE)
+    dp.router.pre_checkout_query.middleware(HANDLER_MIDDLEWARE)
+    dp.router.poll.middleware(HANDLER_MIDDLEWARE)
+    dp.router.poll_answer.middleware(HANDLER_MIDDLEWARE)
+    dp.router.my_chat_member.middleware(HANDLER_MIDDLEWARE)
+    dp.router.chat_member.middleware(HANDLER_MIDDLEWARE)
+    dp.router.chat_join_request.middleware(HANDLER_MIDDLEWARE)
+    dp.router.message_reaction.middleware(HANDLER_MIDDLEWARE)
+    dp.router.message_reaction_count.middleware(HANDLER_MIDDLEWARE)
+    dp.router.chat_boost.middleware(HANDLER_MIDDLEWARE)
+    dp.router.removed_chat_boost.middleware(HANDLER_MIDDLEWARE)
+    dp.router.deleted_business_messages.middleware(HANDLER_MIDDLEWARE)
+    dp.router.business_connection.middleware(HANDLER_MIDDLEWARE)
+    dp.router.edited_business_message.middleware(HANDLER_MIDDLEWARE)
+    dp.router.business_message.middleware(HANDLER_MIDDLEWARE)
+    dp.router.purchased_paid_media.middleware(HANDLER_MIDDLEWARE)
+    dp.router.guest_message.middleware(HANDLER_MIDDLEWARE)
+    dp.router.managed_bot.middleware(HANDLER_MIDDLEWARE)
+    dp.router.subscription.middleware(HANDLER_MIDDLEWARE)
+    dp.router.stopped_message_generation.middleware(HANDLER_MIDDLEWARE)
+    dp.router.widget_query.middleware(HANDLER_MIDDLEWARE)
+    dp.router.shared_widget_query.middleware(HANDLER_MIDDLEWARE)
+}
+
+/// The number [[ROUTE_KEY]] holds, taken out so that nothing of the program sees it.
+priv fn take_number(mut ctx: aiogram.Context) -> Option<u64> {
+    match ctx.data.shift_remove(ROUTE_KEY) { .Some(v) => match v.as_i64() { .Some(n) if n >= 0 => .Some(n.to_u64()), _ => .None }, .None => .None }
+}
+
+/// The program's [[aiogram.App]] with the toolkit's two middlewares beside its own.
+pub layer App.Recorded: aiogram.App needs { aiogram.App, Env } {
+    fn around(name: str, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome fails { aiogram.Error } {
+        let outcome: aiogram.Outcome = match name {
+            x if x == ROUTE_MIDDLEWARE => record_route(mut ctx, next),
+            x if x == HANDLER_MIDDLEWARE => record_handler(mut ctx, next),
+            _ => aiogram.App.around(name, mut ctx, next)?,
+        }
+        move outcome
+    }
+    ..
+}
+/// Stands inside the built-in middlewares, the one that calls error handlers above all, so it sees a
+/// failure before an error handler takes it.
+priv fn record_route(mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome needs { Env } {
+    let trigger = take_number(mut ctx)
+    let route: u64 = 0
+    Env.with { e => route = start_route(mut e.routes, ctx.update) }
+    ctx.data.insert(ROUTE_KEY.clone(), std.json.Value.from_i64(route.to_i64()))
+    let outcome = next(mut ctx)
+    let _ = ctx.data.shift_remove(ROUTE_KEY)
+    let problem = raised_by(outcome)
+    let handled = problem is .None && outcome.is_handled()
+    Env.with { e =>
+        change_route(mut e.routes, route) { r =>
+            r.handled = handled
+            if r.exception is .None { r.exception = problem.clone() }
+        }
+        finish_route(mut e.routes, route, trigger)
+    }
+    move outcome
+}
+/// Stands innermost among the root router's inner middlewares. Those run only once the filters have
+/// passed, so the handler it meets is the one that takes the update.
+priv fn record_handler(mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome needs { Env } {
+    let found = take_number(mut ctx)
+    let route = found ?? 0
+    let handler: Option<str> = match ctx.handler { .Some(h) => .Some(h.name.clone()), .None => .None }
+    Env.with { e => change_route(mut e.routes, route) { r =>
+        r.handler = handler.clone()
+        r.router = .Some(ctx.router.clone())
+    } }
+    let outcome = next(mut ctx)
+    if found is .Some(_) { ctx.data.insert(ROUTE_KEY.clone(), std.json.Value.from_i64(route.to_i64())) }
+    // Skipping is control flow and no failure: a handler that skips didn't take the update.
+    let skipped = is_skip(outcome)
+    let problem = if skipped { Option<aiogram.Error>.None } else { raised_by(outcome) }
+    Env.with { e => change_route(mut e.routes, route) { r =>
+        if skipped {
+            r.handler = .None
+            r.router = .None
+        }
+        if problem is .Some(_) { r.exception = problem.clone() }
+    } }
+    move outcome
+}
+priv fn is_skip(o: aiogram.Outcome) -> bool {
+    match o { .Skip => true, .Failed(e) => e is .Raised { class, .. } && class == "SkipHandler", _ => false }
+}
+/// The exception an outcome is in Python.
+priv fn raised_by(o: aiogram.Outcome) -> Option<aiogram.Error> {
+    match o {
+        .Failed(e) => .Some(e.clone()),
+        .Skip => .Some(raised("SkipHandler", "", ["Exception"])),
+        .Cancel => .Some(raised("CancelHandler", "", ["Exception"])),
+        _ => .None,
+    }
+}

@@ -1,0 +1,326 @@
+/// Tests of a bot without the network: a fake Telegram that remembers what is in it.
+///
+/// Chats, members, messages, topics, polls and keyboards are kept, every call of the bot changes them as
+/// the Bot API would, and the people of a test act on them: they write, press the buttons the bot sent,
+/// join, vote and pay. The program under test is the one you run, its [[aiogram.App]] layer as it is.
+/// Everything happens in memory.
+///
+/// ```blood
+/// /// A bot as its author writes it: nothing here knows that it is tested.
+/// layer App.Counter: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage, std.sys.Clock } {
+///     fn routes(mut dp: aiogram.Router) {
+///         dp.message.register("start", [aiogram.filters.command_start()])
+///         dp.callback_query.register("more")
+///     }
+///     fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+///         match name {
+///             "start" => {
+///                 let hello = ctx.message()?.answer("Hello!")
+///                 hello.reply_markup = .Some(aiogram.types.Ref.new(.InlineKeyboardMarkup(aiogram.types.InlineKeyboardMarkup {
+///                     inline_keyboard: [[aiogram.types.InlineKeyboardButton { text: "More", callback_data: .Some("more") }]],
+///                 })))
+///                 let _ = hello.emit(ctx.bot)?
+///             },
+///             _ => {
+///                 let count = (ctx.fsm()?.get_value<i64>("count")? ?? 0) + 1
+///                 ctx.fsm()?.put("count", count)?
+///                 let answer = ctx.callback_query()?.answer()
+///                 answer.text = .Some("$count")
+///                 answer.emit(ctx.bot)?
+///             },
+///         }
+///         .Done
+///     }
+/// }
+///
+/// test "a bot greets, and counts the presses" {
+///     provide { std.sys.Clock.Test, aiogram.testing.FakeTelegram, App.Counter } {
+///         let blueprint = aiogram.testing.Blueprint.new()
+///         let alice = blueprint.add_user("Alice")?
+///         let env = aiogram.testing.build_environment(mut blueprint)?
+///
+///         env.user(alice).send("/start")?
+///         assert env.last_text(alice)? == "Hello!"
+///
+///         env.user(alice).click("more")?
+///         env.user(alice).click("more")?
+///         assert env.calls().last<aiogram.methods.AnswerCallbackQuery>()?.text == .Some("2")
+///         assert env.state(alice)?.get_value<i64>("count")? == .Some(2)
+///         env.assert_handled_by("more")?
+///     }
+/// }
+/// ```
+///
+/// # The layers
+///
+/// Give a test a clock, [[FakeTelegram]] and your `App`. A program whose handlers sleep or that runs tasks
+/// of its own goes into simulated time with `provide { aiogram.testing.FakeTelegram.Simulated, App.MyBot }`.
+/// What else your program needs you provide as in `main`, or with layers made for tests.
+/// A function that helps your tests writes `needs { aiogram.testing.FakeTelegram, std.sys.Clock }`.
+///
+/// # The world
+///
+/// A [[Blueprint]] declares who and what there is: users, chats with their members and ranks, topics,
+/// polls, business connections, gifts. [[build_environment]] makes an environment of it, a new one for
+/// each test, and has the settings: rights that aren't checked, flood limits, where the clock starts.
+/// `env.add_user(..)?`, `env.add_supergroup(..)?` and so on add to a running world.
+///
+/// The methods name users and chats by their ids. What they return, `env.chat(id)?`, `env.member(chat, user)?`,
+/// `env.topic(chat, thread)?` or `env.last_message(chat)?`, is a copy: read it again after something
+/// happened. `env.world { w => .. }` reaches everything, for a look and for a change the bot isn't told of.
+///
+/// # Acting
+///
+/// `env.user(alice)` acts in the private chat with the bot, and `env.user(alice).in_(team, topic: ..)`
+/// somewhere else, see [[UserActor]]. Each method changes the world, makes the update and runs it through
+/// the dispatcher, filters, middlewares and states included; `send`, `click`, `join`, `vote`, `pay` and
+/// `react` are some of them. It returns a [[Delivery]]. `deliver: false` leaves the bot in the dark, and
+/// `data:` gives handlers what a middleware of yours would. `env.feed(update)?` takes an update you made.
+///
+/// An action that couldn't happen, a button nobody sent or a topic nobody may close, is a mistake of the
+/// test. It fails with an `aiogram.Error.Raised` whose text says what there is instead. `blood test` shows
+/// only the type of an error that leaves a test, so the text is written to stderr as well.
+///
+/// # What Telegram answers
+///
+/// The bot's calls are checked as Telegram checks them, its rights in the chat above all, and refused with
+/// the same errors; [[rejections.rejection_of]] names the refusal without its text. `env.calls()` has every call.
+/// To answer one yourself, declare it: `env.declare(on<SendMessage>().field("chat_id", alice)?.raises(.Forbidden))`, see [[on]].
+/// `env.while_blocked(alice) { .. }?` makes a user who blocked the bot. What isn't modeled answers with
+/// made-up values of the right type.
+///
+/// # Why a handler didn't run
+///
+/// `env.last_route()` tells which handler of which router took the last action, or what it failed with, and
+/// `env.assert_handled_by("start")?` asserts it. `env.assert_updates_handled()?` at the end of a test
+/// finds everything that went by unnoticed, see [[BotTestEnvironment.assert_unhandled]].
+///
+/// # Time and tasks
+///
+/// The world's clock stands still. `env.advance_time(std.time.seconds(60))?` moves it, and on the way closes
+/// polls and ends bans. The program's own clock is the one you provided. For what the program does by
+/// itself there is `env.wait_for_message(.Chat(team), "the dawn") { m => .. }?` and [[BotTestEnvironment.wait_for]],
+/// and [[BackgroundTasks]] for the tasks a test forks.
+///
+/// States are read and arranged with `env.state(alice)?`, by the same key the dispatcher uses.
+namespace aiogram.testing
+
+/// A test's hold on its fake Telegram and on the program under test, from [[build_environment]].
+///
+/// It is a plain value: the world is in [[Env]] and the dispatcher in [[UnderTest]], which
+/// [[FakeTelegram]] provides, so handles and actors can be copied and used from several tasks.
+/// Everything a test does wrong, such as pressing a button that isn't there, is an
+/// `aiogram.Error.Raised` named as Python's exception, `WorldLookupError` most of all.
+pub struct BotTestEnvironment {
+    /// The bot without the answer of `getMe`, which the world gives when it is used.
+    priv base: aiogram.Bot,
+    /// How the dispatcher under test keeps states.
+    pub fsm: aiogram.FsmConfig,
+    /// The trigger this handle belongs to, see [[BotTestEnvironment.trigger]].
+    priv scope: Option<u64> = .None,
+}
+
+/// Every layer a test needs beside its clock and its own [[aiogram.App]]:
+/// `provide { std.sys.Clock.Test, aiogram.testing.FakeTelegram, App.MyBot } { .. }`.
+///
+/// Python's environment always keeps states in memory, and so does this; the events aren't isolated
+/// and nothing is logged. To bring your own storage, isolation or log, list the layers yourself:
+/// `provide { .., std.sys.SystemStdio, FakeTelegram.Parts, MyStorage, MyIsolation, MyLog, App.MyBot }`.
+pub layer FakeTelegram = { std.sys.SystemStdio, FakeTelegram.Parts, FakeTelegram.Plain }
+/// [[FakeTelegram]] for a program with tasks of its own, in simulated time: a timer of an hour ends at
+/// once, and every run takes the same steps in the same order. It brings the clock and the tasks:
+/// `provide { aiogram.testing.FakeTelegram.Simulated, App.MyBot } { .. }`.
+///
+/// A simulated test has no stderr, so what the toolkit would explain there is lost; the error itself
+/// has the same text.
+pub layer FakeTelegram.Simulated = {
+    std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Stdio.Null, FakeTelegram.Parts, FakeTelegram.Plain,
+}
+/// What of [[FakeTelegram]] is the toolkit's own. It explains on `std.sys.Stdio` what a test did wrong.
+pub layer FakeTelegram.Parts = { Env.Fresh, Conditions.None, Session.Fake, Clock.OfWorld, App.Recorded, UnderTest.Real }
+priv layer FakeTelegram.Plain = { aiogram.fsm.Storage.Memory, Storage.OfEnvironment, aiogram.fsm.EventIsolation.Disabled, std.Log.Null }
+/// Gives each environment states of its own.
+priv layer Storage.OfEnvironment: aiogram.fsm.Storage needs { aiogram.fsm.Storage, Env } {
+    fn set_state(key: aiogram.fsm.StorageKey, state: Option<str>) fails { aiogram.Error } { aiogram.fsm.Storage.set_state(own_key(key), state)? }
+    fn get_state(key: aiogram.fsm.StorageKey) -> Option<str> fails { aiogram.Error } { aiogram.fsm.Storage.get_state(own_key(key))? }
+    fn set_data(key: aiogram.fsm.StorageKey, data: Map<str, std.json.Value>) fails { aiogram.Error } { aiogram.fsm.Storage.set_data(own_key(key), data)? }
+    fn get_data(key: aiogram.fsm.StorageKey) -> Map<str, std.json.Value> fails { aiogram.Error } { aiogram.fsm.Storage.get_data(own_key(key))? }
+    fn get_value(key: aiogram.fsm.StorageKey, name: str) -> Option<std.json.Value> fails { aiogram.Error } { aiogram.fsm.Storage.get_value(own_key(key), name)? }
+    fn update_data(key: aiogram.fsm.StorageKey, data: Map<str, std.json.Value>) -> Map<str, std.json.Value> fails { aiogram.Error } { aiogram.fsm.Storage.update_data(own_key(key), data)? }
+    fn close() { aiogram.fsm.Storage.close() }
+}
+priv fn own_key(key: aiogram.fsm.StorageKey) -> aiogram.fsm.StorageKey needs { Env } {
+    let number: i64 = 0
+    Env.with { e => number = e.number }
+    aiogram.fsm.StorageKey { destiny: "${key.destiny}#$number", ..key.clone() }
+}
+
+/// How a test environment starts.
+pub struct BuildOptions {
+    /// The dispatcher under test; by default a plain `aiogram.Dispatcher.new()`, which asks the provided
+    /// [[aiogram.App]] for its routes.
+    pub dispatcher: Option<aiogram.Dispatcher> = .None,
+    /// How many seconds every wait runs unless it says otherwise.
+    pub default_wait_timeout: f64 = DEFAULT_WAIT_TIMEOUT,
+    /// Where the world's clock starts: by default at the real time, to the second. [[BASE_TIME]] gives
+    /// dates that are the same on every run.
+    pub clock_start: Option<std.time.Timestamp> = .None,
+    pub enforce_bot_rights: bool = true,
+    pub rate_limits: Option<RateLimits> = .None,
+    pub deliver_service_messages_from_bots: bool = true,
+    pub perturb_rejection_descriptions: bool = false,
+}
+
+/// Starts one isolated fake Telegram made from `blueprint` and puts the program under test into it.
+///
+/// It replaces what [[FakeTelegram]] held before, so nothing is left of an earlier environment, states
+/// included; only a storage of your own keeps what it has. The blueprint learns the ids of its topics
+/// and polls. See [[EnvironmentOptions]] for the last four
+/// options.
+pub fn build_environment(mut blueprint: Blueprint, move options: BuildOptions = BuildOptions {}) -> BotTestEnvironment
+    needs { Env, UnderTest, aiogram.App, std.sys.Clock } fails { aiogram.Error }
+{
+    let start = options.clock_start ?? wall_clock()
+    let world = blueprint.build_at(start) catch {
+        WorldLookupError { message } => fail setup_gap(message),
+        ApiRejection { description, .. } => fail raised("ApiRejection", description, ["Exception"]),
+    }
+    world.default_wait_timeout = options.default_wait_timeout
+    let fresh = Environment.new(move world, EnvironmentOptions {
+        enforce_bot_rights: options.enforce_bot_rights, rate_limits: options.rate_limits,
+        deliver_service_messages_from_bots: options.deliver_service_messages_from_bots,
+        perturb_rejection_descriptions: options.perturb_rejection_descriptions,
+    })
+    Env.with { e =>
+        let number = e.number + 1
+        e = fresh.clone()
+        e.number = number
+    }
+    let base = aiogram.Bot.new(blueprint.token, aiogram.BotOptions { default: blueprint.default.clone() })?
+    let dispatcher = match move options.dispatcher { .Some(given) => given, .None => aiogram.Dispatcher.new() }
+    record_routes(mut dispatcher)
+    let fsm = dispatcher.fsm.clone()
+    UnderTest.install(move dispatcher)
+    BotTestEnvironment { base: move base, fsm: move fsm }
+}
+
+// -- working on the shared environment
+
+priv fn setup_gap(message: str) -> aiogram.Error { raised("WorldLookupError", message, ["LookupError", "Exception"]) }
+/// A lookup in the world whose failure is the test's.
+priv fn found<T>(move r: Result<T, WorldLookupError>) -> T fails { aiogram.Error } {
+    match move r { .Ok(x) => x, .Err(e) => fail setup_gap(e.message) }
+}
+/// Something Telegram would refuse, done by the test itself.
+priv fn allowed<T>(move r: Result<T, ApiRejection>) -> T fails { aiogram.Error } {
+    match move r { .Ok(x) => x, .Err(e) => fail raised("ApiRejection", e.description, ["Exception"]) }
+}
+priv fn explained(problem: aiogram.Error) -> aiogram.Error needs { Env } {
+    Env.explain("${aiogram.error_class(problem)}: ${problem.to_text()}")
+    problem.clone()
+}
+/// What was made while the environment was locked. A closure can't hand out what it made itself:
+/// `Env.with { e => made = .Some(try work(mut e)) }` and then `ready(move made)?`.
+priv fn ready<R>(move made: Option<Result<R, aiogram.Error>>) -> R needs { Env } fails { aiogram.Error } {
+    match move made { .Some(.Ok(r)) => r, .Some(.Err(e)) => fail explained(e), .None => fail .Misuse { message: "the test environment gave no answer" } }
+}
+
+/// Lets `act` change the world and make the update that tells the bot about it.
+priv fn updating(act: (mut Environment) -> Result<aiogram.types.Update, aiogram.Error> from {}) -> aiogram.types.Update needs { Env } fails { aiogram.Error } {
+    let update = aiogram.types.Update { update_id: 0 }
+    let problem: Option<aiogram.Error> = .None
+    Env.with { e => problem = keep(mut update, act(mut e)) }
+    if move problem is .Some(x) { fail explained(x) }
+    move update
+}
+priv fn keep(mut update: aiogram.types.Update, move made: Result<aiogram.types.Update, aiogram.Error>) -> Option<aiogram.Error> {
+    match move made {
+        .Ok(u) => {
+            update = u
+            .None
+        },
+        .Err(x) => .Some(x),
+    }
+}
+
+/// Lets a test look at the world or change it behind the bot's back:
+/// `env.world { w => w.bot_group_privacy = false }`. The world is locked meanwhile, so the bot can't be
+/// called from inside.
+pub fn BotTestEnvironment.world(_env: BotTestEnvironment, act: (mut World) -> ()) needs { Env } { Env.with { e => act(mut e.world) } }
+
+/// The bot under test, for calls of the test's own. `getMe` is answered already, as the world stands.
+pub fn BotTestEnvironment.bot(env: BotTestEnvironment) -> aiogram.Bot needs { Env } {
+    let me: Option<aiogram.types.BotFullInfo> = .None
+    Env.with { e => me = .Some(e.world.bot_me()) }
+    match move me { .Some(known) => env.base.clone().with_me(known), .None => env.base.clone() }
+}
+/// What the bot called so far: `env.calls().last<aiogram.methods.SendMessage>()?`.
+pub fn BotTestEnvironment.calls(_env: BotTestEnvironment) -> CallLog needs { Env } {
+    let log = CallLog.new()
+    Env.with { e => log = e.calls.clone() }
+    move log
+}
+
+// -- what the world holds
+
+/// A copy of a chat as it is now: read it again after something happened. The id of a user is their
+/// private chat with the bot, which this opens if need be.
+pub fn BotTestEnvironment.chat(_env: BotTestEnvironment, chat_id: i64) -> ChatState needs { Env } fails { aiogram.Error } {
+    let made: Option<Result<ChatState, aiogram.Error>> = .None
+    Env.with { e => made = .Some(try chat_copy(mut e, chat_id)) }
+    ready(move made)?
+}
+priv fn chat_copy(mut e: Environment, chat_id: i64) -> ChatState fails { aiogram.Error } { e.world.chats[open_chat(mut e, chat_id)?].clone() }
+/// The place of a chat; a user's private chat is opened.
+priv fn open_chat(mut e: Environment, chat_id: i64) -> u64 fails { aiogram.Error } {
+    if e.world.find_chat(chat_id) is .None && e.world.find_user_at(chat_id) is .Some(_) { return found(try e.world.ensure_private_chat(chat_id))? }
+    found(try e.world.chat_at(chat_id))?
+}
+/// A copy of a topic, `.None` being the General one. Its messages are
+/// `chat.messages_in(.Topic(message_thread_id))`.
+pub fn BotTestEnvironment.topic(_env: BotTestEnvironment, chat_id: i64, message_thread_id: Option<i64>) -> TopicState needs { Env } fails { aiogram.Error } {
+    let made: Option<Result<TopicState, aiogram.Error>> = .None
+    Env.with { e => made = .Some(try topic_copy(mut e, chat_id, message_thread_id)) }
+    ready(move made)?
+}
+priv fn topic_copy(mut e: Environment, chat_id: i64, thread: Option<i64>) -> TopicState fails { aiogram.Error } {
+    let c = open_chat(mut e, chat_id)?
+    e.world.chats[c].topics[found(try e.world.chats[c].topic_at(thread))?].clone()
+}
+pub fn BotTestEnvironment.business_connection(_env: BotTestEnvironment, connection_id: str) -> BusinessConnectionState needs { Env } fails { aiogram.Error } {
+    let made: Option<Result<BusinessConnectionState, aiogram.Error>> = .None
+    Env.with { e => made = .Some(try connection_copy(e, connection_id)) }
+    ready(move made)?
+}
+priv fn connection_copy(e: Environment, id: str) -> BusinessConnectionState fails { aiogram.Error } { e.world.business_connections[found(try e.world.business_connection_at(id))?].clone() }
+pub fn BotTestEnvironment.community(_env: BotTestEnvironment, community_id: i64) -> CommunityState needs { Env } fails { aiogram.Error } {
+    let made: Option<Result<CommunityState, aiogram.Error>> = .None
+    Env.with { e => made = .Some(try community_copy(e, community_id)) }
+    ready(move made)?
+}
+priv fn community_copy(e: Environment, id: i64) -> CommunityState fails { aiogram.Error } { e.world.communities[found(try e.world.community_at(id))?].clone() }
+/// A copy of someone's membership in a chat: `env.member(team, bob)?.status == "restricted"`. Whoever
+/// was never in the chat has the status `left`.
+pub fn BotTestEnvironment.member(_env: BotTestEnvironment, chat_id: i64, user_id: i64) -> MemberState needs { Env } fails { aiogram.Error } {
+    let made: Option<Result<MemberState, aiogram.Error>> = .None
+    Env.with { e => made = .Some(try member_copy(mut e, chat_id, user_id)) }
+    ready(move made)?
+}
+priv fn member_copy(mut e: Environment, chat_id: i64, user_id: i64) -> MemberState fails { aiogram.Error } {
+    let c = open_chat(mut e, chat_id)?
+    if user_id != e.world.bot_user.id && e.world.find_user_at(user_id) is .None { fail setup_gap("User $user_id is not declared in the blueprint") }
+    let m = e.world.member_at(c, user_id)
+    e.world.chats[c].members[m].clone()
+}
+/// The newest message of a chat, a private one being named by its user's id.
+pub fn BotTestEnvironment.last_message(env: BotTestEnvironment, chat_id: i64) -> aiogram.types.Message needs { Env } fails { aiogram.Error } {
+    let chat = env.chat(chat_id)?
+    if chat.messages.is_empty() { fail explained(setup_gap("Chat $chat_id holds no messages")) }
+    chat.messages[chat.messages.len() - 1].clone()
+}
+/// The text of the newest message of a chat, or its caption: `assert env.last_text(alice)? == "Hello!"`.
+/// It is empty for a message without words.
+pub fn BotTestEnvironment.last_text(env: BotTestEnvironment, chat_id: i64) -> str needs { Env } fails { aiogram.Error } {
+    let message = env.last_message(chat_id)?
+    message.text ?? message.caption ?? ""
+}

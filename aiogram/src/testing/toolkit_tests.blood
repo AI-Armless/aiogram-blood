@@ -1,0 +1,59 @@
+/// The toolkit as a bot's own tests use it.
+namespace aiogram.testing.toolkit_tests
+
+// This is the example of the guide in `toolkit.blood`, word for word.
+
+/// A bot as its author writes it: nothing here knows that it is tested.
+layer App.Counter: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) {
+        dp.message.register("start", [aiogram.filters.command_start()])
+        dp.callback_query.register("more")
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        match name {
+            "start" => {
+                let hello = ctx.message()?.answer("Hello!")
+                hello.reply_markup = .Some(aiogram.types.Ref.new(.InlineKeyboardMarkup(aiogram.types.InlineKeyboardMarkup {
+                    inline_keyboard: [[aiogram.types.InlineKeyboardButton { text: "More", callback_data: .Some("more") }]],
+                })))
+                let _ = hello.emit(ctx.bot)?
+            },
+            _ => {
+                let count = (ctx.fsm()?.get_value<i64>("count")? ?? 0) + 1
+                ctx.fsm()?.put("count", count)?
+                let answer = ctx.callback_query()?.answer()
+                answer.text = .Some("$count")
+                answer.emit(ctx.bot)?
+            },
+        }
+        .Done
+    }
+}
+
+test "a bot greets, and counts the presses" {
+    provide { std.sys.Clock.Test, aiogram.testing.FakeTelegram, App.Counter } {
+        let blueprint = aiogram.testing.Blueprint.new()
+        let alice = blueprint.add_user("Alice")?
+        let env = aiogram.testing.build_environment(mut blueprint)?
+
+        env.user(alice).send("/start")?
+        assert env.last_text(alice)? == "Hello!"
+
+        env.user(alice).click("more")?
+        env.user(alice).click("more")?
+        assert env.calls().last<aiogram.methods.AnswerCallbackQuery>()?.text == .Some("2")
+        assert env.state(alice)?.get_value<i64>("count")? == .Some(2)
+        env.assert_handled_by("more")?
+    }
+}
+
+test "what an actor's method returns" {
+    provide { std.sys.Clock.Test, aiogram.testing.FakeTelegram, App.Counter } {
+        let blueprint = aiogram.testing.Blueprint.new()
+        let alice = blueprint.add_user("Alice")?
+        let env = aiogram.testing.build_environment(mut blueprint)?
+        let d = env.user(alice).send("nothing")?
+        assert !d.is_handled() && d.update()?.update_id == 1 && d.withheld is .None
+        assert wrong(try env.user(alice).click("nope")) == "WorldLookupError: No message in chat 1000 carries a button with callback_data='nope'"
+    }
+}

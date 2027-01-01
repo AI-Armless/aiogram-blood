@@ -1,0 +1,180 @@
+/// What an actor or a test does, by name.
+namespace diff_modeling.actors
+
+@derive(std.Json)
+struct Answer { handled: bool = false, value: std.json.Value = .Null, withheld: Option<str> = .None }
+
+priv fn outcome(o: aiogram.Outcome) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(Answer { handled: o.is_handled(), value: match o { .Value(v) => v.clone(), _ => .Null } })) ?? .Null
+}
+priv fn delivered(d: aiogram.testing.Delivery) -> std.json.Value {
+    match d.outcome { .Some(o) => outcome(o), .None => value(Answer { withheld: d.withheld.clone() }) }
+}
+/// What reaches the handlers as `ctx.data`.
+priv fn data_of(a: Act) -> Map<str, std.json.Value> {
+    let data: Map<str, std.json.Value> = Map.new()
+    data.insert("script", std.json.Value.parse(std.json.encode(a.script)) ?? .Null)
+    if a.lost { data.insert("lost", .Bool(true)) }
+    move data
+}
+/// `x` with the fields of a JSON object over its own; `null` clears one.
+priv fn overlay<T: std.Json>(x: T, fields: std.json.Value) -> Option<T> {
+    let own = std.json.Value.parse(std.json.encode(x)) ?? .Null
+    let o = std.json.object()
+    if own is .Object { keys, values } { for i in 0..keys.len() { if fields.get_view(keys[i]) is .None { o.push(keys[i], values[i]) } } }
+    if fields is .Object { keys, values } { for i in 0..keys.len() { o.push(keys[i], values[i]) } }
+    try std.json.decode<T>(std.json.encode(std.json.ObjectBuilder.finish(move o)))
+}
+priv fn fill<T: std.Json + std.Clone + std.Storable>(mut x: T, a: Act) {
+    if a.args.get_view("fields") is .Some(fields) { if overlay(x, fields.to_owned()) is .Some(y) { x = y.clone() } }
+}
+priv fn message_arg(a: Act) -> aiogram.types.Message fails { aiogram.Error } { arg<aiogram.types.Message>(a, "message") ?? fail .Misuse { message: "no message" } }
+
+/// Lets an actor act. Arguments have the names they have in Python.
+priv fn act(who: aiogram.testing.UserActor, a: Act) -> std.json.Value needs { aiogram.testing.FakeTelegram, std.sys.Clock } fails { aiogram.Error } {
+    let o = aiogram.testing.TriggerOptions { deliver: a.deliver, data: data_of(a) }
+    let text = arg<str>(a, "text")
+    let payload = text_arg(a, "payload", "payload")
+    let subject = arg<i64>(a, "subject")
+    let topic = arg<i64>(a, "topic")
+    let id = arg<i64>(a, "id") ?? 0
+    let named = text_arg(a, "name")
+    let d = match a.name {
+        "send" => {
+            let reply: Option<aiogram.testing.MessageRef> = .None
+            if arg<i64>(a, "reply_id") is .Some(n) { reply = .Some(.Id(n)) }
+            if arg<aiogram.types.Message>(a, "reply_message") is .Some(m) { reply = .Some(.Message(m.clone())) }
+            who.send_with(text, reply_to: move reply, ephemeral: arg<bool>(a, "ephemeral") ?? false, ephemeral_message_id: arg<i64>(a, "ephemeral_message_id"), deliver: a.deliver, data: o.data.clone()) { m => fill(mut m, a) }?
+        },
+        "reply" => who.reply(message_arg(a)?, text ?? "", deliver: a.deliver, data: o.data.clone())?,
+        "edit" => who.edit_with(message_arg(a)?, text, o) { m => fill(mut m, a) }?,
+        "guest_message" => who.guest_message_with(text, o) { m => fill(mut m, a) }?,
+        "click" => match arg<aiogram.types.InlineKeyboardButton>(a, "button") {
+            .Some(button) => who.click_button(.Inline(button.clone()), message: arg<aiogram.types.Message>(a, "message"), deliver: a.deliver, data: o.data.clone())?,
+            .None => who.click(text_arg(a, "data"), message: arg<aiogram.types.Message>(a, "message"), deliver: a.deliver, data: o.data.clone())?,
+        },
+        "follow_deep_link" => {
+            let button: Option<aiogram.testing.Button> = match arg<aiogram.types.InlineKeyboardButton>(a, "button") { .Some(b) => .Some(.Inline(b.clone())), .None => .None }
+            who.follow_deep_link(url: arg<str>(a, "url"), button: move button, message: arg<aiogram.types.Message>(a, "message"), validate_payload: arg<bool>(a, "validate") ?? true, deliver: a.deliver, data: o.data.clone())?
+        },
+        "inline_query" => who.inline_query_with(text ?? "", offset: text_arg(a, "offset"), deliver: a.deliver, data: o.data.clone()) { q => fill(mut q, a) }?,
+        "chosen_inline_result" => who.chosen_inline_result(named, query: text ?? "", deliver: o.deliver, data: o.data.clone())?,
+        "join" => who.join(service_message: arg<bool>(a, "service") ?? true, deliver: a.deliver, data: o.data.clone())?,
+        "leave" => who.leave(o)?,
+        "add_bot" => who.add_bot(service_message: arg<bool>(a, "service") ?? true, deliver: a.deliver, data: o.data.clone())?,
+        "remove_bot" => who.remove_bot(o)?,
+        "promote" => who.promote(arg<Vec<str>>(a, "rights") ?? [], subject: subject, deliver: a.deliver, data: o.data.clone())?,
+        "demote" => who.demote(subject: subject, deliver: a.deliver, data: o.data.clone())?,
+        "enable_business_connection" => who.enable_business_connection(o)?,
+        "disable_business_connection" => who.disable_business_connection(o)?,
+        "delete_business_messages" => who.delete_business_messages(arg<Vec<i64>>(a, "ids") ?? [], o)?,
+        "set_topics" => {
+            who.set_topics(arg<bool>(a, "enabled") ?? false)?
+            return .Null
+        },
+        "create_topic" => return value(who.create_topic(named, icon_color: arg<i64>(a, "color"), icon_custom_emoji_id: arg<str>(a, "emoji"), deliver: a.deliver, data: o.data.clone())?),
+        "close_topic" => who.close_topic(topic, o)?,
+        "reopen_topic" => who.reopen_topic(topic, o)?,
+        "delete_topic" => {
+            who.delete_topic(topic)?
+            return .Null
+        },
+        "hide_general_topic" => who.hide_general_topic(o)?,
+        "unhide_general_topic" => who.unhide_general_topic(o)?,
+        "close_general_topic" => who.close_general_topic(o)?,
+        "reopen_general_topic" => who.reopen_general_topic(o)?,
+        "add_chat_to_community" => who.add_chat_to_community(id, o)?,
+        "remove_chat_from_community" => who.remove_chat_from_community(id, o)?,
+        "request_join" => who.request_join(o)?,
+        "shipping_query" => who.shipping_query(payload, o)?,
+        "pre_checkout_query" => who.pre_checkout_query(payload, currency: text_arg(a, "currency", "XTR"), total_amount: arg<i64>(a, "amount") ?? 1, deliver: a.deliver, data: o.data.clone())?,
+        "pay" => who.pay(payload, currency: text_arg(a, "currency", "XTR"), total_amount: arg<i64>(a, "amount") ?? 1, is_subscription: arg<bool>(a, "subscription") ?? false, deliver: a.deliver, data: o.data.clone())?,
+        "purchase_paid_media" => who.purchase_paid_media(payload, o)?,
+        "update_subscription" => who.update_subscription(payload, state: text_arg(a, "state", "active"), deliver: o.deliver, data: o.data.clone())?,
+        "widget_query" => who.widget_query(text_arg(a, "data", "data"), o)?,
+        "shared_widget_query" => who.shared_widget_query(text_arg(a, "widget", "widget"), query_data: text_arg(a, "data", "data"), deliver: o.deliver, data: o.data.clone())?,
+        "boost" => who.boost(o)?,
+        "remove_boost" => who.remove_boost(o)?,
+        "stop_message_generation" => who.stop_message_generation(id, o)?,
+        "manage_bot" => who.manage_bot(o)?,
+        "vote" => who.vote(text_arg(a, "poll"), arg<Vec<i64>>(a, "options") ?? [], o)?,
+        "poll_update" => who.poll_update(text_arg(a, "poll"), o)?,
+        "react" => who.react(id, match text { .Some(emoji) => .Emoji(emoji), .None => match arg<Vec<aiogram.types.ReactionTypeUnion>>(a, "types") { .Some(all) => .Types(all.clone()), .None => .Nothing } }, o)?,
+        "reaction_count" => who.reaction_count(id, o)?,
+        "state" => {
+            let state = who.state()?
+            let all: Vec<std.json.Value> = [value("${state.key.bot_id} ${state.key.chat_id} ${state.key.user_id} ${state.key.thread_id ?? 0} ${state.key.business_connection_id ?? "-"} ${state.key.destiny} ${state.key.is_guest}"),
+                value(state.get_state()? ?? ""), value(state.get_value<i64>("n")? ?? 0)]
+            return value(all)
+        },
+        "chat" => return value(who.chat()?.id),
+        _ => fail .Misuse { message: "no method ${a.name}" },
+    }
+    delivered(d)
+}
+
+priv fn watched(a: Act, name: str) -> Vec<aiogram.testing.Watch> {
+    [match w.0 {
+        "topic" => aiogram.testing.Watch.Topic { chat_id: w.1, message_thread_id: if w.2 == 0 { .None } else { .Some(w.2) } },
+        "ephemeral" => .Ephemeral { chat_id: w.1, receiver: w.2 },
+        _ => .Chat(w.1),
+    } for w in arg<Vec<(str, i64, i64)>>(a, name) ?? []]
+}
+/// What the test itself does: adds to the world, asserts, waits, blocks.
+priv fn test_act(env: aiogram.testing.BotTestEnvironment, a: Act) -> std.json.Value needs { aiogram.testing.FakeTelegram, std.sys.Clock } fails { aiogram.Error } {
+    let named = text_arg(a, "name")
+    let id = arg<i64>(a, "id")
+    let members = arg<Vec<(i64, str)>>(a, "members") ?? []
+    match a.op {
+        "add_user" => value(env.add_user(named, username: arg<str>(a, "username"), id: id, is_bot: arg<bool>(a, "is_bot") ?? false, bot_to_bot_mode: arg<bool>(a, "mode") ?? false)?),
+        "add_private_chat" => value(env.add_private_chat(a.user)?),
+        "add_group" => value(env.add_group(named, members: move members, id: id, bot_status: arg<str>(a, "status"))?),
+        "add_supergroup" => value(env.add_supergroup(named, members: move members, id: id, bot_status: arg<str>(a, "status"), is_forum: arg<bool>(a, "is_forum") ?? false)?),
+        "add_channel" => value(env.add_channel(named, members: move members, id: id, bot_status: arg<str>(a, "status"))?),
+        "chat" => value(env.chat(a.chat ?? 0)?.id),
+        "topic" => value(env.topic(a.chat ?? 0, a.topic)?.name),
+        "assert_handled_by" => value(shown(env.handled_by(named)?)),
+        "assert_unhandled" => {
+            env.assert_unhandled()?
+            value([shown(r) for r in env.unhandled()])
+        },
+        "assert_updates_handled" => {
+            env.assert_updates_handled()?
+            .Bool(true)
+        },
+        "assert_overrides_consumed" => {
+            env.assert_overrides_consumed()?
+            .Bool(true)
+        },
+        "declare" => {
+            let narrowed = aiogram.testing.on<aiogram.methods.SendMessage>().field("chat_id", a.chat ?? 0) catch { e => fail .Misuse { message: e.message } }
+            let _ = env.declare((move narrowed).raises(.Forbidden, .Some("Forbidden: declared"), .Some(1)))
+            .Bool(true)
+        },
+        // The world is blocked for one send of the actor.
+        "blocked" => env.while_blocked(a.chat ?? 0) { => diff_modeling.perform(env.bot(), "SendMessage", std.json.encode(a.args)) ?? .Str("refused") },
+        // What @BotFather keeps: the bot's or another bot's Bot-to-Bot Communication Mode.
+        "mode" => {
+            let on = arg<bool>(a, "on") ?? false
+            env.world() { w => match w.find_user_at(a.user) { .Some(u) => { w.users[u].bot_to_bot_mode = on }, .None => { w.bot_user.bot_to_bot_mode = on } } }
+            .Bool(true)
+        },
+        "wait_for" => {
+            env.wait_for(named, timeout: .Some(0.0), watch: watched(a, "watch")) { => false }?
+            .Bool(true)
+        },
+        "wait_for_message" => {
+            let words = text_arg(a, "text")
+            let m = env.wait_for_message(watched(a, "watch")[0], named, timeout: .Some(0.0)) { m => match m.text { .Some(t) => t.contains(words), .None => false } }?
+            let pair: Vec<i64> = [m.message_id, m.ephemeral_message_id ?? 0]
+            value(pair)
+        },
+        "wait_for_message_in" => {
+            let words = text_arg(a, "text")
+            let all = env.wait_for_message_in(watched(a, "watch"), named, timeout: .Some(0.0)) { m => match m.text { .Some(t) => t.contains(words), .None => false } }?
+            let pairs: Vec<Vec<i64>> = [[e.0, e.1.message_id] for e in all.entries()]
+            value(pairs)
+        },
+        _ => fail .Misuse { message: "no act ${a.op}" },
+    }
+}

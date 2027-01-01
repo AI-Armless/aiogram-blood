@@ -13,6 +13,10 @@ pub struct EnvironmentOptions {
     pub enforce_bot_rights: bool = true,
     /// Telegram's flood limits per chat. A send over them is a 429 whose `retry_after` is the truth.
     pub rate_limits: Option<RateLimits> = .None,
+    /// Whether a service message another bot causes, such as `forum_topic_closed`, reaches the bot. No
+    /// public source says; delivering it is the reading of the Bot API server's code. Turned off, the
+    /// message is stored all the same and [[Delivery.withheld]] says so.
+    pub deliver_service_messages_from_bots: bool = true,
     /// Rewords every rejection and keeps its code, so a test can check what a bot does with a text
     /// it doesn't recognise. `rejections.rejection_of` still names the rejection.
     pub perturb_rejection_descriptions: bool = false,
@@ -28,6 +32,9 @@ pub struct Environment {
     pub overrides: OverrideRegistry = OverrideRegistry.new(),
     pub enforce_bot_rights: bool = true,
     pub perturb_rejection_descriptions: bool = false,
+    pub deliver_service_messages_from_bots: bool = true,
+    /// Where the updates went.
+    pub routes: RouteLog = RouteLog {},
     priv flood: Option<FloodControl> = .None,
     /// Where the world's clock started, so that moving it also waits out a flood.
     priv clock_origin: std.time.Timestamp,
@@ -36,12 +43,17 @@ pub struct Environment {
     /// The send the call being answered was let through with: the chat and how many messages.
     priv admitted: Option<(u64, u64)> = .None,
     priv due: Vec<DueEvent> = [],
+    /// Whether [[BotTestEnvironment.advance_time]] is moving the clock.
+    priv advancing: bool = false,
+    /// Which environment of its [[Env]] this is, so that the next one doesn't find its states.
+    priv number: i64 = 0,
 }
 pub fn Environment.new(move world: World, options: EnvironmentOptions = EnvironmentOptions {}) -> Environment {
     let clock_origin = world.now
     Environment {
         world: move world, clock_origin, enforce_bot_rights: options.enforce_bot_rights,
         perturb_rejection_descriptions: options.perturb_rejection_descriptions,
+        deliver_service_messages_from_bots: options.deliver_service_messages_from_bots,
         flood: match options.rate_limits { .Some(limits) => .Some(FloodControl.new(limits)), .None => .None },
     }
 }

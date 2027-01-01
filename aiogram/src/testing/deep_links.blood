@@ -1,0 +1,267 @@
+/// Telegram's links as a client reads them, and the buttons that carry them.
+///
+/// The kinds follow https://core.telegram.org/api/links. Only a `start` link to the bot can be followed
+/// in a test: it opens the private chat and sends `/start <payload>`. The others say what a real client
+/// does with them.
+namespace aiogram.testing
+
+/// A link parsed by [[parse_deep_link]].
+@derive(Eq)
+pub struct DeepLink {
+    /// The bot the link addresses; empty for the kinds that address something else.
+    pub username: str,
+    /// `start`, `startgroup`, `miniapp`, `invite`, ...
+    pub kind: str,
+    /// What that kind carries: a start payload, a short name, an invite hash, the raw query.
+    pub payload: str,
+}
+/// Which part of a link names the bot it concerns.
+@derive(Copy, Eq)
+priv enum LinkBot { Nobody, Username, Payload }
+
+priv fn DeepLink.names(l: DeepLink) -> LinkBot {
+    match l.kind {
+        "start" | "startgroup" | "startchannel" | "startapp" | "miniapp" | "startattach" | "game" | "referral" | "profile" | "draft" | "unknown_query" => .Username,
+        // `t.me/<chat>?attach=<bot>` addresses the chat the menu opens in, and the parameter is the bot.
+        "attach" => .Payload,
+        _ => .Nobody,
+    }
+}
+/// The username of the bot this link concerns, `.None` when it concerns none.
+pub fn DeepLink.bot(l: DeepLink) -> Option<str> {
+    match l.names() { .Username => .Some(l.username.clone()), .Payload => .Some(l.payload.clone()), .Nobody => .None }
+}
+pub fn DeepLink.is_followable(l: DeepLink) -> bool { l.kind == "start" }
+
+/// Query parameters that select a kind, in the order they are looked for; `start` goes before all of
+/// them when it has a value. The last three also accompany others, such as the Mini App parameter
+/// `startapp` of `appname`, so they come last.
+priv const QUERY_KINDS: [(str, str); 16] = [
+    ("startgroup", "startgroup"), ("startchannel", "startchannel"), ("attach", "attach"), ("game", "game"), ("profile", "profile"),
+    ("story", "story"), ("boost", "boost"), ("videochat", "videochat"), ("appname", "miniapp"), ("ref", "referral"),
+    ("livestream", "videochat"), ("voicechat", "videochat"), ("post", "message_link"),
+    ("startapp", "startapp"), ("startattach", "startattach"), ("text", "draft"),
+]
+/// What a first path segment of `t.me` that is no username stands for.
+priv fn reserved_path(segment: str) -> Option<str> {
+    match segment {
+        "joinchat" | "share" | "invoice" | "boost" => .Some(segment.clone()),
+        "msg" => .Some("share"),
+        "addstickers" | "addemoji" => .Some("stickerset"),
+        "m" => .Some("business"),
+        "c" => .Some("message_link"),
+        "s" => .Some("channel_preview"),
+        "addlist" | "addstyle" | "addtheme" | "auction" | "bg" | "call" | "confirmphone" | "contact" | "giftcode" | "login" | "newbot" | "nft" | "oauth"
+            | "proxy" | "setlanguage" | "socks" => .Some("service_path"),
+        _ => .None,
+    }
+}
+/// The kind of a `tg://` link by its host; `tg://resolve` is read like `t.me`.
+priv fn tg_host_kind(host: str) -> str {
+    match host {
+        "join" => "invite", "msg_url" => "share", "addstickers" | "addemoji" => "stickerset", "invoice" => "invoice", "boost" => "boost",
+        "privatepost" => "message_link", "message" => "business", "user" | "emoji" | "time" => "entity_ref",
+        _ => "service_path",
+    }
+}
+
+/// Why a link can't be followed, and what a client does with it.
+priv fn link_rejection(l: DeepLink, url: str) -> str {
+    let no_mini_apps = "Mini Apps run outside the update stream and are not simulated"
+    let no_menu = "the attachment menu is not simulated"
+    let bot_link: Option<(str, str)> = match l.kind {
+        "startgroup" => .Some(("opens a group chooser, and the bot receives `/start@<bot> <payload>` in the group the user picks", "drive a group flow directly with `add_bot()` instead")),
+        "startchannel" => .Some(("opens a channel chooser and adds the bot to the channel it picks", "drive a channel flow directly with `add_bot()` instead")),
+        "startapp" => .Some(("opens the bot's main Mini App", no_mini_apps)),
+        "miniapp" => .Some(("opens one of the bot's Mini Apps directly, by the short name in the path", no_mini_apps)),
+        "attach" => .Some(("opens the attachment menu of @${l.payload} in the chat the link names", no_menu)),
+        "startattach" => .Some(("installs the bot's attachment menu and opens it in the current chat", no_menu)),
+        "game" => .Some(("opens a chat chooser to share the bot's `${l.payload}` game", "games are not simulated")),
+        "referral" => .Some(("opens the bot through an affiliate program, crediting `${l.payload}`", "Telegram documents no `/start` for it, so use the `?start=<prefix><referrer>` form it documents alongside")),
+        "profile" => .Some(("opens the profile page rather than the chat view", "nothing is sent from a profile page, so there is nothing to replay")),
+        _ => .None,
+    }
+    if bot_link is .Some((reason, instead)) {
+        return "${quoted(url)} is a `${l.kind}` link, which $reason in a real Telegram client; only `start` deep links can be followed here — $instead"
+    }
+    if l.kind == "draft" {
+        return "${quoted(url)} opens the chat with ${quoted(l.payload)} waiting as an unsent draft in a real Telegram client, so the bot receives nothing until the user presses send; only `start` deep links can be followed here — call `send(${quoted(l.payload)})` if the test needs that text delivered"
+    }
+    if l.kind == "unknown_query" {
+        return "${quoted(url)} carries a query Telegram does not define (${l.payload}); what a real Telegram client would do with it is not simulated — only `t.me/<username>[?start=<payload>]` and `tg://resolve?domain=<username>[&start=<payload>]` deep links can be followed here"
+    }
+    let (what, instead): (str, str) = match l.kind {
+        "phone" => ("a phone-number link (`t.me/+<digits>`), which opens a chat with whoever owns that number", ""),
+        "invite" => ("a chat invite link (`t.me/+<hash>`), which offers to join a private chat", ""),
+        "joinchat" => ("a legacy chat invite link (`t.me/joinchat/<hash>`), which offers to join a private chat", ""),
+        "message_link" => ("a message link, which scrolls an existing chat to one of its messages", ""),
+        "story" => ("a story link, which opens a story viewer", ""),
+        // Not in Telegram's list of links: t.me itself serves it, as a web page.
+        "channel_preview" => ("a channel web-preview link (`t.me/s/<username>`), which opens a channel's posts as a web page rather than in a chat", ""),
+        "share" => ("a share link, which opens a chat chooser with a draft the user still has to send", ""),
+        "invoice" => ("an invoice link, which opens a payment form", " — use `pay()` to complete a payment, or `pre_checkout_query()` for the step before it"),
+        "boost" => ("a boost link, which opens the boost screen of a channel", " — use `boost()` to deliver the `chat_boost` update instead"),
+        "videochat" => ("a video-chat link, which offers to join a group call", ""),
+        "business" => ("a business chat link (`t.me/m/<slug>`), which opens a chat with a business account", ""),
+        "stickerset" => ("a sticker- or emoji-set link, which offers to install a set", ""),
+        "entity_ref" => ("a `tg://user`-style entity reference, an internal Bot API abstraction for building message entities that clients never open as a link", ""),
+        "service_path" => ("a Telegram service link (a proxy, theme, language pack, wallpaper, login code, chat folder or an app screen)", ""),
+        _ => ("a `t.me` link whose extra path segments match none of Telegram's documented link formats", ""),
+    }
+    "${quoted(url)} is $what, not a bot deep link; only `t.me/<username>[?start=<payload>]` and `tg://resolve?domain=<username>[&start=<payload>]` links can be followed here$instead"
+}
+
+/// Parses a Telegram link of any kind; `.None` for a URL that is none: another host or scheme, `t.me`
+/// without a path, `tg://resolve` without a domain or a phone.
+///
+/// The path decides first, then the query. A `start` with a value wins over every other parameter, as
+/// in a client; an empty one wins over nothing.
+pub fn parse_deep_link(url: str) -> Option<DeepLink> {
+    let (scheme, host, path, query_text) = split_link(if url.contains("://") { url.clone() } else { "https://$url" })
+    let query = query_pairs(query_text)
+    let username = ""
+    if scheme is "http" | "https" {
+        if !(lower(host) is "t.me" | "telegram.me") { return .None }
+        let segments = [p.clone() for p in path.split("/") if p.len() > 0]
+        if segments.is_empty() { return .None }
+        if path_link(segments, query) is .Some(by_path) { return .Some(by_path.clone()) }
+        username = segments[0].clone()
+    } else if scheme == "tg" {
+        let place = lower(host)
+        if place != "resolve" { return .Some(link_of("", tg_host_kind(place), query_text)) }
+        let phone = first_value(query, "phone") ?? ""
+        if phone.len() > 0 {
+            // With `attach` the phone number is the chat the attachment menu opens in, and the link is
+            // about the bot in the query.
+            if first_value(query, "attach") is .None { return .Some(link_of("", "phone", phone)) }
+        } else {
+            username = first_value(query, "domain") ?? ""
+            if username.is_empty() { return .None }
+            // The address and no parameter: this is the bare `t.me/x`.
+            query = [q.clone() for q in query if q.0 != "domain"]
+        }
+    } else {
+        return .None
+    }
+    if query.is_empty() { return .Some(link_of(username, "start", "")) }
+    let start = first_value(query, "start")
+    if start is .Some(payload) && payload.len() > 0 { return .Some(link_of(username, "start", payload)) }
+    for known in QUERY_KINDS {
+        if first_value(query, known.0) is .Some(value) {
+            let link = link_of("", known.1, value)
+            // A boost names a channel and an attachment menu the chat it opens in, never this bot.
+            if link.names() == .Username { link.username = move username }
+            return .Some(move link)
+        }
+    }
+    .Some(if start is .Some(_) { link_of(username, "start", "") } else { link_of(username, "unknown_query", query_text) })
+}
+priv fn link_of(username: str, kind: str, payload: str) -> DeepLink { DeepLink { username: username.clone(), kind: kind.clone(), payload: payload.clone() } }
+
+/// What a `t.me` path says by itself; `.None` when the query decides.
+priv fn path_link(segments: [str], query: [(str, str)]) -> Option<DeepLink> {
+    let first = segments[0].clone()
+    let rest = std.text.join(segments[1..].to_vec(), "/")
+    if first.starts_with("+") {
+        // All digits are a phone number, anything else is the hash of a private chat.
+        let tail = first[1..].clone()
+        if !is_ascii_digits(tail) { return .Some(link_of("", "invite", tail)) }
+        return if first_value(query, "attach") is .Some(_) { .None } else { .Some(link_of("", "phone", tail)) }
+    }
+    if first.starts_with("$$") { return .Some(link_of("", "invoice", first[1..].clone())) }
+    if reserved_path(lower(first)) is .Some(kind) { return .Some(link_of("", kind, rest)) }
+    if segments.len() == 1 { return .None }
+    if lower(segments[1]) == "s" { return .Some(link_of("", "story", std.text.join(segments[2..].to_vec(), "/"))) }
+    let numbers = true
+    for i in 1..segments.len() { if !is_digits(segments[i]) { numbers = false } }
+    // `t.me/<username>/42`, and `t.me/<username>/<thread>/42` in a topic.
+    if numbers { return .Some(link_of("", "message_link", rest)) }
+    .Some(if segments.len() == 2 && is_short_name(rest) { link_of(first, "miniapp", rest) } else { link_of("", "extra_path", rest) })
+}
+priv fn is_short_name(s: str) -> bool {
+    for i in 0..s.len() { if !(std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '_') { return false } }
+    s.len() > 0
+}
+
+/// Python's `urlsplit`: the scheme in lower case, the host, the path and the query.
+priv fn split_link(url: str) -> (str, str, str, str) {
+    let skip: u64 = 0
+    while skip < url.len() && url.byte(skip) <= ' ' { skip += 1 }
+    let rest = url[skip..].clone().replace("\t", "").replace("\r", "").replace("\n", "")
+    let scheme = ""
+    let colon = rest.find(":") ?? 0
+    if colon > 0 && std.text.is_ascii_alpha(rest.byte(0)) {
+        let valid = true
+        for i in 0..colon { if !(std.text.is_ascii_alnum(rest.byte(i)) || rest.byte(i) is '+' | '-' | '.') { valid = false } }
+        if valid {
+            scheme = std.text.ascii_lower_str(rest[..colon].clone())
+            rest = rest[colon + 1..].clone()
+        }
+    }
+    let host = ""
+    if rest.starts_with("//") {
+        let end: u64 = 2
+        while end < rest.len() && !(rest.byte(end) is '/' | '?' | '#') { end += 1 }
+        host = rest[2..end].clone()
+        rest = rest[end..].clone()
+    }
+    rest = before(rest, "#")
+    (move scheme, move host, before(rest, "?"), after(rest, "?"))
+}
+/// Python's `parse_qs` with blank values kept, as pairs.
+priv fn query_pairs(query: str) -> Vec<(str, str)> {
+    [(decoded_part(before(field, "=")), decoded_part(after(field, "="))) for field in query.split("&") if field.len() > 0]
+}
+priv fn decoded_part(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    move out
+}
+priv fn first_value(query: [(str, str)], key: str) -> Option<str> {
+    for q in query { if q.0 == key { return .Some(q.1.clone()) } }
+    .None
+}
+
+/// Refuses a `start` payload Telegram wouldn't deliver. The Bot API allows 1 to 64 characters of `A-Z`,
+/// `a-z`, `0-9`, `_` and `-`, so the button a bot built with anything else is broken.
+priv fn check_start_payload(url: str, payload: str) fails { aiogram.Error } {
+    let valid = payload.len() <= 64
+    for i in 0..payload.len() { if !(std.text.is_ascii_alnum(payload.byte(i)) || payload.byte(i) is '_' | '-') { valid = false } }
+    if valid { return }
+    fail setup_gap("${quoted(url)} carries a `start` payload Telegram would not deliver (${quoted(payload)}): a start payload is 1-64 characters of `A-Z`, `a-z`, `0-9`, `_` and `-` (https://core.telegram.org/bots/features#deep-linking), so a real client never sends `/start` with it — fix the button's payload, or send the text yourself with `send()`")
+}
+
+// -- buttons
+
+/// A button somebody can press: one of an inline keyboard, or one inside a message's rich content.
+@derive(Eq)
+pub enum Button { Inline(aiogram.types.InlineKeyboardButton), Rich(aiogram.types.RichMessageButton) }
+pub fn Button.callback_data(b: Button) -> Option<str> { match b { .Inline(x) => x.callback_data.clone(), .Rich(x) => x.callback_data.clone() } }
+pub fn Button.url(b: Button) -> Option<str> { match b { .Inline(x) => x.url.clone(), .Rich(x) => x.url.clone() } }
+
+/// Every button of a message in the order a reader meets them: the keyboard first, then the rich
+/// content, whose buttons can sit in formatting, list items, details and table cells.
+pub fn buttons_of(m: aiogram.types.Message) -> Vec<Button> {
+    let out: Vec<Button> = []
+    if aiogram.types.peek(m.reply_markup) is .Some(keyboard) { for row in keyboard.inline_keyboard { for b in row { out.push(.Inline(b.clone())) } } }
+    if aiogram.types.peek(m.rich_message) is .Some(content) { collect_buttons("RichMessage", to_value(content), mut out) }
+    move out
+}
+/// Walks the content by the schema, so a block type added later is walked too.
+priv fn collect_buttons(ty: str, v: std.json.Value, mut out: Vec<Button>) {
+    match v {
+        .List(items) => {
+            let item = list_item(ty) ?? ty.clone()
+            for i in 0..items.len() { collect_buttons(item, items[i], mut out) }
+        },
+        .Object { .. } => {
+            let .Some(t) = type_of_value(ty, v) else { return }
+            if t.name == "RichMessageButton" {
+                if (try from_value<aiogram.types.RichMessageButton>(v)).ok() is .Some(b) { out.push(.Rich(b.clone())) }
+                return
+            }
+            for i in t.first..t.first + t.count { if v.get_view(SCHEMA_FIELDS[i].wire) is .Some(x) { collect_buttons(SCHEMA_FIELDS[i].ty, x, mut out) } }
+        },
+        _ => {},
+    }
+}

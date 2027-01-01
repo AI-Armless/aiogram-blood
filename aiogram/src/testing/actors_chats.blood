@@ -1,0 +1,387 @@
+/// Coming and going, administrators, topics, communities and business accounts.
+namespace aiogram.testing
+
+// -- membership
+
+pub struct JoinOptions {
+    /// Also posts and feeds the `new_chat_members` message a group announces a join with. A channel never
+    /// has one.
+    pub service_message: bool = true,
+    pub deliver: bool = true,
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
+priv fn JoinOptions.trigger(o: JoinOptions) -> TriggerOptions { TriggerOptions { deliver: o.deliver, data: o.data.clone() } }
+
+/// Joins the chat: a `chat_member` update and, in a group, the `new_chat_members` message after it.
+///
+/// Both are one trigger, and the result is that of the first. A banned user can't join until the ban
+/// ends.
+pub fn UserActor.join(a: UserActor, options: JoinOptions = JoinOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    change_membership(a, Move { status: "member", own: .Some("join"), announced: options.service_message }, options.trigger())?
+}
+/// Leaves the chat. A banned user isn't in it, so they can't.
+pub fn UserActor.leave(a: UserActor, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    change_membership(a, Move { status: "left", own: .Some("leave") }, options)?
+}
+/// Adds the bot to the chat: `my_chat_member` and, in a group, the `new_chat_members` message.
+pub fn UserActor.add_bot(a: UserActor, options: JoinOptions = JoinOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    change_membership(a, Move { status: "member", subject: .Some(.None), announced: options.service_message }, options.trigger())?
+}
+pub fn UserActor.remove_bot(a: UserActor, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    change_membership(a, Move { status: "left", subject: .Some(.None) }, options)?
+}
+
+pub struct MemberTriggerOptions {
+    /// Whose membership changes; by default the bot's.
+    pub subject: Option<i64> = .None,
+    pub deliver: bool = true,
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
+priv fn MemberTriggerOptions.trigger(o: MemberTriggerOptions) -> TriggerOptions { TriggerOptions { deliver: o.deliver, data: o.data.clone() } }
+
+/// Makes the bot, or the `subject`, an administrator with exactly these rights:
+/// `env.user(owner).in_(team).promote(["can_pin_messages"])?`.
+///
+/// The rights are fields of `aiogram.types.ChatAdministratorRights`, and a name that isn't one is refused.
+/// A right that isn't named is denied, even if an earlier promotion gave it; without any the result is an
+/// administrator who may do nothing. Nobody can promote the chat's owner.
+pub fn UserActor.promote(a: UserActor, rights: [str] = [], options: MemberTriggerOptions = MemberTriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    change_membership(a, Move { status: "administrator", subject: .Some(options.subject), rights: .Some(rights.to_vec()) }, options.trigger())?
+}
+/// Makes an administrator, by default the bot, a plain member again. The rights and the custom title go,
+/// a tag stays. Only an administrator can be demoted, and the owner can't.
+pub fn UserActor.demote(a: UserActor, options: MemberTriggerOptions = MemberTriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    change_membership(a, Move { status: "member", subject: .Some(options.subject), demotion: true }, options.trigger())?
+}
+
+/// A change of somebody's membership.
+priv struct Move {
+    status: str,
+    /// The user it is about, as `.Some(.None)` the bot; by default the actor.
+    subject: Option<Option<i64>> = .None,
+    /// A move of the user's own, such as `join`, which a banned user and a group can't make.
+    own: Option<str> = .None,
+    /// The rights a promotion gives.
+    rights: Option<Vec<str>> = .None,
+    demotion: bool = false,
+    /// Whether the group tells about it in a `new_chat_members` message.
+    announced: bool = false,
+}
+/// Changes a membership and tells the bot: about its own as `my_chat_member`, about anybody else's as
+/// `chat_member`. The announcement follows, in the order Telegram's apps show the two.
+priv fn change_membership(a: UserActor, change: Move, options: TriggerOptions) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let event = updating() { e => try membership_update(mut e, a, change) }?
+    // One thing the test did, so both updates share a trigger.
+    a.env.trigger() { t =>
+        let acting = UserActor { env: t.clone(), ..a.clone() }
+        let result = deliver(acting, event, options)?
+        let announced = false
+        Env.with { e => announced = change.announced && in_group(e.world, a) }
+        if announced {
+            let news = updating() { e => try announced_update(mut e, a, change) }?
+            let _ = deliver(acting, news, options)?
+        }
+        move result
+    }?
+}
+priv fn subject_of(e: Environment, a: UserActor, change: Move) -> UserState fails { aiogram.Error } {
+    match change.subject {
+        .None => acting_user(e, a)?,
+        .Some(.None) => e.world.bot_user.clone(),
+        .Some(.Some(id)) => if id == e.world.bot_user.id { e.world.bot_user.clone() } else { e.world.users[e.world.find_user_at(id) ?? fail setup_gap("User $id is not declared in the blueprint")].clone() },
+    }
+}
+priv fn in_group(w: World, a: UserActor) -> bool { match w.find_chat(a.chat_id ?? a.user_id) { .Some(c) => w.chats[c].r#type is "group" | "supergroup", .None => false } }
+/// What a group says about somebody who came.
+priv fn announced_update(mut e: Environment, a: UserActor, change: Move) -> aiogram.types.Update fails { aiogram.Error } {
+    let who = subject_of(e, a, change)?.as_user()
+    service_update(mut e, a) { m => m.new_chat_members = .Some([who.clone()]) }?
+}
+/// Stores a service message of this actor and builds the update about it.
+priv fn service_update(mut e: Environment, a: UserActor, fill: (mut aiogram.types.Message) -> ()) -> aiogram.types.Update fails { aiogram.Error } {
+    let message = posted_message(mut e, a, NewMessage {}, fill)?
+    let c = bound_chat(mut e, a)?
+    let _ = e.world.chats[c].add_message(message.clone())
+    new_update(mut e.world) { u => u.message = kept(message.clone()) }
+}
+/// Feeds a service message that is in the chat already.
+priv fn message_update(mut e: Environment, message: aiogram.types.Message) -> aiogram.types.Update { new_update(mut e.world) { u => u.message = kept(message.clone()) } }
+
+priv fn membership_update(mut e: Environment, a: UserActor, change: Move) -> aiogram.types.Update fails { aiogram.Error } {
+    let c = start(mut e, a)?
+    if change.own is .Some(action) { refuse_banned(mut e, a, c, action)? }
+    let who = subject_of(e, a, change)?
+    if change.rights is .Some(_) || change.demotion { require_not_owner(mut e, c, who.id)? }
+    if change.demotion {
+        let m = e.world.member_at(c, who.id)
+        let status = e.world.chats[c].members[m].status.clone()
+        if status != "administrator" { fail setup_gap("User ${who.id} is $status in chat ${e.world.chats[c].id}, not an administrator, so there is nothing to demote") }
+    }
+    let rights: Option<aiogram.types.ChatAdministratorRights> = match change.rights { .Some(names) => .Some(granted_rights(names)?), .None => .None }
+    let m = e.world.member_at(c, who.id)
+    let chat_type = e.world.chats[c].r#type.clone()
+    let bot_id = e.world.bot_user.id
+    // Both sides come from the one membership the world holds, so a tag or a right that the change doesn't
+    // touch is in both.
+    let old = e.world.chats[c].members[m].as_chat_member(who.as_user(), chat_type, .Some(bot_id))
+    if rights is .Some(given) {
+        e.world.chats[c].members[m].set_status(change.status)
+        e.world.chats[c].members[m].rights = .Some(given.clone())
+        // The actor is the promoter now, so the bot may no longer edit rights it gave before.
+        e.world.chats[c].members[m].promoted_by = .Some(a.user_id)
+    } else if change.demotion {
+        e.world.chats[c].members[m].set_status(change.status)
+        e.world.chats[c].members[m].rights = .None
+        e.world.chats[c].members[m].custom_title = .None
+    } else {
+        e.world.chats[c].members[m].join_or_leave(change.status)
+    }
+    let event = aiogram.types.ChatMemberUpdated {
+        chat: e.world.chats[c].as_chat(), from_user: sender_of(e, a)?, date: e.world.next_date(), old_chat_member: move old,
+        new_chat_member: e.world.chats[c].members[m].as_chat_member(who.as_user(), chat_type, .Some(bot_id)),
+    }
+    new_update(mut e.world) { u => if who.id == bot_id { u.my_chat_member = kept(event.clone()) } else { u.chat_member = kept(event.clone()) } }
+}
+/// Refuses a move only an unban or the user themselves can make.
+priv fn refuse_banned(mut e: Environment, a: UserActor, c: u64, action: str) fails { aiogram.Error } {
+    let id = e.world.chats[c].id
+    if a.anonymous { fail setup_gap("An anonymous administrator cannot $action chat $id as the group; bind the user without `anonymous: true`") }
+    let m = e.world.member_at(c, a.user_id)
+    if e.world.chats[c].members[m].status == "kicked" { fail setup_gap("User ${a.user_id} is banned from chat $id, so they cannot $action it; unban them first") }
+}
+/// An owner's standing isn't anybody's to change. This is a mistake in the test and not an answer of
+/// Telegram, which a bot gets for its own `promoteChatMember`.
+priv fn require_not_owner(mut e: Environment, c: u64, user_id: i64) fails { aiogram.Error } {
+    let m = e.world.member_at(c, user_id)
+    if e.world.chats[c].members[m].status == "creator" {
+        fail setup_gap("can't remove chat owner: this trigger arranges the world, and no administrator can take the owner's standing away, so there is no state for it to arrange. To test how the bot handles the API refusing its own promoteChatMember call, have the bot make that call instead.")
+    }
+}
+/// The rights with these names, every other one denied.
+priv fn granted_rights(names: [str]) -> aiogram.types.ChatAdministratorRights fails { aiogram.Error } {
+    let known: Vec<str> = match type_named("ChatAdministratorRights") { .Some(t) => t.names(), .None => [] }
+    let unknown = [n.clone() for n in names if !known.contains(n)]
+    if unknown.len() > 0 {
+        unknown.sort()
+        known.sort()
+        fail raised("TypeError", "ChatAdministratorRights has no right(s) ${std.text.join(unknown, ", ")}, so promoting with them would silently grant nothing.\n  known rights: ${std.text.join(known, ", ")}\nDispatcher data goes to `data: ..`, not into the rights.", ["Exception"])
+    }
+    let values: Vec<(str, Option<bool>)> = [(k.clone(), Option.Some(named_in(names, k))) for k in known]
+    from_mask<aiogram.types.ChatAdministratorRights>(values) catch { x => fail raised("TypeError", "$x", ["Exception"]) }
+}
+
+/// Asks to join the chat: a `chat_join_request` the bot can approve or decline. A banned user can't ask.
+pub fn UserActor.request_join(a: UserActor, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try join_request_update(mut e, a) }?
+    deliver(a, update, options)?
+}
+priv fn join_request_update(mut e: Environment, a: UserActor) -> aiogram.types.Update fails { aiogram.Error } {
+    let c = start(mut e, a)?
+    refuse_banned(mut e, a, c, "ask to join")?
+    let _ = e.world.chats[c].join_requests.insert(a.user_id)
+    let event = aiogram.types.ChatJoinRequest { chat: e.world.chats[c].as_chat(), from_user: acting_user(e, a)?.as_user(), user_chat_id: a.user_id, date: e.world.next_date() }
+    new_update(mut e.world) { u => u.chat_join_request = kept(event.clone()) }
+}
+
+// -- topics
+
+/// Turns the topics of this supergroup on or off, as its owner.
+///
+/// Telegram tells the bot nothing about it: it learns from `chat.is_forum` of what comes next. Topics that
+/// are turned off are kept, and come back as they were.
+pub fn UserActor.set_topics(a: UserActor, enabled: bool) needs { Env } fails { aiogram.Error } {
+    let made: Option<Result<(), aiogram.Error>> = .None
+    Env.with { e => made = .Some(try switch_topics(mut e, a, enabled)) }
+    ready(move made)?
+}
+priv fn switch_topics(mut e: Environment, a: UserActor, enabled: bool) fails { aiogram.Error } {
+    let c = start(mut e, a)?
+    let id = e.world.chats[c].id
+    if e.world.chats[c].r#type != "supergroup" { fail setup_gap("Topics can be turned on in supergroups only, and chat $id is a ${e.world.chats[c].r#type}") }
+    let m = e.world.member_at(c, a.user_id)
+    if e.world.chats[c].members[m].status != "creator" {
+        fail setup_gap("Only the owner of chat $id can turn its topics on or off, and user ${a.user_id} is not; declare them with `members: [(user, \"creator\")]`")
+    }
+    e.world.chats[c].is_forum = enabled
+}
+
+pub struct NewTopicOptions {
+    pub icon_color: Option<i64> = .None,
+    pub icon_custom_emoji_id: Option<str> = .None,
+    pub deliver: bool = true,
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
+/// Creates a topic in this forum and returns its thread id, to bind an actor to or to close later. The
+/// `forum_topic_created` message that opens it is stored and fed.
+///
+/// The user needs `can_manage_topics`, as an administrator's right or as the chat's permission of that
+/// name, which members have unless it was taken away.
+pub fn UserActor.create_topic(a: UserActor, name: str, options: NewTopicOptions = NewTopicOptions {}) -> i64 needs { Env, UnderTest } fails { aiogram.Error } {
+    let thread: i64 = 0
+    let update = updating() { e => try opened_topic(mut e, a, name, options, mut thread) }?
+    let _ = deliver(a, update, TriggerOptions { deliver: options.deliver, data: options.data.clone() })?
+    thread
+}
+priv fn opened_topic(mut e: Environment, a: UserActor, name: str, o: NewTopicOptions, mut thread: i64) -> aiogram.types.Update fails { aiogram.Error } {
+    let _ = start(mut e, a)?
+    let c = require_topic_manager(mut e, a, true)?
+    let color = match o.icon_color { .Some(n) if n != 0 => n, _ => DEFAULT_TOPIC_ICON_COLOR }
+    let date = e.world.next_date()
+    let opener = sender_of(e, a)?
+    let t = e.world.chats[c].create_topic(name, date, icon_color: color, icon_custom_emoji_id: o.icon_custom_emoji_id.clone(), from_user: .Some(move opener), creator_id: .Some(a.user_id))
+    thread = e.world.chats[c].topics[t].message_thread_id ?? 0
+    let root = own_message(mut e, a, thread)?
+    message_update(mut e, root)
+}
+
+/// Closes a topic, by default the one the actor is bound to, and feeds `forum_topic_closed`. The user must
+/// be allowed to manage topics or have opened this one.
+pub fn UserActor.close_topic(a: UserActor, topic: Option<i64> = .None, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try shut_topic(mut e, a, topic, true) }?
+    deliver(a, update, options)?
+}
+/// Reopens a topic and feeds `forum_topic_reopened`, see [[UserActor.close_topic]].
+pub fn UserActor.reopen_topic(a: UserActor, topic: Option<i64> = .None, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try shut_topic(mut e, a, topic, false) }?
+    deliver(a, update, options)?
+}
+priv fn shut_topic(mut e: Environment, a: UserActor, topic: Option<i64>, closing: bool) -> aiogram.types.Update fails { aiogram.Error } {
+    let (c, t) = managed_topic(mut e, a, topic, if closing { "close_general_topic" } else { "reopen_general_topic" })?
+    let by = Option.Some(sender_of(e, a)?)
+    let message = found(if closing { try e.world.close_topic(c, t, by) } else { try e.world.reopen_topic(c, t, by) })?
+    message_update(mut e, message)
+}
+/// Deletes a topic with its messages. Telegram says nothing about it, so nothing is fed: the bot learns of
+/// it when a call into the thread fails.
+pub fn UserActor.delete_topic(a: UserActor, topic: Option<i64> = .None) needs { Env } fails { aiogram.Error } {
+    let made: Option<Result<(), aiogram.Error>> = .None
+    Env.with { e => made = .Some(try drop_topic(mut e, a, topic)) }
+    ready(move made)?
+}
+priv fn drop_topic(mut e: Environment, a: UserActor, topic: Option<i64>) fails { aiogram.Error } {
+    let (c, t) = managed_topic(mut e, a, topic, "")?
+    allowed(try e.world.delete_topic(c, t))?
+}
+
+@derive(Copy)
+priv enum GeneralMove { Hide, Unhide, Close, Reopen }
+/// Hides the General topic, which closes it, and feeds `general_forum_topic_hidden`.
+pub fn UserActor.hide_general_topic(a: UserActor, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } { move_general(a, .Hide, options)? }
+/// Unhides the General topic and feeds `general_forum_topic_unhidden`.
+pub fn UserActor.unhide_general_topic(a: UserActor, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } { move_general(a, .Unhide, options)? }
+/// Closes the General topic and feeds `forum_topic_closed`, as `closeGeneralForumTopic` does for the bot.
+pub fn UserActor.close_general_topic(a: UserActor, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } { move_general(a, .Close, options)? }
+/// Reopens and unhides the General topic and feeds `forum_topic_reopened`.
+pub fn UserActor.reopen_general_topic(a: UserActor, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } { move_general(a, .Reopen, options)? }
+priv fn move_general(a: UserActor, to: GeneralMove, options: TriggerOptions) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try general_update(mut e, a, to) }?
+    deliver(a, update, options)?
+}
+priv fn general_update(mut e: Environment, a: UserActor, to: GeneralMove) -> aiogram.types.Update fails { aiogram.Error } {
+    let _ = start(mut e, a)?
+    let c = require_topic_manager(mut e, a, false)?
+    let by = Option.Some(sender_of(e, a)?)
+    let message = found(match to {
+        .Hide => try e.world.hide_general(c, by), .Unhide => try e.world.unhide_general(c, by),
+        .Close => try e.world.close_topic(c, 0, by), .Reopen => try e.world.reopen_topic(c, 0, by),
+    })?
+    message_update(mut e, message)
+}
+
+/// The places of the forum and of the topic the actor handles. Whoever opened a topic manages it without
+/// the right.
+priv fn managed_topic(mut e: Environment, a: UserActor, topic: Option<i64>, general_method: str) -> (u64, u64) fails { aiogram.Error } {
+    let c = start(mut e, a)?
+    require_forum_chat(e.world.chats[c])?
+    let id = e.world.chats[c].id
+    let thread: Option<i64> = match topic {
+        .Some(_) => topic,
+        .None => a.topic ?? fail setup_gap("No topic to act on: pass one, or bind this actor to one with `.in_(chat, topic: ...)`"),
+    }
+    if thread is .None {
+        let hint = if general_method.is_empty() { "" } else { "; `$general_method()` is the General topic's" }
+        fail setup_gap("The General topic of chat $id cannot be handled as a regular topic$hint")
+    }
+    let t = found(try e.world.chats[c].topic_at(thread))?
+    if e.world.chats[c].topics[t].creator_id != .Some(a.user_id) { let _ = require_topic_manager(mut e, a, false)? }
+    (c, t)
+}
+priv fn require_forum_chat(chat: ChatState) fails { aiogram.Error } {
+    if !chat.is_forum { fail setup_gap("Chat ${chat.id} is not a forum, so it has no topics to manage; declare it with `add_supergroup(.., is_forum: true)` or turn topics on with `owner.set_topics(true)`") }
+}
+/// The place of the forum whose topics the actor may manage. To open one the chat's permission is enough.
+priv fn require_topic_manager(mut e: Environment, a: UserActor, creating: bool) -> u64 fails { aiogram.Error } {
+    let c = bound_chat(mut e, a)?
+    require_forum_chat(e.world.chats[c])?
+    let may = if creating { e.world.may_create_topics(c, a.user_id) } else { e.world.holds_right(c, a.user_id, "can_manage_topics") }
+    if may { return c }
+    let m = e.world.member_at(c, a.user_id)
+    let more = if creating { ", or grant it on the chat's `permissions`" } else { "" }
+    fail setup_gap("User ${a.user_id} cannot manage the topics of chat ${e.world.chats[c].id}: it takes `can_manage_topics`, and their status is ${e.world.chats[c].members[m].status}. A trigger arranges the world and does not refuse as Telegram would, so give them the right with `blueprint.set_member(chat, user, rights: .Some(administrator_rights()))`, `members: [(user, \"creator\")]`, or `promote([\"can_manage_topics\"], subject: .Some(user))`$more")
+}
+
+// -- communities
+
+/// Attaches this chat to a community and feeds `community_chat_added`.
+pub fn UserActor.add_chat_to_community(a: UserActor, community_id: i64, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try community_update(mut e, a, community_id, true) }?
+    deliver(a, update, options)?
+}
+/// Takes this chat out of a community and feeds `community_chat_removed`.
+pub fn UserActor.remove_chat_from_community(a: UserActor, community_id: i64, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try community_update(mut e, a, community_id, false) }?
+    deliver(a, update, options)?
+}
+priv fn community_update(mut e: Environment, a: UserActor, community_id: i64, adding: bool) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    let i = found(try e.world.community_at(community_id))?
+    let c = bound_chat(mut e, a)?
+    let chat_id = e.world.chats[c].id
+    let here = e.world.communities[i].chat_ids.contains(chat_id)
+    if adding && !here { e.world.communities[i].chat_ids.push(chat_id) }
+    if !adding && here { e.world.communities[i].chat_ids = [id for id in e.world.communities[i].chat_ids if id != chat_id] }
+    e.world.chats[c].community_id = if adding { .Some(community_id) } else { .None }
+    let community = e.world.communities[i].as_community()
+    service_update(mut e, a) { m =>
+        if adding { m.community_chat_added = kept(aiogram.types.CommunityChatAdded { community: community.clone() }) } else { m.community_chat_removed = kept(aiogram.types.CommunityChatRemoved {}) }
+    }?
+}
+
+// -- business accounts
+
+/// Turns the business connection of this actor on, as its account's owner does, and feeds
+/// `business_connection`.
+pub fn UserActor.enable_business_connection(a: UserActor, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try connection_update(mut e, a, true) }?
+    deliver(a, update, options)?
+}
+pub fn UserActor.disable_business_connection(a: UserActor, options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try connection_update(mut e, a, false) }?
+    deliver(a, update, options)?
+}
+priv fn connection_update(mut e: Environment, a: UserActor, enabled: bool) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    let k = require_business(e, a)?
+    e.world.business_connections[k].is_enabled = enabled
+    // It names the account's owner whoever acts: a bound actor may be a customer of the account.
+    let owner = found(try e.world.user(e.world.business_connections[k].user_id))?.as_user()
+    let event = e.world.business_connections[k].as_business_connection(owner)
+    new_update(mut e.world) { u => u.business_connection = kept(event.clone()) }
+}
+priv fn require_business(e: Environment, a: UserActor) -> u64 fails { aiogram.Error } {
+    let .Some(id) = a.business else { fail setup_gap("This actor is not bound to a business connection; bind it with `.in_(chat, business: ...)`") }
+    found(try e.world.business_connection_at(id))?
+}
+/// The business account deletes messages: they leave the chat, and `deleted_business_messages` is fed.
+pub fn UserActor.delete_business_messages(a: UserActor, message_ids: [i64], options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try deleted_update(mut e, a, message_ids) }?
+    deliver(a, update, options)?
+}
+priv fn deleted_update(mut e: Environment, a: UserActor, message_ids: [i64]) -> aiogram.types.Update fails { aiogram.Error } {
+    check_actor(mut e, a)?
+    let k = require_business(e, a)?
+    let c = bound_chat(mut e, a)?
+    for id in message_ids { if e.world.chats[c].message_at(id) is .Some(_) { allowed(try e.world.chats[c].delete_message(id))? } }
+    let event = aiogram.types.BusinessMessagesDeleted { business_connection_id: e.world.business_connections[k].id.clone(), chat: e.world.chats[c].as_chat(), message_ids: message_ids.to_vec() }
+    new_update(mut e.world) { u => u.deleted_business_messages = kept(event.clone()) }
+}

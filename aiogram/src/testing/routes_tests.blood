@@ -1,0 +1,261 @@
+/// Where updates went, and what a test can say about it.
+namespace aiogram.testing.toolkit_tests
+
+/// A bot of several routers, whose texts say what happens to them.
+layer App.Routed: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage, std.sys.Clock, std.tasks.Tasks } {
+    fn routes(mut dp: aiogram.Router) {
+        dp.message.outer_middleware("gate")
+        dp.chat_member.register("on_user_joined")
+        let greetings = aiogram.Router.new("greetings")
+        greetings.message.register("on_start", [aiogram.filters.command("start")])
+        greetings.message.register("on_crash", [aiogram.filters.command("crash")])
+        greetings.message.register("on_cancel", [aiogram.filters.command("cancel")])
+        greetings.message.register("skipping", [.Magic(text_starts("/skip"))])
+        greetings.message.register("handling", [.Magic(text_starts("/skip on"))])
+        greetings.message.register("on_service", [.Magic(aiogram.magic.F.path("new_chat_members"))])
+        greetings.callback_query.register("on_press")
+        let fallback = aiogram.Router.new("fallback")
+        fallback.message.register("log_everything", [.Magic(text_starts("log"))])
+        let errors = aiogram.Router.new("errors")
+        errors.error.register("on_error", [.ExceptionType(aiogram.filters.ExceptionTypeFilter.new(["RuntimeError"]))])
+        dp.include_router(move greetings)
+        dp.include_router(move fallback)
+        dp.include_router(move errors)
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        match name {
+            "on_start" => { let _ = try std.tasks.sleep(std.time.millis(1)) },
+            "on_user_joined" => if ctx.get<bool>("nobody") == .Some(true) { return .Skip },
+            "on_service" => match ctx.get<str>("service") {
+                .Some(text) => fail .Raised { class: "RuntimeError", message: move text },
+                .None => return .Skip,
+            },
+            "on_crash" => fail .Raised { class: if ctx.get<str>("class") is .Some(class) { class } else { "KeyError" }, message: "no such player" },
+            "on_cancel" => return .Cancel,
+            "skipping" => return .Skip,
+            _ => {},
+        }
+        .Done
+    }
+    fn around(name: str, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome fails { aiogram.Error } {
+        let text = ctx.message()?.text ?? ""
+        if text == "swallow" { return .Done }
+        if text == "explode" { fail .Raised { class: "ValueError", message: "middleware exploded" } }
+        let outcome = next(mut ctx)
+        move outcome
+    }
+}
+priv fn text_starts(prefix: str) -> aiogram.magic.F { aiogram.magic.F.path("text").startswith(prefix) }
+priv fn last(env: aiogram.testing.BotTestEnvironment) -> aiogram.testing.RouteRecord needs { aiogram.testing.Env } {
+    env.last_route() ?? aiogram.testing.RouteRecord { update_id: -1 }
+}
+/// The handlers of some records, `-` where none ran: `on_start, -`.
+priv fn ran(records: [aiogram.testing.RouteRecord]) -> str { std.text.join([r.handler.clone() ?? "-" for r in records], ", ") }
+/// A bot whose handlers take time, in time that only the test moves.
+layer RoutedBench = { aiogram.testing.FakeTelegram.Simulated, App.Routed }
+
+test "a record names where an update went" {
+    provide { RoutedBench } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        assert s.env.last_route() is .None && s.env.routes().is_empty() && s.env.all_routes().is_empty()
+        assert wrong(try s.env.assert_handled_by("on_start")).contains("no update has been routed")
+        assert wrong(try s.env.assert_unhandled()).contains("no update has been routed")
+        s.env.assert_updates_handled()?
+
+        alice.send("/start")?
+        let route = last(s.env)
+        assert route.handled && route.handler == .Some("on_start") && route.router == .Some("greetings") && route.event_type == .Some("message") && route.exception is .None
+        assert s.env.handled_by("on_st")?.update_id == route.update_id
+        let elsewhere = wrong(try s.env.assert_handled_by("log_everything"))
+        assert elsewhere.starts_with("AssertionError: Expected the last trigger to be handled by 'log_everything', but its 1 update(s) went here:\n") && elsewhere.contains("on_start")
+        s.env.assert_updates_handled()?
+
+        alice.send("plain")?
+        let nowhere = last(s.env)
+        assert !nowhere.handled && nowhere.handler is .None && nowhere.router is .None && nowhere.describe().contains("NOT handled")
+        assert wrong(try s.env.assert_handled_by("on_start")).contains("NOT handled")
+
+        // A handler for everything is named, so a typo that ends there shows.
+        alice.send("log /stat")?
+        assert last(s.env).handler == .Some("log_everything") && last(s.env).router == .Some("fallback")
+
+        // A middleware that doesn't go on counts as handling, without a handler.
+        alice.send("swallow")?
+        assert last(s.env).handled && last(s.env).handler is .None
+
+        // The log is silent here; a type nobody knows is told there.
+        let _ = s.env.feed(aiogram.types.Update { update_id: 777 })?
+        assert last(s.env).update_id == 777 && last(s.env).event_type is .None && last(s.env).describe().contains("unknown type")
+        assert [r.handled for r in s.env.all_routes()] == [true, false, true, true, false]
+    }
+}
+
+test "a record keeps a failure, even one an error handler took" {
+    provide { RoutedBench } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        assert wrong(try alice.send("/crash", data: told("class", "ValueError"))) == "ValueError: no such player"
+        assert last(s.env).describe().contains("raised:  ValueError: no such player") && last(s.env).handler == .Some("on_crash")
+
+        let d = alice.send("/crash", data: told("class", "RuntimeError"))?
+        assert d.is_handled()
+        let taken = last(s.env)
+        assert !taken.handled && taken.handler == .Some("on_crash") && taken.router == .Some("greetings")
+        assert match taken.exception { .Some(e) => aiogram.error_class(e) == "RuntimeError" && e.to_text() == "no such player", .None => false }
+
+        assert wrong(try alice.send("explode")) == "ValueError: middleware exploded"
+        assert last(s.env).exception is .Some(_) && last(s.env).handler is .None
+    }
+}
+
+test "a handler that skips isn't named, one that cancels is" {
+    provide { RoutedBench } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        alice.send("/skip on")?
+        assert last(s.env).handler == .Some("handling") && last(s.env).exception is .None
+        alice.send("/skip it")?
+        let none = last(s.env)
+        assert !none.handled && none.handler is .None && none.router is .None && none.exception is .None
+        assert wrong(try alice.send("/cancel")).starts_with("CancelHandler")
+        assert last(s.env).handler == .Some("on_cancel") && last(s.env).exception is .Some(_)
+    }
+}
+
+test "what one action causes belongs together" {
+    provide { RoutedBench } {
+        let s = stage()?
+        let member = s.env.user(s.alice).in_(s.team)
+        member.join()?
+        // A join is two updates, and the bot handled one of them.
+        s.env.assert_handled_by("on_user_joined")?
+        assert last(s.env).handled && last(s.env).event_type == .Some("chat_member")
+        assert std.text.join([r.event_type.clone() ?? "" for r in s.env.routes()], ", ") == "chat_member, message"
+        let missing = wrong(try s.env.assert_handled_by("on_service"))
+        assert missing.contains("its 2 update(s) went here") && missing.contains("chat_member") && missing.contains("on_user_joined")
+        s.env.assert_updates_handled()?
+
+        // The failure of the other one is what last_route tells, as an error handler hides it.
+        member.join(data: told("service", "welcome pack failed"))?
+        assert last(s.env).event_type == .Some("message") && last(s.env).describe().contains("welcome pack failed")
+        assert s.env.handled_by("on_service")?.exception is .Some(_)
+
+        // Nobody handles either.
+        let data: Map<str, std.json.Value> = Map.new()
+        data.insert("nobody", .Bool(true))
+        member.join(data: move data)?
+        assert !last(s.env).handled && wrong(try s.env.assert_handled_by("on_user_joined")).contains("NOT handled")
+
+        s.env.user(s.alice).send("plain")?
+        assert s.env.routes().len() == 1 && !last(s.env).handled
+    }
+}
+
+test "a trigger groups what a test does by hand" {
+    provide { RoutedBench } {
+        let s = stage()?
+        s.env.trigger() { both =>
+            both.user(s.alice).send("/start")?
+            // A trigger inside joins the outer one.
+            both.trigger() { inner => inner.user(s.alice).send("small talk")? }?
+            both.user(s.alice).send("more small talk")?
+            assert both.routes().len() == 3
+        }?
+        assert s.env.routes().len() == 3 && last(s.env).handler == .Some("on_start")
+        s.env.assert_handled_by("on_start")?
+        s.env.user(s.alice).send("/start")?
+        assert s.env.routes().len() == 1 && [r.handled for r in s.env.all_routes()] == [true, false, false, true]
+
+        // An update that doesn't come through the environment is one thing by itself.
+        let _ = aiogram.testing.UnderTest.feed(s.env.bot(), aiogram.types.Update { update_id: 4242 }, Map.new())
+        assert s.env.routes().len() == 1 && last(s.env).update_id == 4242 && s.env.all_routes().len() == 5
+    }
+}
+
+test "what runs at once is told apart" {
+    provide { RoutedBench } {
+        let s = stage()?
+        s.env.trigger() { both =>
+            scope {
+                let one = fork { wrong(try both.user(s.alice).send("/start")) }
+                let other = fork { wrong(try both.user(s.alice).in_(s.team).send("log it")) }
+                let first = std.tasks.Task.join(move one)
+                let second = std.tasks.Task.join(move other)
+                assert first == .Ok("-") && second == .Ok("-")
+            }
+        }
+        // `/start` takes longer, so it is done last, whichever began first.
+        assert ran(s.env.routes()) == "log_everything, on_start"
+        for r in s.env.routes() {
+            let m = s.env.chat(if r.handler == .Some("on_start") { s.alice } else { s.team })?
+            assert m.messages.len() == 1
+        }
+
+        // What another task feeds stays out of an open trigger.
+        let outside = ""
+        s.env.trigger() { block =>
+            block.user(s.alice).send("/start first")?
+            scope {
+                let task = fork { wrong(try s.env.user(s.alice).in_(s.team).send("log elsewhere")) }
+                assert std.tasks.Task.join(move task) == .Ok("-")
+            }
+            outside = ran(s.env.routes())
+            block.user(s.alice).send("/start second")?
+            assert ran(block.routes()) == "on_start, on_start"
+        }?
+        assert outside == "log_everything"
+    }
+}
+
+test "every update is meant to be handled, or the test says otherwise" {
+    provide { RoutedBench } {
+        let s = stage()?
+        let alice = s.env.user(s.alice)
+        alice.send("/start")?
+        assert wrong(try s.env.assert_unhandled()).contains("were handled") && wrong(try s.env.assert_unhandled()).contains("on_start")
+        alice.send("hello")?
+        alice.send("/start")?
+        let report = wrong(try s.env.assert_updates_handled())
+        assert report.starts_with("AssertionError: 1 update(s) fed to this environment went unhandled or raised:\n") && report.contains("(message) was NOT handled") && report.contains("assert_unhandled()")
+
+        // Said of the last trigger, and only of it.
+        let fresh = stage()?
+        let bob = fresh.env.user(fresh.alice)
+        bob.send("hello")?
+        bob.send("again")?
+        fresh.env.assert_unhandled()?
+        assert lacks(wrong(try fresh.env.assert_updates_handled()), "1 update(s)") == ""
+
+        // A failure counts, one that was taken too; expecting it gives it to the test.
+        let failing = stage()?
+        failing.env.user(failing.alice).send("/crash", data: told("class", "RuntimeError"))?
+        assert wrong(try failing.env.assert_updates_handled()).contains("raised:  RuntimeError")
+        failing.env.assert_unhandled()?
+        let records = failing.env.unhandled()
+        assert records.len() == 1 && records[0].exception is .Some(_)
+        failing.env.assert_updates_handled()?
+
+        // One handled update makes up for an unhandled one beside it, and not for a failure.
+        let mixed = stage()?
+        mixed.env.trigger() { both =>
+            both.user(mixed.alice).send("/start")?
+            both.user(mixed.alice).send("service")?
+        }?
+        mixed.env.assert_updates_handled()?
+        mixed.env.trigger() { both =>
+            both.user(mixed.alice).send("/start")?
+            assert wrong(try both.user(mixed.alice).send("/crash")) == "KeyError: no such player"
+        }?
+        assert lacks(wrong(try mixed.env.assert_updates_handled()), "1 update(s)") == ""
+
+        // Inside a trigger it speaks of that trigger, what comes later included.
+        let inside = stage()?
+        inside.env.trigger() { block =>
+            block.user(inside.alice).send("hello")?
+            block.assert_unhandled()?
+            block.user(inside.alice).send("again")?
+        }?
+        inside.env.assert_updates_handled()?
+    }
+}

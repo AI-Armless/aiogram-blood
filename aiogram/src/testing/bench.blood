@@ -1,0 +1,42 @@
+/// The bot's program under test, for the layers of the toolkit.
+namespace aiogram.testing
+
+/// Holds the dispatcher of the program under test and runs updates through it.
+///
+/// [[build_environment]] puts a dispatcher in; tests use [[BotTestEnvironment.feed]].
+pub shareable service UnderTest {
+    fn install(move dispatcher: aiogram.Dispatcher)
+    fn feed(bot: aiogram.Bot, update: aiogram.types.Update, data: Map<str, std.json.Value>) -> aiogram.Outcome
+}
+
+priv linear struct Installed { dispatcher: Option<std.sync.Shared<aiogram.Dispatcher>> }
+priv fn Installed.take(mut i: Installed, move next: Option<std.sync.Shared<aiogram.Dispatcher>>) {
+    match move std.mem.replace(mut i.dispatcher, move next) { .Some(old) => std.sync.Shared.release(move old), .None => {} }
+}
+priv fn uninstall(move m: std.sync.Mutex<Installed>) {
+    let Installed { dispatcher } = std.sync.Mutex.into_inner(move m)
+    match move dispatcher { .Some(old) => std.sync.Shared.release(move old), .None => {} }
+}
+
+pub layer UnderTest.Real: UnderTest needs {
+    aiogram.App, aiogram.client.Session, std.sys.Clock, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, std.Log,
+} {
+    let current: std.sync.Mutex<Installed> = std.sync.Mutex.new(Installed { dispatcher: .None })
+    defer uninstall(move current)
+    fn install(move dispatcher: aiogram.Dispatcher) {
+        let ready = std.sync.Shared.new(move dispatcher)
+        current.with { mut i => i.take(.Some(move ready)) }
+    }
+    fn feed(bot: aiogram.Bot, update: aiogram.types.Update, data: Map<str, std.json.Value>) -> aiogram.Outcome {
+        // Shared and not locked: a handler may feed an update of its own, and tasks feed at once.
+        let held: Option<std.sync.Shared<aiogram.Dispatcher>> = current.with { mut i => match i.dispatcher { .Some(d) => .Some(d.share()), .None => .None } }
+        match move held {
+            .Some(d) => {
+                let outcome = d.with { dp => dp.feed_update(bot, update.clone(), data) }
+                std.sync.Shared.release(move d)
+                move outcome
+            },
+            .None => .Failed(.Misuse { message: "the test environment has no dispatcher" }),
+        }
+    }
+}

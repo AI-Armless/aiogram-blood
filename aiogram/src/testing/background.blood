@@ -1,0 +1,95 @@
+/// The program's own tasks: waiting until they are done, and stopping them.
+namespace aiogram.testing
+
+/// What runs beside the test, such as the timers or the queue of the program under test.
+///
+/// Python's toolkit finds the tasks a bot started by watching the event loop. In Blood a task belongs to
+/// the `scope` that forked it, so none is ever left behind, and a test names those it starts:
+///
+/// ```blood
+/// scope {
+///     let tasks = aiogram.testing.BackgroundTasks.new()
+///     defer tasks.close()
+///     tasks.add("night", fork { game.run_night()? })
+///     env.user(alice).send("/start")?
+///     env.wait_for_background_tasks(mut tasks)?
+/// }
+/// ```
+///
+/// A scope ends when its tasks did, so without [[BackgroundTasks.close]] or [[BotTestEnvironment.drain]] a
+/// test that failed would wait for a timer of an hour.
+pub linear struct BackgroundTasks { priv tasks: Vec<NamedTask> = [] }
+priv linear struct NamedTask { name: str, task: std.tasks.Task<(), aiogram.Error> }
+
+pub fn BackgroundTasks.new() -> BackgroundTasks { BackgroundTasks {} }
+/// Takes a task just forked. `name` is what a failure calls it. The task must be able to fail with an
+/// `aiogram.Error`, as everything that uses a bot is.
+pub fn BackgroundTasks.add(mut b: BackgroundTasks, name: str, move task: std.tasks.Task<(), aiogram.Error>) { b.tasks.push(NamedTask { name: name.clone(), task: move task }) }
+/// Cancels what still runs and forgets the rest.
+pub fn BackgroundTasks.close(move b: BackgroundTasks) needs { std.tasks.Tasks } {
+    let BackgroundTasks { tasks } = move b
+    for t in move tasks {
+        let NamedTask { name: _, task } = move t
+        std.tasks.Task.cancel(move task)
+    }
+}
+
+/// Takes out the tasks that are done, and adds the failures to `failures` as `  name: class: text`.
+priv fn BackgroundTasks.collect(mut b: BackgroundTasks, mut failures: Vec<str>) -> u64 needs { std.tasks.Tasks } {
+    let done: u64 = 0
+    let i: u64 = 0
+    while i < b.tasks.len() {
+        if !std.tasks.Task.is_finished(b.tasks[i].task) {
+            i += 1
+            continue
+        }
+        let NamedTask { name, task } = b.tasks.remove(i) catch { std.NotFound {} => break }
+        if std.tasks.Task.join(move task) is .Err(e) { failures.push("  $name: ${aiogram.error_class(e)}: ${e.to_text()}") }
+        done += 1
+    }
+    done
+}
+priv fn failed_tasks(failures: [str]) -> str { "${failures.len()} background task(s) ended with an exception:\n${std.text.join(failures.to_vec(), "\n")}" }
+
+/// Waits until the tasks are done, cancelling none, and returns how many it waited for.
+///
+/// A task that failed is a `BackgroundTaskError` that names it. After `timeout` seconds of the program's
+/// clock, by default the environment's `default_wait_timeout`, it fails with a `WaitTimeoutError` that
+/// names what still runs, and leaves it running.
+pub fn BotTestEnvironment.wait_for_background_tasks(env: BotTestEnvironment, mut tasks: BackgroundTasks, timeout: Option<f64> = .None) -> u64
+    needs { Env, std.sys.Clock, std.tasks.Tasks } fails { aiogram.Error }
+{
+    let limit = timeout ?? seconds_of(WaitOptions {})
+    let failures: Vec<str> = []
+    let waited: u64 = 0
+    let done = poll_until(limit, 0.01) { =>
+        waited += tasks.collect(mut failures)
+        if tasks.tasks.is_empty() { Option.Some(true) } else { .None }
+    }
+    if done is .None {
+        let names: Vec<str> = []
+        for t in tasks.tasks { names.push("  ${t.name}") }
+        names.sort()
+        let text = "Timed out after ${limit}s waiting for the bot's background tasks; ${names.len()} still running:\n${std.text.join(names, "\n")}\nNothing was cancelled. A task meant to run for the whole test is not one to wait for: wait_for() the state it should reach, and drain() it at the end."
+        if failures.len() > 0 { text.push("\n${failed_tasks(failures)}") }
+        fail timed_out(text)
+    }
+    if failures.len() > 0 { fail explained(raised("BackgroundTaskError", failed_tasks(failures), ["AssertionError", "Exception"])) }
+    waited
+}
+/// Cancels the tasks that still run and returns how many those were.
+///
+/// A task that had failed by itself is a `DrainedTaskError` that names it, so that a timer which died of a
+/// bug doesn't look like one that was stopped in time. What a task fails with because it is cancelled
+/// isn't told: Blood gives nothing back of a cancelled task. The `scope` waits until they have stopped.
+pub fn BotTestEnvironment.drain(_env: BotTestEnvironment, mut tasks: BackgroundTasks) -> u64 needs { Env, std.tasks.Tasks } fails { aiogram.Error } {
+    let failures: Vec<str> = []
+    let _ = tasks.collect(mut failures)
+    let running = tasks.tasks.len()
+    loop {
+        let NamedTask { name: _, task } = tasks.tasks.pop() catch { std.NotFound {} => break }
+        std.tasks.Task.cancel(move task)
+    }
+    if failures.len() > 0 { fail explained(raised("DrainedTaskError", failed_tasks(failures), ["BackgroundTaskError", "AssertionError", "Exception"])) }
+    running
+}

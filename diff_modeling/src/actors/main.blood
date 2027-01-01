@@ -1,0 +1,125 @@
+/// Answers one JSON line per JSON line of lives, for tools/diff_actors.py.
+namespace diff_modeling.actors
+
+/// A life: how the world starts, as in `diff_modeling`, and what happens in it.
+@derive(std.Json)
+pub struct Play {
+    pub life: diff_modeling.Life,
+    pub strategy: str = "",
+    pub no_fsm: bool = false,
+    pub service: bool = true,
+    pub acts: Vec<Act>,
+}
+/// One thing that happens. `op` is `actor`, `call`, `scene` or the name of something the test does.
+@derive(std.Json)
+pub struct Act {
+    pub op: str,
+    pub name: str = "",
+    pub user: i64 = 0,
+    pub chat: Option<i64> = .None,
+    pub topic: Option<i64> = .None,
+    pub general: bool = false,
+    pub business: Option<str> = .None,
+    pub anonymous: bool = false,
+    pub deliver: bool = true,
+    /// Whether the dispatcher's own middleware loses the update.
+    pub lost: bool = false,
+    pub script: Vec<Do> = [],
+    pub args: std.json.Value = .Null,
+    pub step: Option<diff_modeling.Step> = .None,
+}
+/// What one act answered and left behind.
+@derive(std.Json)
+pub struct Played {
+    pub answer: std.json.Value,
+    /// The updates the bot saw.
+    pub seen: Vec<std.json.Value>,
+    /// The calls it made, as they were recorded.
+    pub calls: Vec<std.json.Value>,
+    /// The routes of the last trigger and how many there were in the whole life.
+    pub routes: Vec<str>,
+    pub telling: str,
+    pub all_routes: u64,
+    pub changed: Map<str, std.json.Value>,
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    for line in input.lines() {
+        if line.is_empty() { continue }
+        let play = std.json.decode<Play>(line) catch { e => {
+            std.sys.Stdio.write_out("${std.json.encode("!job ${e.format_in(line)}")}\n")?
+            continue
+        } }
+        let log: Vec<std.json.Value> = []
+        let b = aiogram.testing.Blueprint.new()
+        for s in play.life.declare { log.push(diff_modeling.declare(mut b, s)) }
+        b.default = play.life.defaults()
+        provide { std.sys.Clock.Fixed, aiogram.testing.FakeTelegram, Seen.InMemory, App.Scripted } {
+            let o = play.life.options()
+            let env = aiogram.testing.build_environment(
+                mut b, clock_start: .Some(std.time.Timestamp { ns: play.life.start }), dispatcher: .Some(dispatcher(play.strategy, play.no_fsm)),
+                enforce_bot_rights: o.enforce_bot_rights, rate_limits: o.rate_limits, perturb_rejection_descriptions: o.perturb_rejection_descriptions,
+                deliver_service_messages_from_bots: play.service,
+            ) catch { e => {
+                log.push(.Str("!build $e"))
+                std.sys.Stdio.write_out("${std.json.encode(log)}\n")?
+                continue
+            } }
+            let seen: Map<str, str> = Map.new()
+            let calls: u64 = 0
+            log.push(aiogram.testing.to_value(Played { answer: .Null, seen: [], calls: [], routes: [], telling: "", all_routes: 0, changed: diff_modeling.changed(mut seen) }))
+            for act in play.acts {
+                let answer = perform(env, act) catch { e => .Str(diff_modeling.described(e)) }
+                let made: Vec<std.json.Value> = []
+                let entries = env.calls()
+                for i in calls..entries.len() { made.push(called(entries.entries()[i])) }
+                calls = entries.len()
+                log.push(std.json.Value.parse(std.json.encode(Played {
+                    answer: move answer, seen: Seen.drain(), calls: move made, routes: [shown(r) for r in env.routes()],
+                    telling: match env.last_route() { .Some(r) => r.describe(), .None => "" }, all_routes: env.all_routes().len(), changed: diff_modeling.changed(mut seen),
+                })) ?? .Null)
+            }
+        }
+        std.sys.Stdio.write_out("${std.json.encode(log)}\n")?
+    }
+}
+priv fn called(call: aiogram.client.Request) -> std.json.Value {
+    let pair: Vec<std.json.Value> = [.Str(call.method.clone()), diff_modeling.recorded(call)]
+    value(pair)
+}
+priv fn shown(r: aiogram.testing.RouteRecord) -> str {
+    "${r.update_id} ${r.event_type ?? "-"} ${r.handled} ${r.handler ?? "-"} ${r.router ?? "-"} ${match r.exception { .Some(e) => "${aiogram.error_class(e)}: $e", .None => "-" }}"
+}
+pub fn value<T: std.Json>(x: T) -> std.json.Value { aiogram.testing.to_value(x) }
+
+/// An argument by its name.
+pub fn arg<T: std.Json>(a: Act, name: str) -> Option<T> { match a.args.get_view(name) { .Some(v) if !v.is_null() => try aiogram.testing.from_value<T>(v.to_owned()), _ => .None } }
+pub fn text_arg(a: Act, name: str, otherwise: str = "") -> str { arg<str>(a, name) ?? otherwise.clone() }
+
+priv fn perform(env: aiogram.testing.BotTestEnvironment, a: Act) -> std.json.Value
+    needs { aiogram.testing.FakeTelegram, std.sys.Clock } fails { aiogram.Error }
+{
+    match a.op {
+        "actor" => {
+            let who = env.user(a.user)
+            if a.chat is .Some(chat) { who = who.in_(chat, topic: a.topic, general_topic: a.general, business: a.business.clone(), anonymous: a.anonymous) }
+            act(who, a)?
+        },
+        "call" => diff_modeling.perform(env.bot(), a.name, std.json.encode(a.args))?,
+        "scene" => {
+            let answer: std.json.Value = .Null
+            aiogram.testing.Env.with { e => { if a.step is .Some(s) { answer = diff_modeling.scene(mut e, s) } } }
+            move answer
+        },
+        "advance" => {
+            env.advance_time(std.time.Duration { ns: arg<i64>(a, "ns") ?? 0 })?
+            .Bool(true)
+        },
+        "feed" => {
+            let update = std.json.decode<aiogram.types.Update>(std.json.encode(a.args)) catch { e => fail .Misuse { message: "update: ${e.format()}" } }
+            outcome(env.feed(update, data_of(a))?)
+        },
+        _ => test_act(env, a)?,
+    }
+}

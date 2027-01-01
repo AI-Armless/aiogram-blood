@@ -1,0 +1,157 @@
+/// Waiting for what the program does by itself.
+///
+/// A bot with an engine of its own, such as timers or a queue with workers, changes the world after the
+/// trigger returned, while every look at the world is a snapshot. These functions look again and again,
+/// sleeping on the program's clock in between. With `std.sys.Clock.Test` a wait takes no real time, so
+/// use `std.sys.Clock.Live` when the work runs on other threads (`std.tasks.PoolTasks`).
+namespace aiogram.testing
+
+/// Messages to watch: a chat's, one of its topics' or what one user sees.
+@derive(Copy, Eq)
+pub enum Watch {
+    /// A chat's shared history; the id of a user is their private chat with the bot.
+    Chat(i64),
+    /// One topic of a forum, `.None` being the General one.
+    Topic { chat_id: i64, message_thread_id: Option<i64> },
+    /// The bot's ephemeral messages to one user of a group, which aren't in its shared history.
+    Ephemeral { chat_id: i64, receiver: i64 },
+}
+priv fn Watch.chat_id(w: Watch) -> i64 { match w { .Chat(id) => id, .Topic { chat_id, .. } | .Ephemeral { chat_id, .. } => chat_id } }
+priv fn Watch.messages(w: Watch) -> MessageView {
+    match w { .Chat(_) => .Chat, .Topic { message_thread_id, .. } => .Topic(message_thread_id), .Ephemeral { receiver, .. } => .Ephemeral(receiver) }
+}
+
+pub struct WaitOptions {
+    /// Seconds until the wait gives up; by default the environment's `default_wait_timeout`.
+    pub timeout: Option<f64> = .None,
+    /// Seconds between two looks.
+    pub interval: f64 = 0.01,
+    /// What to show when the wait fails. The answer to "why did it never become true" is mostly in what
+    /// the bot said instead.
+    pub watch: Vec<Watch> = [],
+}
+
+/// Looks with `find` until it gives something, or gives `.None` after `timeout` seconds of the program's
+/// clock.
+///
+/// It looks once before any sleeping, so what is already true costs nothing, and once more at the
+/// deadline. The last sleep is cut short to end there.
+pub fn poll_until<T>(timeout: f64, interval: f64, find: () -> Option<T> fails E) -> Option<T> needs { std.sys.Clock } fails E {
+    let start = std.sys.Clock.now()
+    let slept = 0.0
+    loop {
+        if find()? is .Some(x) { break .Some(x) }
+        // A clock that stands still, such as `Clock.Fixed`, is measured by what was slept on it.
+        let gone = std.num.max((std.sys.Clock.now() - start).to_f64() / 1_000_000_000.0, slept)
+        if gone >= timeout { break .None }
+        let step = std.num.max(std.num.min(interval, timeout - gone), 0.000_001)
+        std.sys.Clock.sleep(std.time.nanos((step * 1_000_000_000.0).to_u64()))
+        slept += step
+    }
+}
+
+priv fn seconds_of(options: WaitOptions) -> f64 needs { Env } {
+    let seconds = options.timeout ?? 0.0
+    if options.timeout is .None { Env.with { e => seconds = e.world.default_wait_timeout } }
+    seconds
+}
+
+/// Waits until `ready` gives `true`: `env.wait_for("night to fall") { => game.is_night() }?`.
+///
+/// `description` says what is awaited when it never comes, which a closure can't say about itself.
+/// Fails with a `WaitTimeoutError`.
+pub fn BotTestEnvironment.wait_for(env: BotTestEnvironment, description: str, options: WaitOptions = WaitOptions {}, ready: () -> bool fails E)
+    needs { Env, std.sys.Clock } fails { aiogram.Error, E }
+{
+    env.wait_for_value(description, options) { => if ready()? { .Some(()) } else { .None } }?
+}
+/// Waits until `find` finds something and returns it:
+/// `let victim = env.wait_for_value("a victim") { => game.find_victim() }?`.
+pub fn BotTestEnvironment.wait_for_value<T>(env: BotTestEnvironment, description: str, options: WaitOptions = WaitOptions {}, find: () -> Option<T> fails E) -> T
+    needs { Env, std.sys.Clock } fails { aiogram.Error, E }
+{
+    let timeout = seconds_of(options)
+    let watched = env.viewed(options.watch)?
+    if poll_until(timeout, options.interval, find)? is .Some(x) { return x }
+    let lines: Vec<str> = ["Timed out after ${timeout}s waiting for $description."]
+    for w in watched { lines.push(env.shown(w)) }
+    fail env.gave_up(move lines)
+}
+/// Opens what is to be watched, so a chat that doesn't exist is an error at once.
+priv fn BotTestEnvironment.viewed(env: BotTestEnvironment, watch: [Watch]) -> Vec<Watch> needs { Env } fails { aiogram.Error } {
+    for w in watch {
+        let _ = env.chat(w.chat_id())?
+        if w is .Topic { chat_id, message_thread_id } { let _ = env.topic(chat_id, message_thread_id)? }
+    }
+    watch.to_vec()
+}
+priv fn BotTestEnvironment.shown(env: BotTestEnvironment, w: Watch) -> str needs { Env } {
+    let out = ""
+    Env.with { e => { if e.world.find_chat(w.chat_id()) is .Some(c) { out = "In ${e.world.chats[c].view_label(w.messages())}: ${e.world.chats[c].describe_messages(w.messages())}" } } }
+    move out
+}
+/// A timeout, with the declared answers that never matched: the most common cause of a message that
+/// never arrived.
+priv fn BotTestEnvironment.gave_up(env: BotTestEnvironment, move lines: Vec<str>) -> aiogram.Error needs { Env } {
+    let unfired = unfired_answers()
+    if unfired.len() > 0 { lines.push(move unfired) }
+    timed_out(std.text.join(lines, "\n"))
+}
+priv fn timed_out(message: str) -> aiogram.Error needs { Env } { explained(raised("WaitTimeoutError", message, ["AssertionError", "Exception"])) }
+
+/// Waits until a message that `matches` accepts is in a chat, and returns the newest one:
+/// `env.wait_for_message(.Chat(team), "the dawn message") { m => m.text == .Some("Dawn") }?`.
+///
+/// Messages that are there already count, so a test never races the message it waits for.
+pub fn BotTestEnvironment.wait_for_message(
+    env: BotTestEnvironment, in_chat: Watch, description: str = "any message", options: WaitOptions = WaitOptions {}, matches: (aiogram.types.Message) -> bool,
+) -> aiogram.types.Message needs { Env, std.sys.Clock } fails { aiogram.Error } {
+    let timeout = seconds_of(options)
+    let _ = env.viewed([in_chat])?
+    let found = poll_until(timeout, options.interval) { => newest_in(in_chat, matches) }
+    if move found is .Some(m) { return m }
+    let text = ""
+    Env.with { e => { if e.world.find_chat(in_chat.chat_id()) is .Some(c) { text = e.world.chats[c].wait_timeout(in_chat.messages(), description, timeout).message } } }
+    fail timed_out(text)
+}
+priv fn newest_in(w: Watch, matches: (aiogram.types.Message) -> bool) -> Option<aiogram.types.Message> needs { Env } {
+    let newest: Option<aiogram.types.Message> = .None
+    Env.with { e => { if e.world.find_chat(w.chat_id()) is .Some(c) { newest = e.world.chats[c].newest_match(w.messages(), matches) } } }
+    move newest
+}
+
+/// Waits until every one of the chats holds a message `matches` accepts, and returns them by chat:
+/// `env.wait_for_message_in([.Chat(alice), .Chat(bob)], "the night keyboard") { m => m.reply_markup is .Some(_) }?`.
+///
+/// It watches them all together, so a failure names every chat that is still missing one and shows only
+/// those. A chat can be watched once.
+pub fn BotTestEnvironment.wait_for_message_in(
+    env: BotTestEnvironment, chats: [Watch], description: str = "any message", options: WaitOptions = WaitOptions {}, matches: (aiogram.types.Message) -> bool,
+) -> Map<i64, aiogram.types.Message> needs { Env, std.sys.Clock } fails { aiogram.Error } {
+    let timeout = seconds_of(options)
+    let views = env.viewed(chats)?
+    for i in 0..views.len() {
+        for j in 0..i {
+            if views[i].chat_id() == views[j].chat_id() {
+                fail explained(setup_gap("${env.label(views[j])} and ${env.label(views[i])} would both be reported under chat id ${views[i].chat_id()}, so the returned mapping cannot hold them both. Wait on them separately, or watch the chat once."))
+            }
+        }
+    }
+    let all: Map<i64, aiogram.types.Message> = Map.new()
+    let done = poll_until(timeout, options.interval) { =>
+        all = Map.new()
+        for w in views { if newest_in(w, matches) is .Some(m) { all.insert(w.chat_id(), m.clone()) } }
+        // No chats at all is a list the test got wrong, and not a wait that is over.
+        if views.len() > 0 && all.len() == views.len() { Option.Some(true) } else { .None }
+    }
+    if done is .Some(_) { return move all }
+    let missing = [w for w in views if newest_in(w, matches) is .None]
+    let lines: Vec<str> = ["Timed out after ${timeout}s waiting for $description in all ${views.len()} watched chat(s). Still missing in ${std.text.join([env.label(w) for w in missing], ", ")}:"]
+    for w in missing { lines.push(env.shown(w)) }
+    fail env.gave_up(move lines)
+}
+priv fn BotTestEnvironment.label(env: BotTestEnvironment, w: Watch) -> str needs { Env } {
+    let out = ""
+    Env.with { e => { if e.world.find_chat(w.chat_id()) is .Some(c) { out = e.world.chats[c].view_label(w.messages()) } } }
+    move out
+}

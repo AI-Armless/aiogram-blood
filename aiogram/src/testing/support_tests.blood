@@ -1,0 +1,166 @@
+/// A bot, a small Telegram and a few helpers the tests of actors and environments share.
+namespace aiogram.testing.toolkit_tests
+
+/// One call of a handler.
+struct Note {
+    handler: str,
+    event: std.json.Value,
+    user: Option<i64> = .None,
+    chat: Option<i64> = .None,
+}
+shareable service Notes {
+    fn add(note: Note)
+    fn all() -> Vec<Note>
+}
+layer Notes.InMemory: Notes {
+    let notes: std.sync.Mutex<Vec<Note>> = std.sync.Mutex.new([])
+    fn add(note: Note) { notes.with { n => n.push(note.clone()) } }
+    fn all() -> Vec<Note> {
+        let out: Vec<Note> = []
+        notes.with { n => out = n.clone() }
+        move out
+    }
+}
+
+/// Takes every update and notes it. `data` may tell a handler more to do: to `answer` in the chat, to
+/// `fail` with a `ValueError`, to put the actor into a `state`.
+layer App.Listener: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage, std.sys.Clock, Notes } {
+    fn routes(mut dp: aiogram.Router) {
+        for event_type in aiogram.event_types() { if event_type != "error" { listen(mut dp, event_type) } }
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        let event = ctx.event_value().to_owned()
+        let chat = ctx.event_context.chat_id()
+        Notes.add(Note { handler: name.clone(), event: move event, user: ctx.event_context.user_id(), chat })
+        if ctx.get<str>("state") is .Some(value) && ctx.state is .Some(state) { state.set_raw_state(.Some(value))? }
+        if ctx.get<str>("answer") is .Some(text) && chat is .Some(id) {
+            let _ = ctx.bot.send_message(chat_id: .Some(.Id(id)), text: move text)?
+        }
+        if ctx.get<str>("fail") is .Some(text) { fail .Raised { class: "ValueError", message: move text } }
+        .Done
+    }
+}
+/// Registers a handler named as the event type.
+fn listen(mut dp: aiogram.Router, event_type: str) {
+    match event_type {
+        "message" => dp.message.register("message"),
+        "edited_message" => dp.edited_message.register("edited_message"),
+        "channel_post" => dp.channel_post.register("channel_post"),
+        "edited_channel_post" => dp.edited_channel_post.register("edited_channel_post"),
+        "inline_query" => dp.inline_query.register("inline_query"),
+        "chosen_inline_result" => dp.chosen_inline_result.register("chosen_inline_result"),
+        "callback_query" => dp.callback_query.register("callback_query"),
+        "shipping_query" => dp.shipping_query.register("shipping_query"),
+        "pre_checkout_query" => dp.pre_checkout_query.register("pre_checkout_query"),
+        "poll" => dp.poll.register("poll"),
+        "poll_answer" => dp.poll_answer.register("poll_answer"),
+        "my_chat_member" => dp.my_chat_member.register("my_chat_member"),
+        "chat_member" => dp.chat_member.register("chat_member"),
+        "chat_join_request" => dp.chat_join_request.register("chat_join_request"),
+        "message_reaction" => dp.message_reaction.register("message_reaction"),
+        "message_reaction_count" => dp.message_reaction_count.register("message_reaction_count"),
+        "chat_boost" => dp.chat_boost.register("chat_boost"),
+        "removed_chat_boost" => dp.removed_chat_boost.register("removed_chat_boost"),
+        "deleted_business_messages" => dp.deleted_business_messages.register("deleted_business_messages"),
+        "business_connection" => dp.business_connection.register("business_connection"),
+        "edited_business_message" => dp.edited_business_message.register("edited_business_message"),
+        "business_message" => dp.business_message.register("business_message"),
+        "purchased_paid_media" => dp.purchased_paid_media.register("purchased_paid_media"),
+        "guest_message" => dp.guest_message.register("guest_message"),
+        "managed_bot" => dp.managed_bot.register("managed_bot"),
+        "subscription" => dp.subscription.register("subscription"),
+        "stopped_message_generation" => dp.stopped_message_generation.register("stopped_message_generation"),
+        "widget_query" => dp.widget_query.register("widget_query"),
+        "shared_widget_query" => dp.shared_widget_query.register("shared_widget_query"),
+        // An update this list misses goes unhandled, and the test of all update kinds says so.
+        _ => {},
+    }
+}
+/// Everything but the bot.
+layer Bench = { std.sys.Clock.Test, aiogram.testing.FakeTelegram, Notes.InMemory }
+
+/// Alice, their private chat, the supergroup Team with Alice as an administrator, and a business
+/// connection of Alice: what the fixtures of `tests/test_testing/conftest.py` declare.
+struct Stage {
+    env: aiogram.testing.BotTestEnvironment,
+    alice: i64,
+    team: i64,
+    connection: str,
+}
+fn declared() -> (aiogram.testing.Blueprint, i64, i64, str) fails { aiogram.testing.DeclarationError } {
+    let b = aiogram.testing.Blueprint.new()
+    let alice = b.add_user("Alice", username: .Some("alice"))?
+    b.add_private_chat(alice)?
+    let team = b.add_supergroup("Team", members: [(alice, "administrator")])?
+    let connection = b.add_business_connection(alice)
+    (move b, alice, team, move connection)
+}
+fn stage(move options: aiogram.testing.BuildOptions = aiogram.testing.BuildOptions {}) -> Stage
+    needs { aiogram.testing.Env, aiogram.testing.UnderTest, aiogram.App, std.sys.Clock } fails { aiogram.Error, aiogram.testing.DeclarationError }
+{
+    let (b, alice, team, connection) = declared()?
+    let env = aiogram.testing.build_environment(mut b, move options)?
+    Stage { env: move env, alice, team, connection: move connection }
+}
+
+/// What the handler of an event type saw in a field, one event after the other: `saw("message", "from.id")`.
+fn saw(handler: str, path: str) -> str needs { Notes } {
+    std.text.join([field(n.event, path) for n in Notes.all() if n.handler == handler], ", ")
+}
+/// A field of an event as text, `-` for a missing one.
+fn field(event: std.json.Value, path: str) -> str {
+    let at = event.clone()
+    for part in std.text.split(path, ".") {
+        let index: Option<u64> = try std.num.parse_u64(part)
+        let next: Option<std.json.Value> = match index {
+            .Some(i) => match at { .List(items) if i < items.len() => .Some(items[i].clone()), _ => .None },
+            .None => match at.get_view(part) { .Some(v) => .Some(v.to_owned()), .None => .None },
+        }
+        at = (move next) ?? return "-"
+    }
+    at.as_str() ?? std.json.encode(at)
+}
+/// Entries of `ctx.data`.
+fn told(key: str, value: str) -> Map<str, std.json.Value> {
+    let data: Map<str, std.json.Value> = Map.new()
+    data.insert(key.clone(), .Str(value.clone()))
+    move data
+}
+/// What went wrong, with Python's class: `WorldLookupError: ...`, and `-` when nothing did.
+fn wrong<T>(move r: Result<T, aiogram.Error>) -> str {
+    match move r { .Ok(_) => "-", .Err(e) => "${aiogram.error_class(e)}: ${e.to_text()}" }
+}
+/// The rejection an answer of Telegram was made from, by name.
+fn rejected<T>(move r: Result<T, aiogram.Error>) -> str {
+    match move r {
+        .Ok(_) => "-",
+        .Err(.Api(e)) => match aiogram.testing.rejections.rejection_of(e) { .Some(rejection) => rejection.name.clone(), .None => "? ${e.message}" },
+        .Err(e) => "? ${e.to_text()}",
+    }
+}
+fn inline(text: str, data: str) -> aiogram.types.InlineKeyboardMarkup {
+    aiogram.types.InlineKeyboardMarkup { inline_keyboard: [[aiogram.types.InlineKeyboardButton { text: text.clone(), callback_data: .Some(data.clone()) }]] }
+}
+/// Sends a message with one button as the bot.
+fn offer(env: aiogram.testing.BotTestEnvironment, chat: i64, text: str, data: str) -> aiogram.types.Message
+    needs { aiogram.testing.Env, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error }
+{
+    env.bot().send_message(chat_id: .Some(.Id(chat)), text: text.clone(), reply_markup: .Some(aiogram.types.Ref.new(.InlineKeyboardMarkup(inline("Go", data)))))?
+}
+/// The text when it lacks a part, so that a failing `assert lacks(text, part) == ""` shows it.
+fn lacks(text: str, part: str) -> str { if text.contains(part) { "" } else { "`$text` lacks `$part`" } }
+/// Changes someone's membership behind the bot's back.
+fn amend(env: aiogram.testing.BotTestEnvironment, chat: i64, user: i64, change: (mut aiogram.testing.MemberState) -> ()) needs { aiogram.testing.Env } {
+    env.world() { w => { if w.find_chat(chat) is .Some(c) {
+        let m = w.member_at(c, user)
+        change(mut w.chats[c].members[m])
+    } } }
+}
+/// Administrator rights with some of them changed.
+fn rights(change: (mut aiogram.types.ChatAdministratorRights) -> ()) -> aiogram.types.ChatAdministratorRights {
+    let r = aiogram.testing.administrator_rights()
+    change(mut r)
+    move r
+}
+/// How many updates the handlers saw.
+fn notes() -> u64 needs { Notes } { Notes.all().len() }
