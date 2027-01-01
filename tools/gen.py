@@ -177,6 +177,80 @@ def union(u):
         o += "    }\n}\n"
     return o
 
+# --- shortcuts such as Message.answer -----------------------------------------------------------
+API = {m["api"]: m for m in D["methods"]}
+EXPR = {  # Python fill expression -> (Blood expression, IR kind, optional?)
+    "self.chat.id": ("m.chat.id", "i64", False), "self.id": ("m.id", None, False),
+    "self.business_connection_id": ("m.business_connection_id", "str", True),
+    "self.as_reply_parameters()": ("m.as_reply_parameters()", "obj", False),
+    "self.as_ephemeral_message_parameters()": ("m.as_ephemeral_message_parameters()", "obj", True),
+    "self.message_thread_id if self.is_topic_message else None": ("(if m.is_topic_message == .Some(true) { m.message_thread_id } else { .None })", "i64", True),
+    "self.direct_messages_topic.topic_id if self.direct_messages_topic else None": ("(match m.direct_messages_topic { .Some(t) => .Some(Ref.view(t).topic_id), .None => .None })", "i64", True),
+    "self.user_chat_id": ("m.user_chat_id", "i64", False), "self.message_id": ("m.message_id", "i64", False),
+    "self.receiver_user.id": ("receiver_user_id", "i64", False), "self.ephemeral_message_id": ("ephemeral_message_id", "i64", False),
+    "self.from_user.id": ("m.from_user.id", "i64", False), "self.query_id": ("query_id", "str", False),
+    "self.file_id": ("m.file_id", "str", False), "self.guest_query_id": ("guest_query_id", "str", False), "None": (".None", None, True)}
+import ast
+def guards(code):
+    out = ""
+    for a in ast.parse(code).body:
+        name = a.test.left.attr; msg = s(a.msg.value)
+        if name == "chat": continue  # `chat` is a required field
+        if isinstance(a.test.ops[0], ast.Is): out += f"    if m.{name} is .Some(_) {{ fail .Misuse {{ message: {msg} }} }}\n"
+        elif name == "receiver_user": out += f"    let receiver_user_id = match m.receiver_user {{ .Some(u) => Ref.view(u).id, .None => fail .Misuse {{ message: {msg} }} }}\n"
+        else: out += f"    let {name} = match m.{name} {{ .Some(v) => v.clone(), .None => fail .Misuse {{ message: {msg} }} }}\n"
+    return out
+def filled(f, e, owner):
+    x, k, optional = EXPR[e]
+    if k is None and e == "self.id": k = next(g["t"]["k"] for g in TY[owner]["fields"] if g["name"] == "id")
+    t = f["t"]; opt = t["k"] == "opt"; inner = t["of"] if opt else t
+    if e == "None": return ".None"
+    if k == "obj": return x if optional else f".Some(Ref.new({x}))" if opt else x
+    if inner["k"] == "union" and inner["n"] == "ChatIdUnion":
+        assert not optional, (f, e); x = f"ChatIdUnion.Id({x})"
+    elif k == "str": x += ".clone()"
+    if optional: assert opt, (f, e); return x
+    return f".Some({x})" if opt else x
+def shortcut(owner, name, a):
+    m = API[a["method"]]; g = guards(a["code"])
+    rest = [f for f in m["fields"] if f["d"] is None and f["name"] not in a["fill"]]
+    args = "".join(f", move {ident(f['name'])}: {ty(f['t'], m['name'])}" for f in rest)
+    o = f"/// Shortcut for [[aiogram.methods.{m['name']}]] with {', '.join('`'+k+'`' for k in a['fill'])} filled in.\n"
+    o += f"pub fn {owner}.{ident(name)}(m: {owner}{args}) -> aiogram.methods.{m['name']}" + (" fails { aiogram.Error }" if g else "") + " {\n" + g
+    o += f"    aiogram.methods.{m['name']} {{\n" + "".join(f"        {ident(f['name'])}: move {ident(f['name'])},\n" for f in rest)
+    byname = {f["name"]: f for f in m["fields"]}
+    o += "".join(f"        {ident(k)}: {filled(byname[k], str(v), owner)},\n" for k, v in a["fill"].items()) + "    }\n}\n\n"
+    return o
+
+# --- events ------------------------------------------------------------------------------------
+EVT = {f["name"]: f["t"]["of"]["n"] for f in TY["Update"]["fields"] if f["name"] != "update_id"}
+def events():
+    o = "/// Name of the update's event, such as `message`; `.None` when this version doesn't know it.\npub fn Update.event_type(u: Update) -> Option<str> {\n"
+    o += "".join(f"    if u.{e} is .Some(_) {{ return .Some({s(e)}) }}\n" for e in D["events"]) + "    .None\n}\n\n"
+    o += "/// The type of content in the message, one of [[aiogram.enums.ContentType]].\npub fn Message.content_type(m: Message) -> str {\n"
+    mf = {f["name"]: f["t"] for f in TY["Message"]["fields"]}
+    for a, c in D["content_types"]:
+        t = mf[a]["of"]["k"]
+        cond = f"m.{a} is .Some(v) && " + {"str": "v.len() > 0", "list": "v.len() > 0", "i64": "v != 0", "bool": "v"}.get(t, "true")
+        if t not in ("str", "list", "i64", "bool"): cond = f"m.{a} is .Some(_)"
+        o += f"    if {cond} {{ return aiogram.enums.ContentType.{c} }}\n"
+    o += "    aiogram.enums.ContentType.UNKNOWN\n}\n"
+    write("types/events.blood", "aiogram.types", o)
+    c, groups = "", collections.OrderedDict()
+    for e in D["events"]: groups.setdefault(EVT[e], []).append(e)
+    for t, es in groups.items():
+        n = snake(t)
+        c += f"/// The event being handled, when it is a `{t}` ({', '.join(es)}); fails with `.Misuse` otherwise.\npub fn Context.{n}(c: Context) -> view types.{t} from {{ c }} fails {{ Error }} {{\n"
+        for e in es: c += f"    if c.event_type == {s(e)} && c.update.{e}.view_of() is .Some(v) {{ return types.Ref.view(v) }}\n"
+        c += f"    fail .Misuse {{ message: \"the event is `${{c.event_type}}`, not a {t}\" }}\n}}\n\n"
+    write("dispatcher/context_events.blood", "aiogram", c)
+    r = "/// Groups handlers, filters and middlewares, and can include other routers.\n///\n/// It is plain data: handlers, middlewares and custom filters are names that the program's\n/// [[App]] turns into calls.\npub struct Router {\n    /// Name for debugging.\n    pub name: str = \"router\",\n"
+    r += "".join(f"    pub {e}: Observer = Observer {{}},\n" for e in D["events"])
+    r += "    /// Errors raised by handlers (`router.errors`).\n    pub error: Observer = Observer {},\n    pub startup: Vec<str> = [],\n    pub shutdown: Vec<str> = [],\n    pub sub_routers: Vec<Router> = [],\n}\n\n"
+    r += "/// The observer of one event type, such as `message` or `error`.\npub fn Router.observer(r: Router, event_type: str) -> Option<view Observer> from { r } {\n    match event_type {\n" + "".join(f"        {s(e)} => .Some(r.{e}),\n" for e in D["events"] + ["error"]) + "        _ => .None,\n    }\n}\n\n"
+    r += "/// Every event type a router can observe, `error` last.\npub fn event_types() -> Vec<str> {\n    [" + ", ".join(s(e) for e in D["events"] + ["error"]) + "]\n}\n"
+    write("dispatcher/router_events.blood", "aiogram", r)
+
 HEAD = "// Code generated by tools/gen.py from aiogram {} (Bot API {}). Do not edit.\n".format(D["version"], D["api_version"])
 def write(path, ns, body):
     p = os.path.join(ROOT, "aiogram", "src", path); os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -187,6 +261,9 @@ def main():
         write(f"types/{snake(t['name'])}.blood", "aiogram.types", struct(t, None, "aiogram.types.") + (prepare_fn(t, "aiogram.types.") if t["name"] in NEED else ""))
     for n, u in UN.items():
         if n not in HAND_UNIONS: write(f"types/{snake(n)}.blood", "aiogram.types", union(u))
+    for owner, al in SHORT.items():
+        write(f"types/{snake(owner)}_shortcuts.blood", "aiogram.types", "".join(shortcut(owner, k, a) for k, a in al.items()))
+    events()
     bot = ""
     for m in D["methods"]:
         ret = ty(m["returns"]); n = m["name"]

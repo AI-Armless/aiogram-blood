@@ -8,6 +8,10 @@ pub struct Ref<T> { priv inner: Box<T> }
 pub fn Ref.new<T>(move value: T) -> Ref<T> { Ref<T> { inner: Box.new(move value) } }
 /// Borrows the object.
 pub fn Ref.view<T>(r: Ref<T>) -> view T from { r } { r.inner.view() }
+/// Borrows an optional object: `if peek(message.from_user) is .Some(user) { user.id }`.
+pub fn peek<T>(o: Option<Ref<T>>) -> Option<view T> from { o } {
+    match o.view_of() { .Some(r) => .Some(Ref.view(r)), .None => .None }
+}
 /// Takes the object out.
 pub fn Ref.into_inner<T>(move r: Ref<T>) -> T {
     let Ref { inner } = move r

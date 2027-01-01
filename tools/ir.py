@@ -143,6 +143,14 @@ for n, u in UNIONS.items():
 for n in E.__all__:
     c = getattr(E, n)
     ir["enums"].append({"name": n, "doc": doc(c), "int": issubclass(c, int), "members": [[k, v.value] for k, v in c.__members__.items()]})
+
+# Event types in the order `Update.event_type` looks at them.
+import ast, textwrap
+_src = textwrap.dedent(inspect.getsource(T.Update.event_type.fget))
+ir["events"] = [n.test.attr for n in ast.walk(ast.parse(_src)) if isinstance(n, ast.If) and isinstance(n.test, ast.Attribute)]
+assert set(ir["events"]) == set(T.Update.model_fields) - {"update_id"}
+_src = textwrap.dedent(inspect.getsource(T.Message.content_type.fget))
+ir["content_types"] = [[n.test.attr, n.body[0].value.attr] for n in ast.walk(ast.parse(_src)) if isinstance(n, ast.If)]
 for k, (ms, wh) in missing.items(): print("UNNAMED UNION", [getattr(m, "__name__", m) for m in ms], wh, file=sys.stderr)
 json.dump(ir, open(sys.argv[1], "w"), indent=1, ensure_ascii=False)
 print(len(ir["types"]), "types", len(ir["methods"]), "methods", len(ir["unions"]), "unions", len(ir["enums"]), "enums", sum(len(t["fields"]) for t in ir["types"]), sum(len(t["fields"]) for t in ir["methods"]), file=sys.stderr)

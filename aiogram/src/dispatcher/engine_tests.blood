@@ -1,0 +1,80 @@
+namespace aiogram.engine_tests
+
+layer App.Onion: aiogram.App {
+    fn routes(mut dp: aiogram.Router) {
+        dp.message.outer_middleware("outer")
+        dp.message.middleware("inner")
+        dp.message.register("first", [.Custom("adds")])
+        let child = aiogram.Router.new("child")
+        child.message.middleware("child-inner")
+        child.message.register("second", [.Custom("no")])
+        child.message.register("third")
+        dp.include_router(move child)
+    }
+    fn check(name: str, mut ctx: aiogram.Context) -> bool {
+        note(mut ctx, "check $name")
+        name == "adds"
+    }
+    fn around(name: str, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome) -> aiogram.Outcome {
+        note(mut ctx, "+$name")
+        ctx.put("from_$name", true)
+        let result = next(mut ctx)
+        note(mut ctx, "-$name")
+        move result
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        let seen = [k.clone() for k in ctx.data.keys_view()]
+        seen.sort()
+        note(mut ctx, "$name(${std.text.join(seen, " ")}) in ${ctx.router}")
+        if name == "first" { return .Skip }
+        if ctx.message()?.text == .Some("boom") { fail .Misuse { message: "boom" } }
+        .Done
+    }
+}
+// The log lives in the update's text-free corner that no scope restores.
+priv fn note(mut ctx: aiogram.Context, line: str) {
+    ctx.raw_state = .Some("${ctx.raw_state ?? ""}$line\n")
+}
+
+priv fn context(text: str) -> aiogram.Context fails { aiogram.Error, std.json.Bad } {
+    let raw = "{\"update_id\":1,\"message\":{\"message_id\":1,\"date\":1,\"chat\":{\"id\":1,\"type\":\"private\"},\"text\":\"$text\"}}"
+    aiogram.Context {
+        bot: aiogram.Bot.new("42:TEST")?, update: std.json.decode(raw)?, raw: std.json.Value.parse(raw)?, event_type: "message",
+    }
+}
+
+test "middlewares wrap handlers as an onion and data stays in its scope" {
+    provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Onion } {
+        let dp = aiogram.Router.new("root")
+        aiogram.App.routes(mut dp)
+        let ctx = context("hi")?
+        let r = dp.propagate_event("message", [], mut ctx)
+        assert r is .Done
+        assert ctx.raw_state == .Some("""
+            +outer
+            check adds
+            +inner
+            first(from_inner from_outer) in root
+            -inner
+            check no
+            +inner
+            +child-inner
+            third(from_child-inner from_inner from_outer) in child
+            -child-inner
+            -inner
+            -outer
+
+            """)
+        assert ctx.data.len() == 0
+        assert dp.resolve_used_update_types() == ["message"]
+    }
+}
+
+test "a failing handler is reported as an outcome" {
+    provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Onion } {
+        let dp = aiogram.Router.new("root")
+        aiogram.App.routes(mut dp)
+        let ctx = context("boom")?
+        assert dp.propagate_event("message", [], mut ctx) is .Failed(.Misuse { message }) && message == "boom"
+    }
+}

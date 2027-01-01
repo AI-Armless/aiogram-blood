@@ -1,0 +1,5 @@
+// Placeholders for the hand-written methods of the types; ported in types/extras.blood.
+namespace aiogram.types
+pub fn Message.as_reply_parameters(m: Message) -> ReplyParameters { ReplyParameters { message_id: .Some(m.message_id) } }
+pub fn InaccessibleMessage.as_reply_parameters(m: InaccessibleMessage) -> ReplyParameters { ReplyParameters { message_id: .Some(m.message_id) } }
+pub fn Message.as_ephemeral_message_parameters(_m: Message) -> Option<Ref<EphemeralMessageParameters>> { .None }

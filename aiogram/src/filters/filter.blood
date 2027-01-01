@@ -1,0 +1,73 @@
+namespace aiogram
+
+/// A condition on an event. Built-in filters are data; a filter of your own is a name that
+/// [[App.check]] runs.
+pub enum Filter {
+    Command(filters.Command),
+    State(filters.StateFilter),
+    /// `F.text == "hi"` (see [[aiogram.magic.F]]).
+    Magic(magic.F),
+    /// A magic filter over `ctx.data` instead of the event (`MagicData`).
+    MagicData(magic.F),
+    ChatMemberUpdated(filters.ChatMemberUpdatedFilter),
+    CallbackData(filters.CallbackQueryFilter),
+    ExceptionType(filters.ExceptionTypeFilter),
+    ExceptionMessage(filters.ExceptionMessageFilter),
+    /// Every filter must pass; data of the passed ones is kept (`and_f`).
+    And(Vec<Filter>),
+    /// The first that passes wins (`or_f`).
+    Or(Vec<Filter>),
+    /// Passes when the inner one doesn't, and adds no data (`invert_f`).
+    Not(Box<Filter>),
+    /// [[App.check]] with this name.
+    Custom(str),
+}
+
+pub fn and_f(move a: Filter, move b: Filter) -> Filter { .And([move a, move b]) }
+pub fn or_f(move a: Filter, move b: Filter) -> Filter { .Or([move a, move b]) }
+pub fn invert_f(move f: Filter) -> Filter { .Not(Box.new(move f)) }
+
+/// Runs the filter. Data it adds stays in `ctx.data` only when it passes.
+pub fn Filter.check(f: Filter, mut ctx: Context) -> bool needs { App, client.Session, std.sys.Clock } fails { Error } {
+    match f {
+        .Command(c) => c.check(mut ctx)?,
+        .State(s) => s.check(ctx),
+        .Magic(m) => m.check(mut ctx)?,
+        .MagicData(m) => m.check_data(mut ctx)?,
+        .ChatMemberUpdated(c) => c.check(ctx),
+        .CallbackData(c) => c.check(mut ctx)?,
+        .ExceptionType(e) => e.check(ctx),
+        .ExceptionMessage(e) => e.check(mut ctx)?,
+        .And(all) => {
+            let saved = ctx.data.clone()
+            for one in all {
+                if !one.check(mut ctx)? {
+                    ctx.data = move saved
+                    return false
+                }
+            }
+            true
+        },
+        .Or(any) => {
+            for one in any { if one.check(mut ctx)? { return true } }
+            false
+        },
+        .Not(inner) => {
+            let saved = ctx.data.clone()
+            let passed = inner.view().check(mut ctx)?
+            ctx.data = move saved
+            !passed
+        },
+        .Custom(name) => {
+            let saved = ctx.data.clone()
+            let passed = App.check(name, mut ctx)?
+            if !passed { ctx.data = move saved }
+            passed
+        },
+    }
+}
+
+/// Lets a filter describe itself in the flags of its handler, as [[filters.Command]] does.
+pub fn Filter.update_handler_flags(f: Filter, mut flags: Map<str, std.json.Value>) {
+    if f is .Command(c) { c.update_handler_flags(mut flags) }
+}

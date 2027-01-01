@@ -1,0 +1,132 @@
+/// The program's side of the framework.
+///
+/// Python registers functions; a Blood value can't hold a function that talks to the network, so
+/// handlers are registered by name and the [[App]] layer maps the names to calls. This keeps every
+/// handler free to use any service its layer `needs`.
+///
+/// ```blood
+/// layer App.Echo: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
+///     fn routes(mut dp: aiogram.Router) {
+///         dp.message.register("start", [aiogram.filters.command("start")])
+///         dp.message.register("echo")
+///     }
+///     fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+///         match name {
+///             "start" => { ctx.message()?.answer("Hello!").emit(ctx.bot)?; .Done },
+///             _ => .Unhandled,
+///         }
+///     }
+/// }
+/// ```
+namespace aiogram
+
+pub shareable service App {
+    /// Registers handlers, filters and middlewares; called once when the dispatcher is built.
+    fn routes(mut dp: Router)
+    /// Runs the handler registered as `name`.
+    fn handle(name: str, mut ctx: Context) -> Outcome fails { Error }
+    /// Runs the custom filter [[Filter.Custom]] `name`. What it puts into `ctx.data` reaches the
+    /// handler only if it returns `true`.
+    fn check(name: str, mut ctx: Context) -> bool fails { Error } { false }
+    /// Runs the middleware `name` around `next`. Return `next(mut ctx)` to go on, or any other
+    /// outcome to stop there.
+    fn around(name: str, mut ctx: Context, next: (mut Context) -> Outcome) -> Outcome fails { Error } {
+        let result = next(mut ctx)
+        move result
+    }
+    /// Runs the startup callback `name`.
+    fn on_startup(name: str, mut ctx: LifecycleContext) fails { Error } {}
+    /// Runs the shutdown callback `name`.
+    fn on_shutdown(name: str, mut ctx: LifecycleContext) fails { Error } {}
+}
+
+/// What became of an event.
+pub enum Outcome {
+    /// Handled; Python's handler returned something other than `UNHANDLED`.
+    Done,
+    /// Handled, and the answer is a request to make: sent as the webhook response, or called
+    /// while polling. Build it with [[Context.reply_with]].
+    Reply(client.Request),
+    /// Handled with a value for the middlewares around it.
+    Value(std.json.Value),
+    /// Nobody handled it (`UNHANDLED`).
+    Unhandled,
+    /// The handler refused it: other routers of this branch aren't asked (`REJECTED`).
+    Rejected,
+    /// Try the next handler (`raise SkipHandler`).
+    Skip,
+    /// Stop processing (`raise CancelHandler`).
+    Cancel,
+    /// A handler, filter or middleware failed. Middlewares see it; error handlers get it last.
+    Failed(Error),
+}
+pub fn Outcome.is_handled(o: Outcome) -> bool { !(o is .Unhandled) }
+
+/// The chat, user and topic an update belongs to (`EventContext`).
+pub struct EventContext {
+    pub chat: Option<types.Ref<types.Chat>> = .None,
+    pub user: Option<types.Ref<types.User>> = .None,
+    pub thread_id: Option<i64> = .None,
+    pub business_connection_id: Option<str> = .None,
+    pub is_guest: bool = false,
+    pub sender_chat: Option<types.Ref<types.Chat>> = .None,
+}
+pub fn EventContext.user_id(c: EventContext) -> Option<i64> { match c.user { .Some(u) => .Some(types.Ref.view(u).id), .None => .None } }
+pub fn EventContext.chat_id(c: EventContext) -> Option<i64> { match c.chat { .Some(u) => .Some(types.Ref.view(u).id), .None => .None } }
+
+/// The handler an inner middleware or filter runs for.
+pub struct HandlerInfo { pub name: str, pub flags: Map<str, std.json.Value> }
+
+/// One update on its way through the routers: Python's `event` and `data` together.
+pub struct Context {
+    pub bot: Bot,
+    pub update: types.Update,
+    /// The update as Telegram sent it, unknown fields included.
+    pub raw: std.json.Value,
+    /// `message`, `callback_query`, ...; `update` in the dispatcher's own middlewares and `error`
+    /// in error handlers.
+    pub event_type: str,
+    pub event_context: EventContext = EventContext {},
+    /// FSM context of the user in the chat, unless FSM is disabled or the update has neither.
+    pub state: Option<fsm.FSMContext> = .None,
+    pub raw_state: Option<str> = .None,
+    /// The exception an error handler is called for (`ErrorEvent.exception`).
+    pub error: Option<types.Ref<Error>> = .None,
+    /// The handler being checked or run.
+    pub handler: Option<HandlerInfo> = .None,
+    /// Name of the router being asked (`event_router`).
+    pub router: str = "",
+    /// Everything else: workflow data, and what filters and middlewares add.
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
+
+/// Reads `data[key]`, `.None` when it is missing or isn't a `T`.
+pub fn Context.get<T: std.Json>(c: Context, key: str) -> Option<T> {
+    match c.data.get_view(key) { .Some(v) => try std.json.decode<T>(std.json.encode(v)), .None => .None }
+}
+/// Sets `data[key]`.
+pub fn Context.put<T: std.Json>(mut c: Context, key: str, value: T) {
+    c.data.insert(key.clone(), std.json.Value.parse(std.json.encode(value)) ?? .Null)
+}
+/// A flag of the current handler (`get_flag`).
+pub fn Context.flag(c: Context, name: str) -> Option<std.json.Value> {
+    match c.handler { .Some(h) => h.flags.get_cloned(name), .None => .None }
+}
+/// Answers the update with `method`, as a Python handler does with `return method`.
+pub fn Context.reply_with<M: methods.TelegramMethod + std.Json>(c: Context, move method: M) -> Outcome needs { std.sys.Clock } fails { Error } {
+    .Reply(c.bot.build_request(move method)?)
+}
+/// JSON of the event itself, without the update around it.
+pub fn Context.event_value(c: Context) -> view std.json.Value from { c } {
+    if c.event_type == "update" || c.event_type == "error" { return c.raw }
+    match c.raw.get_view(c.event_type) { .Some(v) => v, .None => c.raw }
+}
+
+/// What startup and shutdown callbacks get.
+pub struct LifecycleContext {
+    /// The last of the bots, as in Python.
+    pub bot: Bot,
+    pub bots: Vec<Bot>,
+    pub router: str = "",
+    pub data: Map<str, std.json.Value> = Map.new(),
+}

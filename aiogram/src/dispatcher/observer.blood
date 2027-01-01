@@ -1,0 +1,55 @@
+namespace aiogram
+
+pub struct Handler {
+    pub name: str,
+    pub filters: Vec<Filter> = [],
+    /// Flags for middlewares, such as `chat_action` or `rate_limit` (`aiogram.flags`).
+    pub flags: Map<str, std.json.Value> = Map.new(),
+}
+
+/// Handlers and middlewares of one event type in one router (`TelegramEventObserver`).
+pub struct Observer {
+    pub handlers: Vec<Handler> = [],
+    /// Checked before any handler of this router and the routers below it.
+    pub root_filters: Vec<Filter> = [],
+    /// Run around the whole router, before its filters.
+    pub outer_middlewares: Vec<str> = [],
+    /// Run around each matched handler of this router and the routers below it.
+    pub inner_middlewares: Vec<str> = [],
+}
+
+/// Adds a handler. Filters must all pass; handlers are tried in order of registration.
+pub fn Observer.register(mut o: Observer, name: str, move filters: Vec<Filter> = [], move flags: Map<str, std.json.Value> = Map.new()) {
+    for f in filters { f.update_handler_flags(mut flags) }
+    o.handlers.push(Handler { name: name.clone(), filters: move filters, flags: move flags })
+}
+/// Adds a filter for every handler of this observer.
+pub fn Observer.filter(mut o: Observer, move filter: Filter) { o.root_filters.push(move filter) }
+/// Adds an inner middleware.
+pub fn Observer.middleware(mut o: Observer, name: str) { o.inner_middlewares.push(name.clone()) }
+/// Adds an outer middleware.
+pub fn Observer.outer_middleware(mut o: Observer, name: str) { o.outer_middlewares.push(name.clone()) }
+
+pub fn Router.new(name: str) -> Router { Router { name: name.clone() } }
+/// Attaches `child` below `r`. A router has one parent because attaching moves it.
+pub fn Router.include_router(mut r: Router, move child: Router) { r.sub_routers.push(move child) }
+
+/// Sorted names of the event types that have handlers here or below, for `allowed_updates`.
+pub fn Router.resolve_used_update_types(r: Router, skip_events: [str] = []) -> Vec<str> {
+    let found: Set<str> = []
+    collect_used(r, mut found)
+    let out: Vec<str> = []
+    for name in found.items_view() {
+        let skip = name == "error" || name == "update"
+        for s in skip_events { if s == name { skip = true } }
+        if !skip { out.push(name.clone()) }
+    }
+    out.sort()
+    move out
+}
+priv fn collect_used(r: Router, mut found: Set<str>) {
+    for name in event_types() {
+        if r.observer(name) is .Some(o) && !o.handlers.is_empty() { let _ = found.insert(name.clone()) }
+    }
+    for child in r.sub_routers { collect_used(child, mut found) }
+}

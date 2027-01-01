@@ -1,0 +1,1829 @@
+{
+ "CallbackQuery": {
+  "answer": {
+   "method": "answerCallbackQuery",
+   "fill": {
+    "callback_query_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  }
+ },
+ "Chat": {
+  "ban_sender_chat": {
+   "method": "banChatSenderChat",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "unban_sender_chat": {
+   "method": "unbanChatSenderChat",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "get_administrators": {
+   "method": "getChatAdministrators",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "delete_message": {
+   "method": "deleteMessage",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "revoke_invite_link": {
+   "method": "revokeChatInviteLink",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "edit_invite_link": {
+   "method": "editChatInviteLink",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "create_invite_link": {
+   "method": "createChatInviteLink",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "export_invite_link": {
+   "method": "exportChatInviteLink",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "do": {
+   "method": "sendChatAction",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "delete_sticker_set": {
+   "method": "deleteChatStickerSet",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "set_sticker_set": {
+   "method": "setChatStickerSet",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "get_member": {
+   "method": "getChatMember",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "get_member_count": {
+   "method": "getChatMemberCount",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "leave": {
+   "method": "leaveChat",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "unpin_all_messages": {
+   "method": "unpinAllChatMessages",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "unpin_message": {
+   "method": "unpinChatMessage",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "pin_message": {
+   "method": "pinChatMessage",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "set_administrator_custom_title": {
+   "method": "setChatAdministratorCustomTitle",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "set_member_tag": {
+   "method": "setChatMemberTag",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "set_permissions": {
+   "method": "setChatPermissions",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "promote": {
+   "method": "promoteChatMember",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "restrict": {
+   "method": "restrictChatMember",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "unban": {
+   "method": "unbanChatMember",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "ban": {
+   "method": "banChatMember",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "set_description": {
+   "method": "setChatDescription",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "set_title": {
+   "method": "setChatTitle",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "delete_photo": {
+   "method": "deleteChatPhoto",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "set_photo": {
+   "method": "setChatPhoto",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "unpin_all_general_forum_topic_messages": {
+   "method": "unpinAllGeneralForumTopicMessages",
+   "fill": {
+    "chat_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  }
+ },
+ "ChatJoinRequest": {
+  "approve": {
+   "method": "approveChatJoinRequest",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "user_id": "self.from_user.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "decline": {
+   "method": "declineChatJoinRequest",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "user_id": "self.from_user.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer": {
+   "method": "sendMessage",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_pm": {
+   "method": "sendMessage",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_animation": {
+   "method": "sendAnimation",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_animation_pm": {
+   "method": "sendAnimation",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_audio": {
+   "method": "sendAudio",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_audio_pm": {
+   "method": "sendAudio",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_contact": {
+   "method": "sendContact",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_contact_pm": {
+   "method": "sendContact",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_document": {
+   "method": "sendDocument",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_document_pm": {
+   "method": "sendDocument",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_game": {
+   "method": "sendGame",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_game_pm": {
+   "method": "sendGame",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_invoice": {
+   "method": "sendInvoice",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_invoice_pm": {
+   "method": "sendInvoice",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_location": {
+   "method": "sendLocation",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_location_pm": {
+   "method": "sendLocation",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_media_group": {
+   "method": "sendMediaGroup",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_media_group_pm": {
+   "method": "sendMediaGroup",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_photo": {
+   "method": "sendPhoto",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_photo_pm": {
+   "method": "sendPhoto",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_poll": {
+   "method": "sendPoll",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_poll_pm": {
+   "method": "sendPoll",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_dice": {
+   "method": "sendDice",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_dice_pm": {
+   "method": "sendDice",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_sticker": {
+   "method": "sendSticker",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_sticker_pm": {
+   "method": "sendSticker",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_venue": {
+   "method": "sendVenue",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_venue_pm": {
+   "method": "sendVenue",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_video": {
+   "method": "sendVideo",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_video_pm": {
+   "method": "sendVideo",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_video_note": {
+   "method": "sendVideoNote",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_video_note_pm": {
+   "method": "sendVideoNote",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_voice": {
+   "method": "sendVoice",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_voice_pm": {
+   "method": "sendVoice",
+   "fill": {
+    "chat_id": "self.user_chat_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_query": {
+   "method": "answerChatJoinRequestQuery",
+   "fill": {
+    "chat_join_request_query_id": "self.query_id"
+   },
+   "ignore": [],
+   "code": "assert self.query_id is not None, \"This method can be used only if query_id is present in the chat join request.\"\n"
+  },
+  "send_webapp": {
+   "method": "sendChatJoinRequestWebApp",
+   "fill": {
+    "chat_join_request_query_id": "self.query_id"
+   },
+   "ignore": [],
+   "code": "assert self.query_id is not None, \"This method can be used only if query_id is present in the chat join request.\"\n"
+  }
+ },
+ "ChatMemberUpdated": {
+  "answer": {
+   "method": "sendMessage",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_animation": {
+   "method": "sendAnimation",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_audio": {
+   "method": "sendAudio",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_contact": {
+   "method": "sendContact",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_document": {
+   "method": "sendDocument",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_game": {
+   "method": "sendGame",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_invoice": {
+   "method": "sendInvoice",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_location": {
+   "method": "sendLocation",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_media_group": {
+   "method": "sendMediaGroup",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_photo": {
+   "method": "sendPhoto",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_poll": {
+   "method": "sendPoll",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_dice": {
+   "method": "sendDice",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_sticker": {
+   "method": "sendSticker",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_venue": {
+   "method": "sendVenue",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_video": {
+   "method": "sendVideo",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_video_note": {
+   "method": "sendVideoNote",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "answer_voice": {
+   "method": "sendVoice",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": ""
+  }
+ },
+ "InaccessibleMessage": {
+  "answer": {
+   "method": "sendMessage",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply": {
+   "method": "sendMessage",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_rich": {
+   "method": "sendRichMessage",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_rich": {
+   "method": "sendRichMessage",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_animation": {
+   "method": "sendAnimation",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_animation": {
+   "method": "sendAnimation",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_audio": {
+   "method": "sendAudio",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_audio": {
+   "method": "sendAudio",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_contact": {
+   "method": "sendContact",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_contact": {
+   "method": "sendContact",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_document": {
+   "method": "sendDocument",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_document": {
+   "method": "sendDocument",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_game": {
+   "method": "sendGame",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_game": {
+   "method": "sendGame",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_invoice": {
+   "method": "sendInvoice",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_invoice": {
+   "method": "sendInvoice",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_location": {
+   "method": "sendLocation",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_location": {
+   "method": "sendLocation",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_media_group": {
+   "method": "sendMediaGroup",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_media_group": {
+   "method": "sendMediaGroup",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_photo": {
+   "method": "sendPhoto",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_photo": {
+   "method": "sendPhoto",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_poll": {
+   "method": "sendPoll",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_poll": {
+   "method": "sendPoll",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_dice": {
+   "method": "sendDice",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_dice": {
+   "method": "sendDice",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_sticker": {
+   "method": "sendSticker",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_sticker": {
+   "method": "sendSticker",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_venue": {
+   "method": "sendVenue",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_venue": {
+   "method": "sendVenue",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_video": {
+   "method": "sendVideo",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_video": {
+   "method": "sendVideo",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_video_note": {
+   "method": "sendVideoNote",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_video_note": {
+   "method": "sendVideoNote",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_voice": {
+   "method": "sendVoice",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_voice": {
+   "method": "sendVoice",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_paid_media": {
+   "method": "sendPaidMedia",
+   "fill": {
+    "chat_id": "self.chat.id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_paid_media": {
+   "method": "sendPaidMedia",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  }
+ },
+ "InlineQuery": {
+  "answer": {
+   "method": "answerInlineQuery",
+   "fill": {
+    "inline_query_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  }
+ },
+ "Message": {
+  "answer": {
+   "method": "sendMessage",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply": {
+   "method": "sendMessage",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()",
+    "ephemeral_message_parameters": "self.as_ephemeral_message_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_rich": {
+   "method": "sendRichMessage",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_rich": {
+   "method": "sendRichMessage",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()",
+    "ephemeral_message_parameters": "self.as_ephemeral_message_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_animation": {
+   "method": "sendAnimation",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_animation": {
+   "method": "sendAnimation",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()",
+    "ephemeral_message_parameters": "self.as_ephemeral_message_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_audio": {
+   "method": "sendAudio",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_audio": {
+   "method": "sendAudio",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()",
+    "ephemeral_message_parameters": "self.as_ephemeral_message_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_contact": {
+   "method": "sendContact",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_contact": {
+   "method": "sendContact",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()",
+    "ephemeral_message_parameters": "self.as_ephemeral_message_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_document": {
+   "method": "sendDocument",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_document": {
+   "method": "sendDocument",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()",
+    "ephemeral_message_parameters": "self.as_ephemeral_message_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_game": {
+   "method": "sendGame",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_game": {
+   "method": "sendGame",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_invoice": {
+   "method": "sendInvoice",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_invoice": {
+   "method": "sendInvoice",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_location": {
+   "method": "sendLocation",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_location": {
+   "method": "sendLocation",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()",
+    "ephemeral_message_parameters": "self.as_ephemeral_message_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_media_group": {
+   "method": "sendMediaGroup",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_media_group": {
+   "method": "sendMediaGroup",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_photo": {
+   "method": "sendPhoto",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_photo": {
+   "method": "sendPhoto",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()",
+    "ephemeral_message_parameters": "self.as_ephemeral_message_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_poll": {
+   "method": "sendPoll",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_poll": {
+   "method": "sendPoll",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_dice": {
+   "method": "sendDice",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_dice": {
+   "method": "sendDice",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_sticker": {
+   "method": "sendSticker",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_sticker": {
+   "method": "sendSticker",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()",
+    "ephemeral_message_parameters": "self.as_ephemeral_message_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_venue": {
+   "method": "sendVenue",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_venue": {
+   "method": "sendVenue",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()",
+    "ephemeral_message_parameters": "self.as_ephemeral_message_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_video": {
+   "method": "sendVideo",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_video": {
+   "method": "sendVideo",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()",
+    "ephemeral_message_parameters": "self.as_ephemeral_message_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_video_note": {
+   "method": "sendVideoNote",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_video_note": {
+   "method": "sendVideoNote",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()",
+    "ephemeral_message_parameters": "self.as_ephemeral_message_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_voice": {
+   "method": "sendVoice",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_voice": {
+   "method": "sendVoice",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()",
+    "ephemeral_message_parameters": "self.as_ephemeral_message_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "answer_paid_media": {
+   "method": "sendPaidMedia",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "reply_paid_media": {
+   "method": "sendPaidMedia",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_thread_id": "self.message_thread_id if self.is_topic_message else None",
+    "business_connection_id": "self.business_connection_id",
+    "direct_messages_topic_id": "self.direct_messages_topic.topic_id if self.direct_messages_topic else None",
+    "reply_parameters": "self.as_reply_parameters()"
+   },
+   "ignore": [
+    "reply_to_message_id",
+    "receiver_user_id"
+   ],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "copy_to": {
+   "method": "copyMessage",
+   "fill": {
+    "from_chat_id": "self.chat.id",
+    "message_id": "self.message_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "forward": {
+   "method": "forwardMessage",
+   "fill": {
+    "from_chat_id": "self.chat.id",
+    "message_id": "self.message_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "edit_text": {
+   "method": "editMessageText",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_id": "self.message_id",
+    "business_connection_id": "self.business_connection_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "edit_media": {
+   "method": "editMessageMedia",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_id": "self.message_id",
+    "business_connection_id": "self.business_connection_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "edit_reply_markup": {
+   "method": "editMessageReplyMarkup",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_id": "self.message_id",
+    "business_connection_id": "self.business_connection_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "delete_reply_markup": {
+   "method": "editMessageReplyMarkup",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_id": "self.message_id",
+    "business_connection_id": "self.business_connection_id",
+    "reply_markup": "None"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "edit_live_location": {
+   "method": "editMessageLiveLocation",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_id": "self.message_id",
+    "business_connection_id": "self.business_connection_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "stop_live_location": {
+   "method": "stopMessageLiveLocation",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_id": "self.message_id",
+    "business_connection_id": "self.business_connection_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "edit_caption": {
+   "method": "editMessageCaption",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_id": "self.message_id",
+    "business_connection_id": "self.business_connection_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "delete": {
+   "method": "deleteMessage",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_id": "self.message_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\nassert self.business_connection_id is None, \"This method can't be used for business messages, use `Bot.delete_business_messages` instead.\"\n"
+  },
+  "edit_ephemeral_text": {
+   "method": "editEphemeralMessageText",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "receiver_user_id": "self.receiver_user.id",
+    "ephemeral_message_id": "self.ephemeral_message_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\nassert self.receiver_user is not None, \"This method can be used only if `receiver_user` is present in the message.\"\nassert self.ephemeral_message_id is not None, \"This method can be used only if `ephemeral_message_id` is present in the message.\"\n"
+  },
+  "edit_ephemeral_caption": {
+   "method": "editEphemeralMessageCaption",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "receiver_user_id": "self.receiver_user.id",
+    "ephemeral_message_id": "self.ephemeral_message_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\nassert self.receiver_user is not None, \"This method can be used only if `receiver_user` is present in the message.\"\nassert self.ephemeral_message_id is not None, \"This method can be used only if `ephemeral_message_id` is present in the message.\"\n"
+  },
+  "edit_ephemeral_media": {
+   "method": "editEphemeralMessageMedia",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "receiver_user_id": "self.receiver_user.id",
+    "ephemeral_message_id": "self.ephemeral_message_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\nassert self.receiver_user is not None, \"This method can be used only if `receiver_user` is present in the message.\"\nassert self.ephemeral_message_id is not None, \"This method can be used only if `ephemeral_message_id` is present in the message.\"\n"
+  },
+  "edit_ephemeral_reply_markup": {
+   "method": "editEphemeralMessageReplyMarkup",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "receiver_user_id": "self.receiver_user.id",
+    "ephemeral_message_id": "self.ephemeral_message_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\nassert self.receiver_user is not None, \"This method can be used only if `receiver_user` is present in the message.\"\nassert self.ephemeral_message_id is not None, \"This method can be used only if `ephemeral_message_id` is present in the message.\"\n"
+  },
+  "delete_ephemeral": {
+   "method": "deleteEphemeralMessage",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "receiver_user_id": "self.receiver_user.id",
+    "ephemeral_message_id": "self.ephemeral_message_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\nassert self.receiver_user is not None, \"This method can be used only if `receiver_user` is present in the message.\"\nassert self.ephemeral_message_id is not None, \"This method can be used only if `ephemeral_message_id` is present in the message.\"\n"
+  },
+  "pin": {
+   "method": "pinChatMessage",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_id": "self.message_id",
+    "business_connection_id": "self.business_connection_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "unpin": {
+   "method": "unpinChatMessage",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_id": "self.message_id",
+    "business_connection_id": "self.business_connection_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\n"
+  },
+  "react": {
+   "method": "setMessageReaction",
+   "fill": {
+    "chat_id": "self.chat.id",
+    "message_id": "self.message_id"
+   },
+   "ignore": [],
+   "code": "assert self.chat is not None, \"This method can be used only if chat is present in the message.\"\nassert self.business_connection_id is None, \"Reactions can't be set on business messages.\"\n"
+  },
+  "answer_guest_query": {
+   "method": "answerGuestQuery",
+   "fill": {
+    "guest_query_id": "self.guest_query_id"
+   },
+   "ignore": [],
+   "code": "assert self.guest_query_id is not None, \"This method can be used only if `guest_query_id` is present in the message.\"\n"
+  }
+ },
+ "PreCheckoutQuery": {
+  "answer": {
+   "method": "answerPreCheckoutQuery",
+   "fill": {
+    "pre_checkout_query_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  }
+ },
+ "SharedWidgetQuery": {
+  "answer": {
+   "method": "answerWidgetQuery",
+   "fill": {
+    "widget_query_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  }
+ },
+ "ShippingQuery": {
+  "answer": {
+   "method": "answerShippingQuery",
+   "fill": {
+    "shipping_query_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  }
+ },
+ "Sticker": {
+  "set_position_in_set": {
+   "method": "setStickerPositionInSet",
+   "fill": {
+    "sticker": "self.file_id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "delete_from_set": {
+   "method": "deleteStickerFromSet",
+   "fill": {
+    "sticker": "self.file_id"
+   },
+   "ignore": [],
+   "code": ""
+  }
+ },
+ "User": {
+  "get_profile_photos": {
+   "method": "getUserProfilePhotos",
+   "fill": {
+    "user_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  },
+  "get_profile_audios": {
+   "method": "getUserProfileAudios",
+   "fill": {
+    "user_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  }
+ },
+ "WidgetQuery": {
+  "answer": {
+   "method": "answerWidgetQuery",
+   "fill": {
+    "widget_query_id": "self.id"
+   },
+   "ignore": [],
+   "code": ""
+  }
+ }
+}

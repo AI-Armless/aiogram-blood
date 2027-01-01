@@ -1,0 +1,27 @@
+// Placeholders: each type here moves to its own file when its module is ported.
+namespace aiogram.filters
+
+pub struct Command {}
+pub fn Command.check(_c: Command, mut _ctx: aiogram.Context) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } { false }
+pub fn Command.update_handler_flags(_c: Command, mut _flags: Map<str, std.json.Value>) {}
+
+pub struct StateFilter {}
+pub fn StateFilter.check(_s: StateFilter, _ctx: aiogram.Context) -> bool { false }
+
+pub struct ChatMemberUpdatedFilter {}
+pub fn ChatMemberUpdatedFilter.check(_c: ChatMemberUpdatedFilter, _ctx: aiogram.Context) -> bool { false }
+
+pub struct CallbackQueryFilter {}
+pub fn CallbackQueryFilter.check(_c: CallbackQueryFilter, mut _ctx: aiogram.Context) -> bool fails { aiogram.Error } { false }
+
+pub struct ExceptionTypeFilter {}
+pub fn ExceptionTypeFilter.check(_e: ExceptionTypeFilter, _ctx: aiogram.Context) -> bool { false }
+pub struct ExceptionMessageFilter {}
+pub fn ExceptionMessageFilter.check(_e: ExceptionMessageFilter, mut _ctx: aiogram.Context) -> bool fails { aiogram.Error } { false }
+
+namespace aiogram.magic
+
+/// Placeholder of the magic filter.
+pub struct F {}
+pub fn F.check(_f: F, mut _ctx: aiogram.Context) -> bool fails { aiogram.Error } { false }
+pub fn F.check_data(_f: F, mut _ctx: aiogram.Context) -> bool fails { aiogram.Error } { false }
