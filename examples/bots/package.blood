@@ -1,12 +1,13 @@
-/// The echo bot of the aiogram documentation, on the real network with AWS-LC TLS.
+/// The examples of the Python aiogram repository: `blood run bots.echo.main`, `bots.form.main`, ...
 Package {
-    name: "echo_bot"
+    name: "bots"
     version: "0.1.0"
     src: "src"
-    entry: "echo_bot.main"
+    entry: "bots.echo.main"
     deps: [
         Dep { name: "aiogram", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Fs, .Stdio, .Tty, .Env] }
         Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
     ]
 }
