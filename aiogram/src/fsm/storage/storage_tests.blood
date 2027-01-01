@@ -98,19 +98,9 @@ test "default key builder" {
 }
 
 test "a destiny has to be asked for" {
-    let b = aiogram.fsm.KeyBuilder.Default(aiogram.fsm.DefaultKeyBuilder {})
+    let b = aiogram.fsm.DefaultKeyBuilder {}
     assert b.build(key(), .Some(.Data))? == "fsm:-42:42:data"
     assert (try b.build(key("CUSTOM_TEST_DESTINY"), .Some(.Data))) is .Err(.Misuse { message }) && message == "Default key builder is not configured to use key destiny other than the default.\n\nProbably, you should set `with_destiny=True` in for DefaultKeyBuilder."
-}
-
-priv fn by_user(k: aiogram.fsm.StorageKey, part: Option<aiogram.fsm.KeyPart>) -> Result<str, aiogram.Error> {
-    if k.user_id < 0 { return .Err(.Misuse { message: "no user" }) }
-    .Ok("user/${k.user_id}/${if part is .Some(.Lock) { "lock" } else { "record" }}")
-}
-test "a key builder of your own" {
-    let b = aiogram.fsm.KeyBuilder.Custom(by_user)
-    assert b.build(key(), .Some(.Lock))? == "user/42/lock"
-    assert (try b.build(aiogram.fsm.StorageKey { bot_id: 1, chat_id: 1, user_id: -1 }, .None)) is .Err(.Misuse { .. })
 }
 
 test "updates of one record in memory don't lose each other" {

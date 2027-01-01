@@ -1,0 +1,12 @@
+/// Runs the FSM of aiogram-blood on random cases from tools/diff_fsm.py, one JSON document per line.
+Package {
+    name: "diff_fsm"
+    version: "0.1.0"
+    src: "src"
+    entry: "diff_fsm.main"
+    deps: [
+        Dep { name: "aiogram", caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "crypto", source: .Blood },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+    ]
+}

@@ -1,0 +1,185 @@
+namespace diff_fsm
+
+
+pub fn main() 
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { std.sys.IoError, std.Malformed }
+{
+    provide { tls.Disabled } {
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        let out = std.bytes.Bytes.new()
+        for line in input.lines() {
+            if line.is_empty() { continue }
+            let answer: str = try {
+                let job = std.json.Value.parse(line)?
+                match text(job, "op") {
+                    "key" => build_key(job)?,
+                    "strategy" => strategy(job),
+                    "dumps" => aiogram.fsm.json_dumps(object(job, "data")),
+                    "redis_url" => redis_url(text(job, "url"))?,
+                    "group" => group(job),
+                    "storage" => storage(job)?,
+                    "lock" => lock(job)?,
+                    _ => "unknown op",
+                }
+            } catch {
+                std.json.Bad { .. } => "!bad json",
+                aiogram.Error.Storage { name, message } => "!$name: $message",
+                aiogram.Error.Scene { message } => "!SceneException: $message",
+                aiogram.Error.Misuse { message } => "!ValueError: $message",
+                _ => "!error",
+            }
+            out.push_str(answer.replace("\n", "\\n"))
+            out.push_byte('\n')
+        }
+        std.sys.Stdio.write_out(out)?
+    }
+}
+
+pub fn text(j: std.json.Value, key: str) -> str { match j.get_view(key) { .Some(.Str(s)) => s.clone(), _ => "" } }
+pub fn flag(j: std.json.Value, key: str) -> bool { j.get_view(key) is .Some(.Bool(b)) && b }
+pub fn int(j: std.json.Value, key: str) -> i64 { match j.get_view(key) { .Some(v) => v.as_i64() ?? 0, .None => 0 } }
+pub fn opt_int(j: std.json.Value, key: str) -> Option<i64> { match j.get_view(key) { .Some(v) => v.as_i64(), .None => .None } }
+pub fn opt_text(j: std.json.Value, key: str) -> Option<str> { match j.get_view(key) { .Some(v) => v.as_str(), .None => .None } }
+pub fn object(j: std.json.Value, key: str) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    if j.get_view(key) is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { out.insert(keys[i].clone(), values[i].clone()) }
+    }
+    move out
+}
+pub fn list(j: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if j.get_view(key) is .Some(.List(items)) { for i in 0..items.len() { out.push(items[i].clone()) } }
+    move out
+}
+
+fn storage_key(j: std.json.Value) -> aiogram.fsm.StorageKey {
+    aiogram.fsm.StorageKey {
+        bot_id: int(j, "bot_id"), chat_id: int(j, "chat_id"), user_id: int(j, "user_id"), thread_id: opt_int(j, "thread_id"),
+        business_connection_id: opt_text(j, "business_connection_id"), destiny: text(j, "destiny"), is_guest: flag(j, "is_guest"),
+    }
+}
+fn key_builder(j: std.json.Value) -> aiogram.fsm.DefaultKeyBuilder {
+    aiogram.fsm.DefaultKeyBuilder {
+        prefix: text(j, "prefix"), separator: text(j, "separator"), with_bot_id: flag(j, "with_bot_id"),
+        with_business_connection_id: flag(j, "with_business_connection_id"), with_destiny: flag(j, "with_destiny"), with_guest: flag(j, "with_guest"),
+    }
+}
+fn build_key(j: std.json.Value) -> str fails { aiogram.Error } {
+    let part: Option<aiogram.fsm.KeyPart> = match text(j, "part") { "data" => .Some(.Data), "state" => .Some(.State), "lock" => .Some(.Lock), _ => .None }
+    key_builder(j.get_view("builder") ?? j).build(storage_key(j.get_view("key") ?? j), part)?
+}
+fn strategy(j: std.json.Value) -> str {
+    let s: aiogram.fsm.Strategy = match text(j, "strategy") {
+        "USER_IN_CHAT" => .UserInChat, "CHAT" => .Chat, "GLOBAL_USER" => .GlobalUser, "USER_IN_TOPIC" => .UserInTopic, _ => .ChatTopic,
+    }
+    let (chat, user, thread) = s.apply(int(j, "chat_id"), int(j, "user_id"), opt_int(j, "thread_id"))
+    "$chat $user ${match thread { .Some(t) => "$t", .None => "None" }}"
+}
+fn redis_url(url: str) -> str fails { aiogram.Error } {
+    let c = aiogram.fsm.RedisConfig.from_url(url)?
+    let r = c.connection
+    "${r.host}|${r.port}|${r.db}|${r.username}|${r.password}|${r.client_name}|${if r.protocol is .Resp3 { "3" } else { "2" }}|${r.read_timeout_ms}|${r.connect_timeout_ms}|${c.max_connections}|${if r.tls is .Disable { "plain" } else { "tls" }}"
+}
+
+fn read_group(j: std.json.Value) -> aiogram.fsm.StatesGroup {
+    let g = aiogram.fsm.StatesGroup.new(text(j, "name"))
+    for s in list(j, "states") {
+        let state = aiogram.fsm.State { name: opt_text(s, "state") ?? text(s, "attr"), group: opt_text(s, "group") }
+        g = (move g).with_state(text(s, "attr"), move state)
+    }
+    for c in list(j, "children") { g = (move g).with_child(read_group(c)) }
+    move g
+}
+fn describe(g: aiogram.fsm.StatesGroup, probes: [std.json.Value], mut out: Vec<str>) {
+    let inner = [ c.full_name() for c in g.all_children() ]
+    let direct = [ c.full_name() for c in g.children() ]
+    let own = [ "$s" for s in g.states() ]
+    let hits = [ if g.matches(p.as_str()) { "1" } else { "0" } for p in probes ]
+    out.push("$g parent=${g.parent() ?? "None"} root=${g.root()} own=${std.text.join(own, ",")} all=${std.text.join(g.all_state_names(), ",")} direct=${std.text.join(direct, ",")} below=${std.text.join(inner, ",")} probes=${std.text.join(hits, "")}")
+    for c in g.children() { describe(c, probes, mut out) }
+}
+fn group(j: std.json.Value) -> str {
+    let out: Vec<str> = []
+    describe(read_group(j.get_view("tree") ?? j), list(j, "probes"), mut out)
+    std.text.join(out, " | ")
+}
+
+fn storage(j: std.json.Value) -> str needs { aiogram.fsm.RedisHost } fails { aiogram.Error } {
+    let keys = key_builder(j.get_view("builder") ?? j)
+    let ttl: Option<std.time.Duration> = match opt_int(j, "ttl") { .Some(s) => .Some(std.time.seconds(s)), .None => .None }
+    match text(j, "kind") {
+        "memory" => provide { aiogram.fsm.Storage.Memory } { steps(j) },
+        "redis" => {
+            let options = aiogram.fsm.RedisOptions { key_builder: move keys, state_ttl: ttl, data_ttl: ttl }
+            provide { aiogram.fsm.Storage.RedisUrl(text(j, "url"), options) } { steps(j) }
+        },
+        _ => "unknown storage",
+    }
+}
+/// Runs every step and lists what each one returned.
+fn steps(j: std.json.Value) -> str needs { aiogram.fsm.Storage } {
+    let out: Vec<str> = []
+    for s in list(j, "steps") {
+        let key = storage_key(s.get_view("key") ?? s)
+        out.push(try {
+            match text(s, "do") {
+                "set_state" => { aiogram.fsm.Storage.set_state(key, opt_text(s, "state"))?; "ok" },
+                "get_state" => "state ${aiogram.fsm.Storage.get_state(key)? ?? "None"}",
+                "set_data" => { aiogram.fsm.Storage.set_data(key, object(s, "data"))?; "ok" },
+                "get_data" => aiogram.fsm.json_dumps(aiogram.fsm.Storage.get_data(key)?),
+                "get_value" => match aiogram.fsm.Storage.get_value(key, text(s, "name"))? { .Some(v) => std.json.encode(v), .None => "None" },
+                "update_data" => aiogram.fsm.json_dumps(aiogram.fsm.Storage.update_data(key, object(s, "data"))?),
+                "close" => { aiogram.fsm.Storage.close()?; "ok" },
+                _ => "unknown step",
+            }
+        } catch {
+            aiogram.Error.Storage { name, message } => "!$name: $message",
+            aiogram.Error.Misuse { message } => "!ValueError: $message",
+            _ => "!error",
+        })
+    }
+    std.text.join(out, "\u{1f}")
+}
+
+fn millis(j: std.json.Value, key: str) -> Option<std.time.Duration> {
+    match opt_int(j, key) { .Some(ms) => .Some(std.time.millis(ms)), .None => .None }
+}
+/// Takes one lock with a body that may damage it, and says what came out.
+fn lock(j: std.json.Value) -> str needs { aiogram.fsm.RedisHost } fails { aiogram.Error, std.json.Bad } {
+    let raw = r#"{"update_id":1}"#
+    let ctx = aiogram.Context { bot: aiogram.Bot.new("42:TEST")?, update: std.json.decode(raw)?, raw: std.json.Value.parse(raw)?, event_type: "update" }
+    let pool = aiogram.fsm.RedisPool.from_url(text(j, "url"))?
+    defer pool.close()
+    let options = aiogram.fsm.RedisIsolationOptions {
+        key_builder: key_builder(j.get_view("builder") ?? j),
+        lock: aiogram.fsm.RedisLockOptions {
+            timeout: millis(j, "timeout"), sleep: millis(j, "sleep") ?? std.time.millis(100), blocking: flag(j, "blocking"),
+            blocking_timeout: millis(j, "blocking_timeout"), raise_on_release_error: flag(j, "raise"),
+        },
+    }
+    let body = text(j, "body")
+    let name = text(j, "name")
+    let runs: u64 = 0
+    let outcome: aiogram.Outcome = provide { std.Log.Null, aiogram.fsm.EventIsolation.Redis(pool, options) } {
+        aiogram.fsm.EventIsolation.lock(storage_key(j.get_view("key") ?? j), mut ctx, { _ =>
+            runs += 1
+            match body {
+                "drop" => touch(pool, name, .None),
+                "steal" => touch(pool, name, .Some("somebody else")),
+                "fail" => return .Failed(.Misuse { message: "boom" }),
+                "wait" => std.time.sleep(std.time.millis(120)),
+                _ => {},
+            }
+            .Done
+        })?
+    }
+    "$runs ${match outcome { .Done => "done", .Failed(e) => "failed $e", _ => "other" }}"
+}
+/// What another client does to the lock meanwhile.
+fn touch(pool: aiogram.fsm.RedisPool, name: str, value: Option<str>) needs { aiogram.fsm.RedisHost } {
+    let _ = pool.with_client { mut c =>
+        match value { .Some(v) => try { c.set(name, v)?; true }, .None => try { c.del(name)? > 0 } }
+    } catch { _ => false }
+}

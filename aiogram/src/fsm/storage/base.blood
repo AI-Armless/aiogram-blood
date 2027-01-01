@@ -52,17 +52,20 @@ pub shareable service EventIsolation {
 pub enum KeyPart { Data, State, Lock }
 priv fn KeyPart.text(p: KeyPart) -> str { match p { .Data => "data", .State => "state", .Lock => "lock" } }
 
-/// Names records in a database (`KeyBuilder`).
-pub enum KeyBuilder {
-    Default(DefaultKeyBuilder),
-    /// A builder of your own.
-    Custom(fn(StorageKey, Option<KeyPart>) -> Result<str, aiogram.Error>),
-}
-pub fn KeyBuilder.build(b: KeyBuilder, key: StorageKey, part: Option<KeyPart>) -> str fails { aiogram.Error } {
-    match b {
-        .Default(d) => d.build(key, part)?,
-        .Custom(f) => match f(key, part) { .Ok(name) => name.clone(), .Err(e) => fail e.clone() },
+/// How records are named and written: Python's `key_builder`, `json_dumps` and `json_loads`.
+///
+/// The storages use a [[DefaultKeyBuilder]] and Python's JSON unless you take their `With` layer
+/// (such as [[Storage.RedisWith]]) and provide a layer of your own for this service.
+pub shareable service RecordFormat {
+    /// The name of a record, or of one part of it (`KeyBuilder.build`).
+    fn build(key: StorageKey, part: Option<KeyPart>) -> str fails { aiogram.Error }
+    fn dumps(data: Map<str, std.json.Value>) -> str { json_dumps(data) }
+    fn loads(text: str) -> Map<str, std.json.Value> fails { aiogram.Error } {
+        match json_loads(text) { .Ok(data) => move data, .Err(e) => fail .Storage { name: "JSONDecodeError", message: e } }
     }
+}
+pub layer RecordFormat.Default(keys: DefaultKeyBuilder): RecordFormat {
+    fn build(key: StorageKey, part: Option<KeyPart>) -> str fails { aiogram.Error } { keys.build(key, part)? }
 }
 
 /// Joins the parts of a key with a separator:
