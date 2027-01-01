@@ -1,5 +1,381 @@
+/// Long polling: a task for each bot that asks Telegram for updates, and a task for each update.
+///
+/// Everything [[Dispatcher.start_polling]] starts has ended when it returns.
 namespace aiogram
 
+/// Which updates to ask Telegram for.
+pub enum AllowedUpdates {
+    /// Those that have handlers ([[Router.resolve_used_update_types]]).
+    Used,
+    /// Telegram's own choice: what was asked last time, or everything but a few types.
+    Unset,
+    Only(Vec<str>),
+}
+
+pub struct PollingOptions {
+    /// Seconds Telegram may hold a request while there is nothing new.
+    pub polling_timeout: i64 = 10,
+    /// Handle updates concurrently, each in its own task. Otherwise a bot's next update waits for
+    /// the last one.
+    pub handle_as_tasks: bool = true,
+    pub backoff: utils.backoff.BackoffConfig = utils.backoff.BackoffConfig.polling(),
+    pub allowed_updates: AllowedUpdates = .Used,
+    /// Stop on SIGINT and SIGTERM.
+    pub handle_signals: bool = true,
+    /// How many updates of one bot may be handled at once, with `handle_as_tasks`.
+    pub tasks_concurrency_limit: Option<u64> = .None,
+    /// How long to wait, before the shutdown callbacks, for updates that are still being handled;
+    /// what is left then is cancelled. `.None` doesn't wait: shutdown callbacks run beside them,
+    /// and they are cancelled after it.
+    pub tasks_shutdown_timeout: Option<std.time.Duration> = .None,
+    /// Added to the workflow data.
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
+
 /// Where the polling of a [[Dispatcher]] is, shared by the tasks that use it.
-priv struct PollingState { status: std.sync.Atomic<u32>, runs: std.sync.Atomic<u64> }
-priv fn new_polling_state() -> PollingState { PollingState { status: std.sync.Atomic.new(0), runs: std.sync.Atomic.new(0) } }
+priv struct PollingState {
+    /// [[IDLE]], [[RUNNING]] or [[STOPPING]].
+    status: std.sync.Atomic<u32>,
+    /// How many runs have ended.
+    runs: std.sync.Atomic<u64>,
+}
+priv const IDLE: u32 = 0
+priv const RUNNING: u32 = 1
+priv const STOPPING: u32 = 2
+/// How soon a stop is noticed.
+priv const GLANCE_MS: i64 = 50
+
+priv fn new_polling_state() -> PollingState { PollingState { status: std.sync.Atomic.new(IDLE), runs: std.sync.Atomic.new(0) } }
+
+priv fn ask_to_stop(s: PollingState) -> bool {
+    let (was, _) = s.status.compare_exchange(RUNNING, STOPPING, .AcqRel, .Acquire)
+    was != IDLE
+}
+
+/// Stops polling and waits until [[Dispatcher.start_polling]] is done; fails with `.Misuse` when it
+/// isn't running. Handlers use [[Context.stop_polling]] instead: this would wait for themselves.
+pub fn Dispatcher.stop_polling(dp: Dispatcher) needs { std.tasks.Tasks } fails { Error } {
+    let run = dp.polling.runs.load(.Acquire)
+    if !ask_to_stop(dp.polling) { fail .Misuse { message: "Polling is not started" } }
+    while dp.polling.runs.load(.Acquire) == run {
+        std.tasks.sleep(std.time.millis(GLANCE_MS)) catch { std.tasks.Cancelled {} => { return } }
+    }
+}
+
+/// An update that can be read, as the JSON it came as. The task that handles it reads it again:
+/// `Update` is too big a type for the compiler to follow through a queue.
+priv struct Polled { update_id: i64, text: str }
+
+impl std.Json for Polled {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.update_id, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let update: types.Update = std.Json.from_json_at(bytes, mut at, depth)?
+        Polled { update_id: update.update_id, text: std.text.from_utf8_lossy(bytes[start..at]) }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail types.json_missing("Update") }
+}
+
+priv struct Job { bot: u64, text: str }
+/// How the polling of one bot ended.
+priv struct Ended { failure: Option<Error> }
+
+/// What the tasks of one run share.
+priv struct Run {
+    inbox: std.sync.Channel<Job>,
+    /// A ticket for each job in the inbox: a task can't be given the job itself, so it takes one.
+    tickets: std.sync.Channel<u64>,
+    ended: std.sync.Channel<Ended>,
+    /// One for each bot, when there is a limit.
+    permits: Vec<std.sync.Semaphore>,
+    /// Updates being handled.
+    active: std.sync.Atomic<u64>,
+    /// The shutdown callbacks are done.
+    closing: std.sync.WaitFlag,
+}
+
+/// Runs the bots until something stops them: a signal, [[Dispatcher.stop_polling]],
+/// [[Context.stop_polling]], or a bot that can't even answer `getMe`, whose error this returns.
+/// The startup callbacks run before it and the shutdown callbacks after it.
+///
+/// A second call waits for the first one to end.
+pub fn Dispatcher.start_polling(dp: Dispatcher, bots: [Bot], options: PollingOptions = PollingOptions {})
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log, std.sys.Signals, std.tasks.Tasks } fails { Error }
+{
+    if bots.len() == 0 { fail .Misuse { message: "At least one bot instance is required to start polling" } }
+    loop {
+        let (_, mine) = dp.polling.status.compare_exchange(IDLE, RUNNING, .AcqRel, .Acquire)
+        if mine { break }
+        std.tasks.sleep(std.time.millis(GLANCE_MS)) catch { std.tasks.Cancelled {} => { return } }
+    }
+    defer {
+        dp.polling.status.store(IDLE, .Release)
+        let _ = dp.polling.runs.fetch_add(1, .AcqRel)
+    }
+    let watched: Vec<std.sys.Signal> = if options.handle_signals { [.Term, .Int] } else { [] }
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open(watched) catch { e => fail .Misuse { message: "Can't watch signals: $e" } }
+    defer close_signals(move signals)
+    dp.emit_startup(bots, options.data)?
+    std.Log.log(.Info, loggers.DISPATCHER, "Start polling")
+    let run = Run {
+        inbox: std.sync.Channel.new(0), tickets: std.sync.Channel.new(0), ended: std.sync.Channel.new(0),
+        permits: [std.sync.Semaphore.new(options.tasks_concurrency_limit ?? 0) for _ in bots],
+        active: std.sync.Atomic.new(0), closing: std.sync.WaitFlag.new(),
+    }
+    let failure: Option<Error> = dp.run_until_stopped(bots, options, run, signals)
+    close_run(move run)
+    match move failure { .Some(e) => { fail e }, .None => {} }
+}
+
+/// [[Dispatcher.start_polling]]. In Python this one also starts the event loop; here `main`
+/// provides what runs tasks, [[std.tasks.PoolTasks]].
+pub fn Dispatcher.run_polling(dp: Dispatcher, bots: [Bot], options: PollingOptions = PollingOptions {})
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log, std.sys.Signals, std.tasks.Tasks } fails { Error }
+{
+    dp.start_polling(bots, options)?
+}
+
+priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals, std.Log } {
+    std.sys.Signals.close(move w) catch { e => std.Log.log(.Warn, loggers.DISPATCHER, "Can't stop watching signals: $e") }
+}
+priv fn close_run(move run: Run) {
+    let Run { inbox, tickets, ended, .. } = move run
+    std.sync.Channel.release(move tickets)
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move ended)
+}
+
+/// Returns what the run failed with.
+priv fn Dispatcher.run_until_stopped(dp: Dispatcher, bots: [Bot], options: PollingOptions, run: Run, signals: std.sys.SignalWatcher) -> Option<Error>
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log, std.sys.Signals, std.tasks.Tasks }
+{
+    scope {
+        let handlers = fork { dp.handle_jobs(bots, options, run) }
+        let failure = dp.poll_bots(bots, options, run, signals)
+        // What the bots have handed over is handled, because Telegram takes it for received.
+        std.sync.Channel.close(run.tickets)
+        if options.tasks_shutdown_timeout is .Some(_) {
+            std.tasks.Task.join_ok(move handlers)
+            if dp.finish(bots, options) is .Some(e) { failure = .Some(e.clone()) }
+        } else {
+            if dp.finish(bots, options) is .Some(e) { failure = .Some(e.clone()) }
+            run.closing.notify_all()
+            std.tasks.Task.join_ok(move handlers)
+        }
+        move failure
+    }
+}
+
+priv fn Dispatcher.finish(dp: Dispatcher, bots: [Bot], options: PollingOptions) -> Option<Error>
+    needs { App, fsm.Storage, fsm.EventIsolation, std.Log }
+{
+    std.Log.log(.Info, loggers.DISPATCHER, "Polling stopped")
+    try { dp.emit_shutdown(bots, options.data)?; .None } catch { e => .Some(e) }
+}
+
+// Asking for updates
+
+/// Polls for every bot until one of them fails or something asks to stop.
+priv fn Dispatcher.poll_bots(dp: Dispatcher, bots: [Bot], options: PollingOptions, run: Run, signals: std.sys.SignalWatcher) -> Option<Error>
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log, std.sys.Signals, std.tasks.Tasks }
+{
+    let allowed: Option<Vec<str>> = match options.allowed_updates {
+        .Used => .Some(dp.router.resolve_used_update_types()),
+        .Unset => .None,
+        .Only(names) => .Some(names.clone()),
+    }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..bots.len() { tasks.push_linear(fork { dp.poll_bot(bots[i], i, options, allowed, run) }) }
+        let failure: Option<Error> = .None
+        loop {
+            let one = run.ended.recv_timeout(std.time.millis(GLANCE_MS).ns.to_u64())
+            // Closed: the scope around the whole run is cancelled.
+            if one is .Err(.Closed) { break }
+            if one is .Ok(end) {
+                failure = end.failure.clone()
+                break
+            }
+            while (try std.sys.Signals.try_recv(signals)).ok() is .Some(.Some(signal)) {
+                let name = if signal is .Term { "SIGTERM" } else { "SIGINT" }
+                std.Log.log(.Warn, loggers.DISPATCHER, "Received $name signal")
+                let _ = ask_to_stop(dp.polling)
+            }
+            if dp.polling.status.load(.Acquire) == STOPPING { break }
+        }
+        std.tasks.scope_token().cancel()
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+        move failure
+    }
+}
+
+priv fn Dispatcher.poll_bot(dp: Dispatcher, bot: Bot, index: u64, options: PollingOptions, allowed: Option<Vec<str>>, run: Run)
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log, std.tasks.Tasks }
+{
+    let failure: Option<Error> = try { dp.listen(bot, index, options, allowed, run)?; .None } catch { e => .Some(e) }
+    let _ = run.ended.try_send(Ended { failure: move failure })
+}
+
+priv fn Dispatcher.listen(dp: Dispatcher, bot: Bot, index: u64, options: PollingOptions, allowed: Option<Vec<str>>, run: Run)
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log, std.tasks.Tasks } fails { Error }
+{
+    let me = bot.me()?
+    let who = "@${me.username ?? "None"} id=${bot.id()} - ${quoted(me.first_name)}"
+    std.Log.log(.Info, loggers.DISPATCHER, "Run polling for bot $who")
+    defer std.Log.log(.Info, loggers.DISPATCHER, "Polling stopped for bot $who")
+    let backoff = utils.backoff.Backoff.new(options.backoff, std.time.wall_ns().to_u64())
+    let offset: Option<i64> = .None
+    let failed = false
+    while !told_to_end() {
+        let failure: Option<Error> = .None
+        let batch: Vec<Polled> = get_updates(bot, offset, options.polling_timeout, allowed) catch { e => { failure = .Some(e); [] } }
+        if move failure is .Some(e) {
+            if told_to_end() { return }
+            failed = true
+            std.Log.log(.Error, loggers.DISPATCHER, "Failed to fetch updates - ${error_class(e)}: ${e.to_text()}")
+            std.Log.log(.Warn, loggers.DISPATCHER, "Sleep for ${std.text.fmt_f64_fixed(backoff.next_delay(), 6)} seconds and try again... (tryings = ${backoff.counter()}, bot id = ${bot.id()})")
+            backoff.sleep() catch { std.tasks.Cancelled {} => { return } }
+            continue
+        }
+        if failed {
+            std.Log.log(.Info, loggers.DISPATCHER, "Connection established (tryings = ${backoff.counter()}, bot id = ${bot.id()})")
+            backoff.reset()
+            failed = false
+        }
+        for polled in move batch {
+            let Polled { update_id, text } = move polled
+            if !dp.take(bot, index, move text, options, run) { return }
+            // Asking for updates from here on tells Telegram that the earlier ones have arrived.
+            offset = .Some(update_id + 1)
+        }
+    }
+}
+
+priv fn get_updates(bot: Bot, offset: Option<i64>, polling_timeout: i64, allowed: Option<Vec<str>>) -> Vec<Polled> needs { client.Session, std.sys.Clock } fails { Error } {
+    let method = methods.GetUpdates { offset, timeout: .Some(polling_timeout), allowed_updates: allowed.clone() }
+    // Longer than the long poll itself, or every quiet one would look like a lost connection.
+    let wait = std.time.seconds(bot.timeout.ns / 1_000_000_000 + polling_timeout)
+    bot.call<methods.GetUpdates, Vec<Polled>>(move method, .Some(wait))?
+}
+
+/// Whether the scope of this task is cancelled. `std.tasks.scope_cancelled` is always `false` on the
+/// VM that runs the tests.
+priv fn told_to_end() -> bool needs { std.tasks.Tasks } { (try std.tasks.sleep(std.time.nanos(0))) is .Err(_) }
+
+/// Starts handling an update, or handles it. `false` when polling stopped first.
+priv fn Dispatcher.take(dp: Dispatcher, bot: Bot, index: u64, move text: str, options: PollingOptions, run: Run) -> bool
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log, std.tasks.Tasks }
+{
+    if !options.handle_as_tasks {
+        dp.process(bot, text, options.data)
+        return !told_to_end()
+    }
+    if options.tasks_concurrency_limit is .Some(_) {
+        while !run.permits[index].acquire_timeout(1, std.time.millis(GLANCE_MS)) {
+            if told_to_end() { return false }
+        }
+    }
+    run.inbox.try_send(Job { bot: index, text: move text }).is_ok() && run.tickets.try_send(index).is_ok()
+}
+
+// Handling them
+
+priv fn Dispatcher.handle_jobs(dp: Dispatcher, bots: [Bot], options: PollingOptions, run: Run)
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log, std.tasks.Tasks }
+{
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let sweep_at: u64 = 64
+        while (try run.tickets.recv()).ok() is .Some(_) {
+            let _ = run.active.fetch_add(1, .AcqRel)
+            tasks.push_linear(fork { dp.handle_job(bots, options, run) })
+            if tasks.len() >= sweep_at {
+                forget_finished(mut tasks)
+                sweep_at = tasks.len() * 2 + 64
+            }
+        }
+        match options.tasks_shutdown_timeout {
+            .Some(limit) => wait_for_handlers(run, limit),
+            .None => { let _ = run.closing.wait_cancel(.None) },
+        }
+        std.tasks.scope_token().cancel()
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn forget_finished(mut tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    let i = tasks.len()
+    while i > 0 {
+        i -= 1
+        if !tasks[i].is_finished() { continue }
+        if tasks.try_remove(i) is .Some(t) { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn Dispatcher.handle_job(dp: Dispatcher, bots: [Bot], options: PollingOptions, run: Run)
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log }
+{
+    let .Ok(job) = run.inbox.try_recv() else { return }
+    let bot = job.bot
+    dp.process(bots[bot], job.text, options.data)
+    if options.tasks_concurrency_limit is .Some(_) { run.permits[bot].release(1) }
+    let _ = run.active.fetch_sub(1, .AcqRel)
+}
+
+/// Handles an update and makes the request its handler returned (`_process_update`).
+priv fn Dispatcher.process(dp: Dispatcher, bot: Bot, text: str, data: Map<str, std.json.Value>)
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log }
+{
+    let .Some((update, raw)) = validate_update(dp, bot, text, data) else { return }
+    let id = update.update_id
+    let (outcome, asked) = run_update(dp, bot, move update, move raw, data, .Running)
+    log_failure(outcome, id, bot)
+    if outcome is .Reply(request) {
+        silent_call_request(bot, request) catch { e => log_failure(.Failed(e), id, bot) }
+    }
+    if asked is .Requested { let _ = ask_to_stop(dp.polling) }
+}
+
+/// Gives the updates that are still being handled up to `limit` (`_wait_for_handle_update_tasks`).
+priv fn wait_for_handlers(run: Run, limit: std.time.Duration) needs { std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let count = run.active.load(.Acquire)
+    if count == 0 { return }
+    let seconds = ""
+    std.text.push_f64_trimmed(mut seconds, limit.to_seconds_f64(), 9)
+    std.Log.log(.Info, loggers.DISPATCHER, "Waiting up to $seconds seconds for $count update(s) to be handled")
+    let step: i64 = 10_000_000
+    let timer = std.time.Timer.start()
+    let slept: i64 = 0
+    while run.active.load(.Acquire) > 0 {
+        let passed = std.num.max(timer.elapsed_ns().to_i64(), slept)
+        if passed >= limit.ns { break }
+        std.tasks.sleep(std.time.nanos(std.num.min(step, limit.ns - passed).to_u64())) catch { std.tasks.Cancelled {} => { return } }
+        slept += step
+    }
+    let left = run.active.load(.Acquire)
+    if left > 0 {
+        std.Log.log(.Warn, loggers.DISPATCHER, "$left update(s) were not handled within $seconds seconds, cancelling them")
+    }
+}
+
+/// Python's `repr` of a string; characters that Python finds unprintable outside of ASCII stay.
+priv fn quoted(s: str) -> str {
+    let mark = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out = mark.clone()
+    for c in s.chars() {
+        let code: u32 = c
+        match code {
+            '\\' => out.push("\\\\"),
+            '\n' => out.push("\\n"),
+            '\r' => out.push("\\r"),
+            '\t' => out.push("\\t"),
+            '\'' => out.push(if mark == "'" { "\\'" } else { "'" }),
+            _ => {
+                if code < ' ' || code == 127 { out.push("\\x${std.text.fmt_hex_u64(code.to_u64(), 2)}") } else { out.push_char(c) }
+            },
+        }
+    }
+    out.push(mark)
+    move out
+}

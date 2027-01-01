@@ -359,7 +359,10 @@ def ask_port(cases):
 async def main():
     root = logging.getLogger("aiogram"); root.setLevel(logging.DEBUG); root.handlers = [Records()]; root.propagate = False
     warnings.simplefilter("always")
-    warnings.showwarning = lambda m, *a, **k: LOG.append(f"warn aiogram.dispatcher: {m}")
+    def warned(m, *a, **k):  # once, as Python's default filter does; here per dispatcher, that is per case
+        line = f"warn aiogram.dispatcher: {m}"
+        if line not in LOG: LOG.append(line)
+    warnings.showwarning = warned
     bot = Bot("42:TEST")
     cases, want, skipped = [], [], 0
     while len(cases) < N:
