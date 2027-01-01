@@ -7,7 +7,7 @@ import asyncio, json, os, random, subprocess, sys, time
 from aiohttp import web
 EXE = os.path.abspath(sys.argv[1]); SECONDS = float(sys.argv[2]) if len(sys.argv) > 2 else 60; USERS = int(sys.argv[3]) if len(sys.argv) > 3 else 1000
 ME = {f["wire"]: {"i64": 42, "str": "B"}.get(f["t"]["k"], False) for t in json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "api.json")))["types"] if t["name"] == "BotFullInfo" for f in t["fields"] if f["d"] is None}
- answered = 0; given = 0; gate = asyncio.Event(); methods = {}
+answered = 0; given = 0; gate = asyncio.Event(); methods = {}
 async def api(req):
     global answered, given
     m = req.match_info["method"]; d = await req.post(); methods[m] = methods.get(m, 0) + 1
