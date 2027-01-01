@@ -420,12 +420,15 @@ def main():
     if os.environ.get("BREAK"):
         seen = set()
         for i, (o, _, w, _) in enumerate(jobs):
-            # The first answer worth it: one letter or digit in its middle becomes another one.
+            # The first answer worth it: one letter or digit in its middle becomes another one. Answers of
+            # which only the failure is compared aren't.
             v = json.loads(got[i]) if i < len(got) else ""
             spots = [n for n, c in enumerate(v) if c.isascii() and c.isalnum() and v[n - 1:n] != "\\"]
-            if o in seen or not spots or (isinstance(w, str) and w.startswith("!?")): continue
-            seen.add(o); n = spots[len(spots) // 2]
-            got[i] = json.dumps({"true": "false", "false": "true"}.get(v) or v[:n] + (str((int(v[n]) + 1) % 10) if v[n].isdigit() else "q" if v[n] != "q" else "z") + v[n + 1:])
+            if o in seen or not spots or (isinstance(w, str) and w.startswith("!?")) or (isinstance(w, list) and "!" in w): continue
+            # A null field is the same as none, so its name isn't a wrong answer: look for a letter that matters.
+            for n in spots[len(spots) // 2:] + spots[:len(spots) // 2]:
+                x = {"true": "false", "false": "true"}.get(v) or v[:n] + (str((int(v[n]) + 1) % 10) if v[n].isdigit() else "q" if v[n] != "q" else "z") + v[n + 1:]
+                if js(x) != js(v): seen.add(o); got[i] = json.dumps(x); break
     for (op, arg, w, fix), g in zip(jobs, got + [None] * (len(jobs) - len(got))):
         s = stat.setdefault(op, [0, 0, 0]); s[0] += 1
         v = None if g is None else json.loads(g)
