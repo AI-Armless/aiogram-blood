@@ -40,7 +40,7 @@ Differences
   handle. An error's kind carries its `retry_after`, so Python's refusal of half-built exceptions can't happen.
   The refusal of an unknown field says `.when(name)` where Python says `.where(lambda call: ...)`. Python's overrides have no delays, so neither do these.
 - `rejection_of` reads the text back and sees through `perturb`; Python remembers the exception object instead.
-- The synthesizer also builds dates and unions inside an `Optional` or a list, where Python raises `SynthesisError` (34 to 35 fields hit in a run
+- The synthesizer also builds dates and unions inside an `Optional` or a list, where Python raises `SynthesisError` (31 to 35 fields hit in a run
   of `diff_world.py synth`; no method's result is among them). `RichTextUnion` is refused as in Python.
 - `newest_match` has no "the predicate raised" report: a predicate returns a `bool`. Waiting itself (`wait_for_message`) needs waiting.py;
   `chat.wait_timeout(..)` already builds its message.
@@ -53,8 +53,9 @@ Checked against Python with `tools/diff_world.py PART CASES SEED` (host: workspa
 markup, commands (bot command entities), modes (parse modes over whole calls), synth, passed (files), rich, world (random declarations and up to
 149 steps, all answers and the whole state), rules (overrides), floods, named (rejections read back), tables.
 
-Python tests that wait for modeling, actors, environment, mounting, waiting, session or plugin (everything else in these files is ported, often
-several tests in one; tests of identity, binding, `ChatRegistry`, tuples, sets and made-up pydantic classes don't apply):
+Python tests that wait for modeling, actors, environment, mounting, waiting, session or plugin (everything else in these files is ported, on the
+functions of this part where Python goes through an environment, often several tests in one; tests of identity, binding, `ChatRegistry`,
+tuples, sets and made-up pydantic classes don't apply):
 - `test_errors.py`
   - `TestErrorPipeline`: `test_error_handler_receives_the_exception`, `test_handlers_can_catch_the_error_themselves`, `test_state_is_unchanged_after_a_failed_call`
   - `TestThePublicSurface`: `test_every_toolkit_error_is_re_exported`, `test_the_drain_error_is_re_exported_too`, `test_the_background_task_error_is_the_drain_errors_base`
