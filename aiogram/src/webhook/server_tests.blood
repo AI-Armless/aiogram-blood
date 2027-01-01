@@ -1,0 +1,255 @@
+/// Ported from tests/test_webhook/test_aiohttp_server.py.
+namespace aiogram.webhook.server_tests
+
+// Without sockets: what the handler does with a request
+
+/// Answers every update the same way and logs what it gets.
+layer Updates.Fixed(answer: str): aiogram.webhook.Updates needs { std.Log, std.sys.Clock } {
+    fn feed(bot: aiogram.Bot, text: str, data: Map<str, std.json.Value>) -> Option<aiogram.client.Request> fails { aiogram.Error } {
+        say("feed ${bot.token()} $text ${data.len()}")
+        match answer {
+            "text" => .Some(bot.build_request(aiogram.methods.SendMessage { chat_id: .Some(.Id(1)), text: "привет\r\nx" })?),
+            "file" => {
+                let file = aiogram.types.BufferedInputFile { data: b"te\x00st", filename: "имя \"q\" a.txt" }
+                .Some(bot.build_request(aiogram.methods.SendDocument { chat_id: .Some(.Username("@c")), document: .File(.Buffered(move file)), caption: .Some("PASS") })?)
+            },
+            "disk" => .Some(bot.build_request(aiogram.methods.SendDocument { chat_id: .Some(.Id(1)), document: .File(.Fs(aiogram.types.FSInputFile { path: "/dir/a.txt" })) })?),
+            "url" => .Some(bot.build_request(aiogram.methods.SendDocument { chat_id: .Some(.Id(1)), document: .File(.Url(aiogram.types.URLInputFile { url: "https://e.x/a", chunk_size: 2 })) })?),
+            "boom" => { fail .Misuse { message: "Kaboom" } },
+            _ => .None,
+        }
+    }
+    fn feed_in_background(bot: aiogram.Bot, text: str, data: Map<str, std.json.Value>) { say("background ${bot.token()} $text ${data.len()}") }
+}
+layer Session.Files: aiogram.client.Session {
+    fn send(_bot: aiogram.Bot, _request: aiogram.client.Request, _timeout: std.time.Duration) -> aiogram.client.RawResponse { aiogram.client.RawResponse { status: 200, body: "{}" } }
+    fn stream(_url: str, _headers: [(str, str)], _timeout: std.time.Duration, _chunk_size: u64, on_chunk: ([u8]) -> bool) {
+        let _ = on_chunk(b"ab")
+        let _ = on_chunk(b"c")
+    }
+}
+priv fn say(line: str) needs { std.Log } { std.Log.log(.Info, "test", line) }
+priv layer Around = { std.sys.Clock.Fixed, std.Log.Sim, std.sys.Random.Fixed, std.sys.MemFs, Session.Files }
+
+priv fn bot() -> aiogram.Bot fails { aiogram.Error } { aiogram.Bot.new("42:TEST")? }
+priv fn waiting(path: str = "/webhook") -> aiogram.webhook.RequestHandler fails { aiogram.Error } { aiogram.webhook.RequestHandler.simple(path, bot()?, .None, false) }
+/// Status, content type and body; the boundary is replaced by `B`.
+priv fn shown(r: http.Response) -> str {
+    let raw = (try std.bytes.to_str(body_of(r))).ok() ?? "?"
+    let kind = r.content_type.clone()
+    if kind.split("boundary=").len() == 2 {
+        let boundary = kind.split("boundary=")[1].clone()
+        raw = raw.replace(boundary, "B")
+        kind = kind.replace(boundary, "B")
+    }
+    "${r.status} $kind\n$raw"
+}
+priv fn body_of(r: http.Response) -> Vec<u8> {
+    let tx = std.bytes.Bytes.new()
+    http.write_response(mut tx, r.clone(), b"", true, .Full)
+    let all = std.bytes.Bytes.into_vec(move tx)
+    for i in 3..all.len() { if all[i - 3] == '\r' && all[i - 2] == '\n' && all[i - 1] == '\r' && all[i] == '\n' { return all.view_of()[i + 1..].to_vec() } }
+    []
+}
+priv fn said() -> str needs { std.sim.Log } { std.text.join([ r.msg.clone() for r in std.sim.Log.records() ], "\n") }
+
+test "no answer is an empty object" {
+    provide { Around, Updates.Fixed(""), aiogram.webhook.App.Webhook([waiting()?]) } {
+        assert shown(http.call(.Post, "/webhook", "", "{\"update_id\":1}")) == "200 application/json\n{}"
+        assert said() == "feed 42:TEST {\"update_id\":1} 0"
+        assert http.call(.Get, "/webhook").status == 405 && http.call(.Post, "/elsewhere").status == 404
+    }
+}
+
+// The bodies below are what `_build_response_writer` of Python aiogram writes, with its random names
+// replaced by `B` and `file0`.
+
+test "an answer is a form" {
+    provide { Around, Updates.Fixed("text"), aiogram.webhook.App.Webhook([waiting()?]) } {
+        let r = http.call(.Post, "/webhook", "", "{}")
+        assert shown(r) == "200 multipart/form-data; boundary=B\n--B\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"method\"\r\n\r\nsendMessage\r\n--B\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n1\r\n--B\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\nпривет\r\nx\r\n--B--\r\n"
+        // `secrets.token_urlsafe(16)` is 22 characters.
+        assert r.content_type.len() == "multipart/form-data; boundary=webhookBoundary".len() + 22
+    }
+}
+
+test "and has files in it" {
+    provide { Around, Updates.Fixed("file"), aiogram.webhook.App.Webhook([waiting()?]) } {
+        assert shown(http.call(.Post, "/webhook", "", "{}")) == "200 multipart/form-data; boundary=B\n--B\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"method\"\r\n\r\nsendDocument\r\n--B\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n@c\r\n--B\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"document\"\r\n\r\nattach://file0\r\n--B\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\nPASS\r\n--B\r\nContent-Type: application/octet-stream\r\nContent-Disposition: form-data; name=\"file0\"; filename=\"%D0%B8%D0%BC%D1%8F%20%22q%22%20a.txt\"\r\n\r\nte\0st\r\n--B--\r\n"
+    }
+    provide { Around, Updates.Fixed("url"), aiogram.webhook.App.Webhook([waiting()?]) } {
+        assert shown(http.call(.Post, "/webhook", "", "{}")).contains("name=\"file0\"; filename=\"file0\"\r\n\r\nabc\r\n--B--")
+    }
+    provide { Around, Updates.Fixed("disk"), aiogram.webhook.App.Webhook([waiting()?]) } {
+        std.sys.Fs.make_dir_all("/dir")?
+        std.sys.write_text("/dir/a.txt", "from disk")?
+        assert shown(http.call(.Post, "/webhook", "", "{}")).contains("name=\"file0\"; filename=\"a.txt\"\r\n\r\nfrom disk\r\n--B--")
+        std.sys.Fs.remove("/dir/a.txt")?
+        assert http.call(.Post, "/webhook", "", "{}").status == 500
+        assert said().contains("Error handling request: OSError: /dir/a.txt")
+    }
+}
+
+test "in the background Telegram is answered at once" {
+    let h = aiogram.webhook.RequestHandler.simple("/webhook", bot()?)
+    h.data.insert("k", .Null)
+    provide { Around, Updates.Fixed("text"), aiogram.webhook.App.Webhook([move h]) } {
+        assert shown(http.call(.Post, "/webhook", "", "{}")) == "200 application/json; charset=utf-8\n{}"
+        assert said() == "background 42:TEST {} 1"
+    }
+}
+
+test "the secret must match" {
+    for (secret, sent, status) in [
+        (Option<str>.Some("vasya228"), "", 401u16), (.Some("vasya228"), "X-Telegram-Bot-Api-Secret-Token: vasya229", 401), (.Some("vasya228"), "X-Telegram-Bot-Api-Secret-Token: vasya22", 401),
+        (.Some("vasya228"), "x-telegram-bot-api-secret-token: vasya228", 200), (.Some(""), "", 200), (.None, "X-Telegram-Bot-Api-Secret-Token: any", 200),
+    ] {
+        provide { Around, Updates.Fixed(""), aiogram.webhook.App.Webhook([aiogram.webhook.RequestHandler.simple("/webhook", bot()?, secret)]) } {
+            let r = http.call(.Post, "/webhook", sent, "{}")
+            assert r.status == status
+            if status == 401 { assert shown(r) == "401 text/plain; charset=utf-8\nUnauthorized" && said() == "" }
+        }
+    }
+}
+
+test "the charset of the request is ignored, and a body that isn't JSON fails" {
+    provide { Around, Updates.Fixed(""), aiogram.webhook.App.Webhook([waiting()?]) } {
+        for charset in ["utf-16", "punycode"] {
+            assert http.call(.Post, "/webhook", "Content-Type: application/json; charset=$charset", "{\"text\":\"é\"}").status == 200
+        }
+        assert said() == "feed 42:TEST {\"text\":\"é\"} 0\nfeed 42:TEST {\"text\":\"é\"} 0"
+        for body in ["", "{", "{} x"] { assert http.call(.Post, "/webhook", "", body).status == 500 }
+    }
+    provide { Around, Updates.Fixed("boom"), aiogram.webhook.App.Webhook([waiting()?]) } {
+        assert http.call(.Post, "/webhook", "", "{}").status == 500
+        assert said().ends_with("Error handling request: RuntimeError: Kaboom")
+    }
+}
+
+test "the token in the path chooses the bot" {
+    assert (try aiogram.webhook.RequestHandler.token_based("/webhook")) is .Err(.Misuse { message }) && message == "Path should contains '{bot_token}' substring"
+    let plain = aiogram.webhook.RequestHandler.token_based("/webhook/{bot_token}")?
+    let nested = aiogram.webhook.RequestHandler.token_based("/{kind}/bots/{bot_token}/x", aiogram.BotOptions {}, false)?
+    assert plain.verify_secret("petro328")
+    provide { Around, Updates.Fixed(""), aiogram.webhook.App.Webhook([move plain, move nested]) } {
+        assert http.call(.Post, "/webhook/42:TEST", "", "{}").status == 200
+        assert http.call(.Post, "/webhook/1337:TEST", "", "{}").status == 200
+        assert http.call(.Post, "/a/bots/7:TEST/x", "", "{}").status == 200
+        assert said() == "background 42:TEST {} 0\nbackground 1337:TEST {} 0\nfeed 7:TEST {} 0"
+        assert http.call(.Post, "/webhook/nonsense", "", "{}").status == 500
+    }
+}
+
+test "the IP filter" {
+    provide { Around, Updates.Fixed(""), aiogram.webhook.App.Webhook([waiting()?]), aiogram.webhook.App.IPFilter(aiogram.webhook.IPFilter.telegram()) } {
+        assert shown(http.call(.Post, "/webhook", "", "{}")) == "401 text/plain; charset=utf-8\n401: Unauthorized"
+        assert http.call(.Post, "/webhook", "X-Forwarded-For: 10.0.0.1", "{}").status == 401
+        assert said() == "Blocking request from an unauthorized IP: \nBlocking request from an unauthorized IP: 10.0.0.1"
+        assert http.call(.Post, "/webhook", "X-Forwarded-For: 149.154.167.220", "{}").status == 200
+        assert http.call(.Post, "/webhook", "X-Forwarded-For: 149.154.167.220,10.111.0.2", "{}").status == 200
+        assert http.call(.Post, "/webhook", "X-Forwarded-For: unknown", "{}").status == 500
+    }
+}
+
+// The whole server on a real socket
+
+layer App.Echo: aiogram.App needs { std.Log, std.tasks.Tasks, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) {
+        dp.message.register("echo")
+        dp.startup.push("up")
+        dp.shutdown.push("down")
+    }
+    fn handle(_name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        let text = ctx.message()?.text.clone() ?? ""
+        if text == "slow" { let _ = try std.tasks.sleep(std.time.millis(400)) }
+        say("handled $text")
+        if text == "silent" { return .Done }
+        ctx.reply_with(aiogram.methods.SendMessage { chat_id: .Some(.Id(ctx.message()?.chat.id)), text: move text })?
+    }
+    fn on_startup(_name: str, mut ctx: aiogram.LifecycleContext) { say("up ${ctx.bot.id()}") }
+    fn on_shutdown(_name: str, mut ctx: aiogram.LifecycleContext) { say("down ${ctx.bot.id()}") }
+}
+layer Session.Said: aiogram.client.Session needs { std.Log } {
+    fn send(_bot: aiogram.Bot, request: aiogram.client.Request, _timeout: std.time.Duration) -> aiogram.client.RawResponse {
+        say("call ${request.method}")
+        aiogram.client.RawResponse { status: 200, body: r#"{"ok":true,"result":true}"# }
+    }
+    fn stream(_url: str, _headers: [(str, str)], _timeout: std.time.Duration, _chunk_size: u64, _on_chunk: ([u8]) -> bool) {}
+}
+layer Storage.Nothing: aiogram.fsm.Storage {
+    fn set_state(_key: aiogram.fsm.StorageKey, _state: Option<str>) {}
+    fn get_state(_key: aiogram.fsm.StorageKey) -> Option<str> { .None }
+    fn set_data(_key: aiogram.fsm.StorageKey, _data: Map<str, std.json.Value>) {}
+    fn get_data(_key: aiogram.fsm.StorageKey) -> Map<str, std.json.Value> { Map.new() }
+    fn update_data(_key: aiogram.fsm.StorageKey, _data: Map<str, std.json.Value>) -> Map<str, std.json.Value> { Map.new() }
+}
+priv layer Machine = {
+    std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, std.sys.SystemFs, std.sys.Random.Live,
+    std.Log.Sim, aiogram.fsm.EventIsolation.Disabled, Storage.Nothing, Session.Said, App.Echo,
+}
+
+/// The response to an update with this text, or what went wrong.
+priv fn post(port: u16, path: str, text: str, headers: str = "") -> str needs { std.sys.Net } {
+    let body = "{\"update_id\":1,\"message\":{\"message_id\":1,\"date\":1,\"chat\":{\"id\":42,\"type\":\"private\"},\"text\":\"$text\"}}"
+    try {
+        let c = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+        defer std.sys.Net.close_quiet(move c)
+        std.sys.Net.send(c, "POST $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n${headers}Content-Length: ${body.len()}\r\n\r\n$body")?
+        let all = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(c, mut all, 65_536)? > 0 {}
+        std.text.from_utf8_lossy(all.view_of())
+    } catch { e => "failed: $e" }
+}
+
+test "a server on a socket: answers, background work, secrets, callbacks and the end" {
+    provide { Machine } {
+        let dp = aiogram.Dispatcher.new()
+        let b = bot()?
+        let handlers = [
+            aiogram.webhook.RequestHandler.simple("/wait", b, .None, false), aiogram.webhook.RequestHandler.simple("/go", b), aiogram.webhook.RequestHandler.simple("/secret", b, .Some("s3")),
+        ]
+        let got: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move got)
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ports)
+        let handles: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move handles) { move h => h.release() }
+        scope {
+            let client = fork {
+                let port = ports.recv() ?? 0
+                got.with_mutex { mut all => all.push(post(port, "/wait", "hi")) }
+                got.with_mutex { mut all => all.push(post(port, "/wait", "silent")) }
+                got.with_mutex { mut all => all.push(post(port, "/go", "later")) }
+                got.with_mutex { mut all => all.push(post(port, "/secret", "no")) }
+                got.with_mutex { mut all => all.push(post(port, "/secret", "yes", "X-Telegram-Bot-Api-Secret-Token: s3\r\n")) }
+                if (try handles.recv()).ok() is .Some(h) {
+                    h.shutdown()
+                    h.release()
+                }
+            }
+            let options = aiogram.webhook.ServeOptions { port: 0, addr: http.LOOPBACK, tasks_shutdown_timeout: .Some(std.time.seconds(5)) }
+            let served: Option<()> = try aiogram.webhook.serve_with(dp, handlers, options, { h =>
+                let _ = ports.try_send(h.port())
+                match move handles.try_send(h.share()) {
+                    .Ok(_) => {},
+                    .Err(.Full { item }) | .Err(.Closed { item }) => item.release(),
+                }
+            })
+            std.tasks.Task.join_ok(move client)
+            assert served is .Some(())
+        }
+        let all = got.with_mutex { mut v => v.clone() }
+        assert all.len() == 5
+        assert all[0].starts_with("HTTP/1.1 200") && all[0].contains("name=\"text\"\r\n\r\nhi\r\n") && all[0].contains("multipart/form-data")
+        assert all[1].starts_with("HTTP/1.1 200") && all[1].ends_with("\r\n\r\n{}")
+        assert all[2].starts_with("HTTP/1.1 200") && all[2].ends_with("\r\n\r\n{}")
+        assert all[3].starts_with("HTTP/1.1 401")
+        assert all[4].starts_with("HTTP/1.1 200")
+        let log = said()
+        assert log.starts_with("up 42\n") && log.ends_with("down 42")
+        assert log.contains("handled later") && log.contains("handled yes") && !log.contains("handled no")
+        // Two answers went with the response or nowhere, two were requested.
+        assert log.split("call sendMessage").len() == 3
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}

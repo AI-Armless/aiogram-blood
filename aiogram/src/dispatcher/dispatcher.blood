@@ -319,8 +319,10 @@ pub fn Router.emit_shutdown(r: Router, mut ctx: LifecycleContext) needs { App } 
     for child in r.sub_routers { child.emit_shutdown(mut ctx)? }
 }
 
-/// Calls every startup callback with the last of `bots`, as Python does.
+/// Calls every startup callback with the last of `bots`, as Python does. Without bots it fails with
+/// `.Misuse` if there is a callback to call.
 pub fn Dispatcher.emit_startup(dp: Dispatcher, bots: [Bot], data: Map<str, std.json.Value> = Map.new()) needs { App } fails { Error } {
+    if bots.len() == 0 && !has_callbacks(dp.router, true) { return }
     let ctx = dp.lifecycle(bots, data)?
     dp.router.emit_startup(mut ctx)?
 }
@@ -328,12 +330,18 @@ pub fn Dispatcher.emit_startup(dp: Dispatcher, bots: [Bot], data: Map<str, std.j
 pub fn Dispatcher.emit_shutdown(dp: Dispatcher, bots: [Bot], data: Map<str, std.json.Value> = Map.new())
     needs { App, fsm.Storage, fsm.EventIsolation } fails { Error }
 {
-    let ctx = dp.lifecycle(bots, data)?
     fsm.Storage.close()
     fsm.EventIsolation.close()
+    if bots.len() == 0 && !has_callbacks(dp.router, false) { return }
+    let ctx = dp.lifecycle(bots, data)?
     dp.router.emit_shutdown(mut ctx)?
 }
+priv fn has_callbacks(r: Router, startup: bool) -> bool {
+    if !(if startup { r.startup.is_empty() } else { r.shutdown.is_empty() }) { return true }
+    for child in r.sub_routers { if has_callbacks(child, startup) { return true } }
+    false
+}
 priv fn Dispatcher.lifecycle(dp: Dispatcher, bots: [Bot], data: Map<str, std.json.Value>) -> LifecycleContext fails { Error } {
-    if bots.len() == 0 { fail .Misuse { message: "At least one bot instance is required" } }
+    if bots.len() == 0 { fail .Misuse { message: "Startup and shutdown callbacks need a bot" } }
     LifecycleContext { bot: bots[bots.len() - 1].clone(), bots: [b.clone() for b in bots], data: dp.workflow(data) }
 }
