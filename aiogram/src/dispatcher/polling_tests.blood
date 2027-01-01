@@ -302,14 +302,17 @@ test "the limit holds updates back for each bot" {
         assert starts == "test: start slow 1 bot=42\ntest: start slow 2 bot=42\ntest: start slow 3 bot=42\ntest: start slow 4 bot=42\ntest: start slow 5 bot=42"
         let running: i64 = 0
         let most: i64 = 0
+        let ended: i64 = 0
+        let ended_before_confirming: i64 = 0
         for s in steps {
             if s.starts_with("test: start ") { running += 1 }
-            if s.starts_with("test: end") { running -= 1 }
+            if s.starts_with("test: end") { running -= 1; ended += 1 }
+            if s.contains("offset=6") { ended_before_confirming = ended }
             if running > most { most = running }
         }
-        assert most == 2 && running == 1
-        // The batch is confirmed once its last update has its place.
-        assert steps[10] == "test: cancelled 5" && steps[8].contains("offset=6") || steps[9].contains("offset=6")
+        assert most == 2 && running == 1 && ended == 4
+        // The batch is confirmed once its last update has a place, which takes three to end.
+        assert ended_before_confirming >= 3 && steps[10] == "test: cancelled 5"
     }
 }
 
