@@ -1,0 +1,93 @@
+/// Ported from tests/test_filters/test_command.py.
+namespace aiogram.filters.command_tests
+
+layer App.Nothing: aiogram.App {
+    fn routes(mut _dp: aiogram.Router) {}
+    fn handle(_name: str, mut _ctx: aiogram.Context) -> aiogram.Outcome { .Unhandled }
+}
+const FLAGS: str = "\"can_join_groups\":false,\"can_read_all_group_messages\":false,\"supports_guest_queries\":false,\"supports_inline_queries\":false,\"needs_inline_query_location\":false,\"can_connect_to_business\":false,\"has_main_web_app\":false,\"has_topics_enabled\":false,\"allows_users_to_create_topics\":false,\"has_topic_sidebar\":false,\"can_manage_bots\":false,\"supports_join_request_queries\":false"
+/// A message in a chat with a bot called `tbot`.
+priv fn message(text: str, usernames: [str] = ["tbot"]) -> aiogram.Context fails { aiogram.Error, std.json.Bad } {
+    let raw = "{\"update_id\":1,\"message\":{\"message_id\":1,\"date\":1,\"chat\":{\"id\":42,\"type\":\"private\"},\"text\":${std.json.encode(text)}}}"
+    let name: str = if usernames.len() > 0 { ",\"username\":\"${usernames[0]}\",\"active_usernames\":${std.json.encode(usernames.to_vec())}" } else { "" }
+    let me = std.json.decode<aiogram.types.BotFullInfo>("{\"id\":42,\"is_bot\":true,\"first_name\":\"T\",$FLAGS$name}")?
+    aiogram.Context { bot: aiogram.Bot.new("42:TEST")?.with_me(move me), update: std.json.decode(raw)?, raw: std.json.Value.parse(raw)?, event_type: "message" }
+}
+priv fn passes(f: aiogram.Filter, text: str) -> bool needs { aiogram.App, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error, std.json.Bad } {
+    let ctx = message(text)?
+    f.check(mut ctx)?
+}
+priv fn test_digits(move magic: Option<aiogram.magic.F> = .None) -> aiogram.Filter { aiogram.filters.command_regexp("test(\\d+)", aiogram.magic.RegexFlags {}, aiogram.filters.CommandOptions { magic: move magic }) }
+priv fn start(deep_link: Option<bool>, encoded: bool = false) -> aiogram.Filter { aiogram.filters.command_start(deep_link: deep_link, deep_link_encoded: encoded) }
+
+test "a command needs a name" {
+    provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Nothing } {
+        let ctx = message("/test")?
+        assert (try aiogram.Filter.check(aiogram.filters.commands([]), mut ctx)) is .Err(.Raised { class, .. }) && class == "ValueError"
+    }
+    assert aiogram.filters.Command.new([]).problem() == .Some("At least one command should be specified")
+}
+test "names are folded when case doesn't matter" {
+    let c = aiogram.filters.Command.new([.Name("Test1"), .Name("teSt3")], ignore_case: true)
+    assert c.info().commands == ["test1", "test3"]
+    assert aiogram.filters.Command.new([.Name("TeSt")]).info().commands == ["TeSt"]
+}
+test "parse command" {
+    provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Nothing } {
+        let plain = aiogram.filters.command("test")
+        for text in ["/test@tbot", "/test", "/test@tbot some args"] { assert passes(plain, text)? }
+        for text in ["!test", "/tests", "/", "/ test", "", " ", "test", " test", "a"] { assert !passes(plain, text)? }
+        assert passes(test_digits(), "/test42@tbot some args")?
+        assert passes(test_digits(.Some(aiogram.magic.F.path("args").eq("some args"))), "/test42@tbot some args")?
+        assert !passes(test_digits(.Some(aiogram.magic.F.path("args").eq("test"))), "/test42@tbot some args")?
+        assert passes(start(.None), "/start test")? && passes(start(.None), "/start")? && passes(start(.Some(false)), "/start")?
+        assert !passes(start(.Some(false)), "/start test")? && !passes(start(.Some(true)), "/start")? && passes(start(.Some(true)), "/start test")?
+        assert !passes(start(.Some(true), true), "/start test")? && passes(start(.Some(true), true), "/start dGVzdA")?
+        assert !passes(start(.Some(true), true), "/start a")? && !passes(start(.Some(true), true), "/start abcde")?
+        assert passes(aiogram.filters.command("test", ignore_case: true), "/TeSt")? && passes(aiogram.filters.command("TeSt", ignore_case: true), "/test")?
+        assert !passes(plain, "/TeSt")? && !passes(aiogram.filters.command("TeSt"), "/test")? && passes(aiogram.filters.command("TeSt"), "/TeSt")?
+    }
+}
+test "the command and the result of the magic filter reach the handler" {
+    provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Nothing } {
+        let ctx = message("/test 42")?
+        assert aiogram.filters.command("test", magic: .Some(aiogram.magic.F.path("args").as_("args"))).check(mut ctx)?
+        assert ctx.get<str>("args") == .Some("42")
+        let .Some(c) = ctx.get<aiogram.filters.CommandObject>("command") else { assert false; return }
+        assert c.command == "test" && c.prefix == "/" && c.mention is .None && c.args == .Some("42")
+        ctx = message("/test42")?
+        assert test_digits().check(mut ctx)?
+        assert ctx.get<aiogram.filters.CommandObject>("command") is .Some(d) && d.regexp_match is .Some(m) && m.group(1) == .Some("42")
+        // A caption counts, another kind of event doesn't.
+        ctx = message("/test")?
+        ctx.event_type = "callback_query"
+        assert !aiogram.filters.command("test").check(mut ctx)?
+    }
+}
+test "mentions" {
+    // The session has no answers: asking the server would fail the test.
+    provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Nothing } {
+        let f = aiogram.filters.command("test")
+        for text in ["/test", "/test@tbot", "/test@TBot", "/test@tbot_ai", "/test@TBot_AI"] { let ctx = message(text, ["tbot", "tbot_ai"])?; assert f.check(mut ctx)? }
+        for text in ["/test@mention", "/test@other_bot"] { let ctx = message(text, ["tbot", "tbot_ai"])?; assert !f.check(mut ctx)? }
+        let other = message("/test@tbot_ai")?
+        assert !f.check(mut other)?
+        let nameless = message("/test@anything", [])?
+        assert f.check(mut nameless)?
+        let ignored = message("/test@other")?
+        assert aiogram.filters.command("test", ignore_mention: true).check(mut ignored)?
+    }
+}
+test "command object" {
+    let c = aiogram.filters.CommandObject { command: "command", mention: .Some("mention"), args: .Some("args") }
+    assert c.mentioned() && c.text() == "/command@mention args"
+    let bare = aiogram.filters.CommandObject { prefix: "!", command: "command" }
+    assert !bare.mentioned() && bare.text() == "!command"
+}
+test "a handler's commands are in its flags" {
+    let dp = aiogram.Router.new("root")
+    dp.message.register("start", [aiogram.filters.command("start"), aiogram.filters.command("begin", prefix: "!")])
+    let all: Option<Vec<aiogram.filters.CommandInfo>> = match dp.message.handlers[0].flags.get_view("commands") { .Some(v) => try std.json.decode(std.json.encode(v)), .None => .None }
+    let .Some(infos) = all else { assert false; return }
+    assert infos.len() == 2 && infos[0].commands == ["start"] && infos[1].prefix == "!"
+}

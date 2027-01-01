@@ -1,0 +1,41 @@
+namespace aiogram.filters
+
+/// What a [[StateFilter]] allows.
+pub enum StateRule {
+    /// A state as it is stored, such as `Form:age`, or `*` for any state and none.
+    Name(str),
+    State(aiogram.fsm.State),
+    /// Any state of a group: the full names of its states, those of the groups inside it included.
+    Group(Vec<str>),
+    /// No state.
+    Unset,
+}
+
+/// Passes when the user's state is one of these (`StateFilter`).
+pub struct StateFilter { pub states: Vec<StateRule> }
+
+/// At least one state is needed: without any, the filter never passes and [[aiogram.Filter.problem]]
+/// reports it.
+pub fn StateFilter.new(move states: Vec<StateRule>) -> StateFilter { StateFilter { states: move states } }
+
+/// Whether `raw_state`, a stored state or none, is allowed.
+pub fn StateFilter.allows(s: StateFilter, raw_state: Option<str>) -> bool {
+    for rule in s.states {
+        let ok: bool = match rule {
+            .Unset => raw_state is .None,
+            .Name(name) => name == "*" || raw_state == .Some(name.clone()),
+            .State(state) => match state.full_name() { .Some(name) => name == "*" || raw_state == .Some(name), .None => raw_state is .None },
+            .Group(names) => match raw_state { .Some(now) => names.contains(now), .None => false },
+        }
+        if ok { return true }
+    }
+    false
+}
+pub fn StateFilter.check(s: StateFilter, ctx: aiogram.Context) -> bool { s.allows(ctx.raw_state) }
+
+/// Only in this state: `aiogram.filters.state(Form.age())`.
+pub fn state(move s: aiogram.fsm.State) -> aiogram.Filter { .State(StateFilter { states: [.State(move s)] }) }
+/// Only when there is no state: Python's `StateFilter(None)`.
+pub fn no_state() -> aiogram.Filter { .State(StateFilter { states: [.Unset] }) }
+/// In any state, and without one: Python's `StateFilter("*")`.
+pub fn any_state() -> aiogram.Filter { .State(StateFilter { states: [.Name("*")] }) }

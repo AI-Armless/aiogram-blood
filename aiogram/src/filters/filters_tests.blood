@@ -1,0 +1,138 @@
+/// Ported from tests/test_filters: chat_member_updated, exception, logic and state.
+namespace aiogram.filters.other_tests
+
+layer App.Rules: aiogram.App {
+    fn routes(mut _dp: aiogram.Router) {}
+    fn handle(_name: str, mut _ctx: aiogram.Context) -> aiogram.Outcome { .Unhandled }
+    fn check(name: str, mut ctx: aiogram.Context) -> bool {
+        match name {
+            "yes" => true,
+            "r" => { ctx.put("r", true); true },
+            "a" => { ctx.put("a", 42i64); true },
+            // Writes and then doesn't pass.
+            "messy" => { ctx.put("messy", true); false },
+            "has r" => ctx.data.contains("r"),
+            _ => false,
+        }
+    }
+}
+priv fn context(event_type: str = "message") -> aiogram.Context fails { aiogram.Error, std.json.Bad } {
+    let raw = "{\"update_id\":0}"
+    aiogram.Context { bot: aiogram.Bot.new("42:TEST")?, update: std.json.decode(raw)?, raw: std.json.Value.parse(raw)?, event_type: event_type.clone() }
+}
+priv fn own(name: str) -> aiogram.Filter { .Custom(name.clone()) }
+
+// Logic -----------------------------------------------------------------------------------------
+
+/// The result and the names in the data afterwards.
+priv fn outcome(f: aiogram.Filter) -> str needs { aiogram.App, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error, std.json.Bad } {
+    let ctx = context()?
+    let passed = f.check(mut ctx)?
+    "$passed ${std.text.join([k.clone() for k in ctx.data.keys_view()], " ")}"
+}
+test "and, or and not" {
+    provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Rules } {
+        assert outcome(aiogram.and_f(own("yes"), own("yes")))? == "true " && outcome(aiogram.and_f(own("yes"), own("no")))? == "false "
+        assert outcome(aiogram.and_f(own("no"), own("no")))? == "false " && outcome(aiogram.and_f(own("r"), own("no")))? == "false "
+        assert outcome(aiogram.and_f(own("r"), own("yes")))? == "true r" && outcome(aiogram.or_f(own("yes"), own("yes")))? == "true "
+        assert outcome(aiogram.or_f(own("yes"), own("no")))? == "true " && outcome(aiogram.or_f(own("no"), own("no")))? == "false "
+        assert outcome(aiogram.or_f(own("no"), own("r")))? == "true r" && outcome(aiogram.or_f(own("r"), own("a")))? == "true r"
+        assert outcome(aiogram.invert_f(own("no")))? == "true " && outcome(aiogram.or_f(own("messy"), own("a")))? == "true a"
+    }
+}
+test "and passes its data to the next filters" {
+    provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Rules } {
+        assert outcome(aiogram.and_f(own("r"), own("has r")))? == "true r"
+        assert outcome(aiogram.and_f(own("r"), aiogram.invert_f(own("has r"))))? == "false "
+    }
+}
+
+// State -----------------------------------------------------------------------------------------
+
+test "state filter" {
+    let form: aiogram.filters.StateRule = .Group(["MyGroup:state"])
+    assert aiogram.filters.StateFilter.new([.State(aiogram.fsm.State { name: "state" })]).allows(.Some("@:state"))
+    assert aiogram.filters.StateFilter.new([form.clone()]).allows(.Some("MyGroup:state")) && !aiogram.filters.StateFilter.new([form.clone()]).allows(.None)
+    assert aiogram.filters.StateFilter.new([.Name("*")]).allows(.Some("state")) && aiogram.filters.StateFilter.new([.Name("*")]).allows(.None)
+    assert aiogram.filters.StateFilter.new([.Unset]).allows(.None) && !aiogram.filters.StateFilter.new([.Unset]).allows(.Some("state"))
+    assert aiogram.filters.StateFilter.new([.State(aiogram.fsm.State { name: "state" }), .Name("state")]).allows(.Some("state"))
+    assert !aiogram.filters.StateFilter.new([form.clone(), .State(aiogram.fsm.State { name: "state" })]).allows(.Some("state"))
+}
+test "a state filter without states is a mistake" {
+    assert aiogram.Filter.problem(.State(aiogram.filters.StateFilter.new([]))) == .Some("At least one state is required")
+    assert aiogram.Filter.problem(aiogram.and_f(own("yes"), .Magic(aiogram.magic.F.path("text").regexp("(")))) is .Some(_)
+    assert aiogram.Filter.problem(.ExceptionType(aiogram.filters.ExceptionTypeFilter.new([]))) == .Some("At least one exception type is required")
+    assert aiogram.Filter.problem(aiogram.filters.command("start")) is .None
+}
+
+// Exceptions ------------------------------------------------------------------------------------
+
+priv fn passes(f: aiogram.Filter, move e: aiogram.Error) -> bool needs { aiogram.App, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error, std.json.Bad } {
+    let ctx = context("error")?
+    ctx.error = .Some(aiogram.types.Ref.new(move e))
+    let passed = f.check(mut ctx)?
+    // The data belongs to the filter on messages alone.
+    passed && (!(f is .ExceptionMessage(_)) || (ctx.get<aiogram.magic.Match>("match_exception") is .Some(m) && m.group(0) == .Some("KABOOM")))
+}
+test "exception message" {
+    provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Rules } {
+        let f = aiogram.filters.exception_message("KABOOM")
+        assert !passes(f, .Misuse { message: "" })? && !passes(f, .Misuse { message: "no KABOOM" })?
+        assert passes(f, .Raised { class: "ValueError", message: "KABOOM!" })?
+    }
+}
+test "exception type" {
+    provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Rules } {
+        let mine = aiogram.filters.exception_type("MyException")
+        assert !passes(mine, .Raised { class: "ValueError", message: "" })? && passes(mine, .Raised { class: "MyException", message: "" })?
+        assert passes(mine, .Raised { class: "MyAnotherException", message: "", bases: ["MyException"] })?
+        let api: aiogram.Error = .Api(aiogram.ApiError { kind: .Restarting, method: "getMe", message: "" })
+        for class in ["RestartingTelegram", "TelegramServerError", "TelegramAPIError", "DetailedAiogramError", "AiogramError", "Exception"] { assert passes(aiogram.filters.exception_type(class), api.clone())? }
+        for class in ["TelegramBadRequest", "ValueError", "TelegramNetworkError"] { assert !passes(aiogram.filters.exception_type(class), api.clone())? }
+    }
+}
+
+// Chat members ----------------------------------------------------------------------------------
+
+test "markers" {
+    let m = aiogram.filters.Marker { name: "test" }
+    assert "$m" == "TEST" && "${m.plus()}" == "+TEST" && "${m.minus()}" == "-TEST" && m.plus().is_member == .Some(true)
+    assert !m.check("member", .None) && m.check("test", .None) && !m.plus().check("test", .None) && m.plus().check("test", .Some(true)) && !m.plus().check("test", .Some(false))
+}
+test "groups and transitions" {
+    let a = aiogram.filters.Marker { name: "test1" }
+    let b = aiogram.filters.Marker { name: "test2" }
+    assert a.or(a).statuses().len() == 1 && a.or(b).or(a.plus()).statuses().len() == 3 && a.or(b) == b.or(a)
+    assert "${a.or(a)}" == "TEST1" && "${a.or(b)}" == "(TEST1 | TEST2)" && "${a.or(a.plus())}" == "(+TEST1 | TEST1)"
+    assert a.or(b).check("test2", .None) && !a.or(b).check("test", .None)
+    let t = a.to(b)
+    assert "$t" == "TEST1 >> TEST2" && "${t.inverted()}" == "TEST2 >> TEST1" && a.came_from(b) == t.inverted() && a.or(b).came_from(a) == a.to(a.or(b))
+}
+priv fn changed(old: str, new: str) -> aiogram.Context fails { aiogram.Error, std.json.Bad } {
+    let user = "\"user\":{\"id\":42,\"is_bot\":false,\"first_name\":\"T\"}"
+    let raw = "{\"update_id\":1,\"chat_member\":{\"chat\":{\"id\":42,\"type\":\"group\"},\"from\":{\"id\":42,\"is_bot\":false,\"first_name\":\"T\"},\"date\":1,\"old_chat_member\":{$user,$old},\"new_chat_member\":{$user,$new}}}"
+    let ctx = context("chat_member")?
+    ctx.raw = std.json.Value.parse(raw)?
+    // Only the filter's own fields matter here, so the typed update stays as small as it can be.
+    ctx.update = std.json.decode("{\"update_id\":1,\"chat_member\":{\"chat\":{\"id\":42,\"type\":\"group\"},\"from\":{\"id\":42,\"is_bot\":false,\"first_name\":\"T\"},\"date\":1,\"old_chat_member\":{$user,\"status\":\"left\"},\"new_chat_member\":{$user,\"status\":\"left\"}}}")?
+    move ctx
+}
+test "chat member updated" {
+    provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.Rules } {
+        let inside = "\"status\":\"restricted\",\"is_member\":true"
+        let outside = "\"status\":\"restricted\",\"is_member\":false"
+        let member: str = "\"status\":\"member\""
+        let join = aiogram.filters.chat_member_updated(.Transition(aiogram.filters.join_transition()))
+        let leave = aiogram.filters.chat_member_updated(.Transition(aiogram.filters.leave_transition()))
+        let cases: Vec<(str, str, bool)> = [("\"status\":\"left\"", member.clone(), true), (inside.clone(), member.clone(), false), (outside.clone(), member.clone(), true), (member.clone(), outside.clone(), false)]
+        for (old, new, want) in cases { let ctx = changed(old, new)?; assert join.check(mut ctx)? == want }
+        let left = changed(member, outside)?
+        assert leave.check(mut left)?
+        let promoted = changed(member, "\"status\":\"administrator\"")?
+        assert aiogram.filters.chat_member_updated(.Marker(aiogram.filters.ADMINISTRATOR)).check(mut promoted)? && aiogram.filters.chat_member_updated(.Transition(aiogram.filters.promoted_transition())).check(mut promoted)?
+        let back = changed(outside, member)?
+        assert aiogram.filters.chat_member_updated(.Group(aiogram.filters.is_member())).check(mut back)?
+        let other = context()?
+        assert (try join.check(mut other)) is .Err(.Raised { class, .. }) && class == "AttributeError"
+    }
+}

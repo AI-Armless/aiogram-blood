@@ -1,0 +1,21 @@
+/// Ported from tests/test_utils/test_chat_member.py.
+namespace aiogram.utils.chat_member.tests
+
+priv fn member(status: str, more: str = "") -> aiogram.types.ChatMemberUnion fails { std.json.Bad } {
+    aiogram.utils.chat_member.parse_chat_member("{\"status\":\"$status\",\"user\":{\"id\":42,\"is_bot\":false,\"first_name\":\"J\"}$more}")?
+}
+const ADMIN: str = ",\"can_be_edited\":false,\"is_anonymous\":false,\"can_manage_chat\":false,\"can_delete_messages\":false,\"can_manage_video_chats\":false,\"can_restrict_members\":false,\"can_promote_members\":false,\"can_change_info\":false,\"can_invite_users\":false,\"can_post_stories\":false,\"can_edit_stories\":false,\"can_delete_stories\":false,\"can_send_welcome_messages\":false"
+const LIMITS: str = ",\"can_send_messages\":false,\"can_send_audios\":false,\"can_send_documents\":false,\"can_send_photos\":false,\"can_send_videos\":false,\"can_send_video_notes\":false,\"can_send_voice_notes\":false,\"can_send_polls\":false,\"can_send_other_messages\":false,\"can_add_web_page_previews\":false,\"can_react_to_messages\":false,\"can_edit_tag\":false,\"can_change_info\":false,\"can_invite_users\":false,\"can_pin_messages\":false,\"can_manage_topics\":false,\"until_date\":0"
+
+test "members are read by status and grouped" {
+    assert aiogram.utils.chat_member.is_chat_member(member("administrator", ADMIN)?) && aiogram.utils.chat_member.is_admin(member("administrator", ADMIN)?)
+    assert aiogram.utils.chat_member.is_chat_member(member("creator", ",\"is_anonymous\":true")?) && aiogram.utils.chat_member.is_chat_member(member("member")?)
+    assert !aiogram.utils.chat_member.is_chat_member(member("left")?) && !aiogram.utils.chat_member.is_chat_member(member("kicked", ",\"until_date\":0")?)
+    assert aiogram.utils.chat_member.is_not_member_type(member("left")?) && aiogram.utils.chat_member.is_user(member("member")?)
+}
+test "a restricted user who left still has a member's type" {
+    let here = member("restricted", "$LIMITS,\"is_member\":true")?
+    let gone = member("restricted", "$LIMITS,\"is_member\":false")?
+    assert aiogram.utils.chat_member.is_chat_member(here) && !aiogram.utils.chat_member.is_chat_member(gone)
+    assert aiogram.utils.chat_member.is_member_type(here) && aiogram.utils.chat_member.is_member_type(gone)
+}

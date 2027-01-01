@@ -1,0 +1,33 @@
+/// Python's `re` (the differential test compares random patterns and texts with the real one).
+namespace aiogram.magic.pattern_tests
+
+priv fn run(pattern: str, text: str, mode: aiogram.magic.RegexpMode = .Search, flags: aiogram.magic.RegexFlags = aiogram.magic.RegexFlags {}) -> str {
+    let m = aiogram.magic.Matcher.new(aiogram.magic.Pattern.compile(pattern, flags) catch { e => return "$e" }, mode) catch { e => return "$e" }
+    match m.find(text) catch { e => return "$e" } { .Some(x) => std.text.join([x.group(i) ?? "-" for i in 0..x.spans.len()], "|"), .None => "none" }
+}
+
+test "modes" {
+    assert run("b", "abc", .Match) == "none" && run("b", "abc") == "b" && run("a|ab", "ab", .Fullmatch) == "ab" && run("(a)|(b)", "b") == "b|-|b"
+    let all = aiogram.magic.Matcher.new(aiogram.magic.Pattern.compile("x*")?, .Findall)?
+    assert all.find_texts("axbc")? == [[""], ["x"], [""], [""], [""]]
+}
+test "characters are unicode and positions count them" {
+    assert run("\\w+", "-привет²٣_ x") == "привет²٣_" && run("\\d+", "a٣4") == "٣4" && run("(?a)\\w+", "éa") == "a" && run("\\bмир\\b", "привет мир") == "мир"
+    let m = aiogram.magic.Matcher.new(aiogram.magic.Pattern.compile("(?P<last>.)$")?, .Search)?
+    let .Some(x) = m.find("😀é") ?? .None else { assert false; return }
+    assert x.span() == .Some(aiogram.magic.Span { start: 1, end: 2 }) && x.named("last") == .Some("é") && x.named("nope") is .None && x.group(7) is .None
+}
+test "python's own syntax" {
+    assert run("a\\Z", "ba\n") == "none" && run("a$", "ba\n") == "a" && run("(?P<q>['\"]).*(?P=q)", "x 'y' \"") == "'y'|'" && run("a{,2}", "aaa") == "aa" && run("a{x", "a{x") == "a{x"
+    assert run("(?x) a b # c", "ab") == "ab" && run("[\\W\\d]+", "a1-b") == "1-" && run("[^\\W\\d]+", "1ab") == "ab" && run("(?i:A)b", "ab") == "ab"
+}
+test "what python refuses" {
+    for p in ["(", ")", "a**", "*a", "[a", "[b-a]", "\\", "\\p", "(?P<1>a)", "(?P<a>.)(?P<a>.)", "\\2", "a(?i)", "a{2,1}", "(?<n>a)", "\\x1"] { assert (try aiogram.magic.Pattern.compile(p)) is .Err(_) }
+}
+test "what this port refuses" {
+    assert run("(a)?(?(1)b|c)", "ab") == "conditional groups aren't supported by this port at position 4"
+    assert run("\\N{BULLET}", "x").starts_with("character names")
+}
+test "a search that explodes is stopped" {
+    assert run("(a*)*(a*)*(a*)*(a*)*b\\1", "a".repeat(4000)).contains("too much work")
+}

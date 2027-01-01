@@ -1,0 +1,287 @@
+namespace diff_filters
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, aiogram.Error } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        if line.is_empty() { continue }
+        let answer: str = try {
+            let job = std.json.Value.parse(line)?
+            match text(job, "op") {
+                "magic" => magic_job(job)?,
+                "regex" => regex_job(job)?,
+                "command" => command_job(job)?,
+                "member" => member_job(job),
+                "pack" => pack_job(job)?,
+                "unpack" => unpack_job(job)?,
+                "encode" => show_str(aiogram.utils.payload.encode_payload(text(job, "text"))),
+                "decode" => show_str(aiogram.utils.payload.decode_payload(text(job, "text"))?),
+                "link" => link_job(job)?,
+                "state" => state_job(job),
+                _ => "unknown op",
+            }
+        } catch {
+            std.json.Bad { at, expected, .. } => "!bad json at $at: $expected",
+            aiogram.Error.Raised { class, message, .. } => "!$class: $message",
+            aiogram.magic.PatternError { message, at } => "!re.error: $message at $at",
+            _ => "!error",
+        }
+        out.push_str(answer.replace("\n", "\\n"))
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+fn text(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" } }
+fn flag(v: std.json.Value, key: str) -> bool { match v.get_view(key) { .Some(x) => x.as_bool() ?? false, .None => false } }
+fn opt_bool(v: std.json.Value, key: str) -> Option<bool> { match v.get_view(key) { .Some(x) => x.as_bool(), .None => .None } }
+fn opt_text(v: std.json.Value, key: str) -> Option<str> { match v.get_view(key) { .Some(x) => x.as_str(), .None => .None } }
+fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(items.get(i).clone()) } }
+    move out
+}
+fn show_str(s: str) -> str { std.json.encode(s) }
+
+// Typed values: null, true, "text", {"i": "1"}, {"f": "1.5"}, {"list": [..]}, {"dict": [[k, v]..]}, ...
+fn to_py(v: std.json.Value) -> aiogram.magic.Py {
+    match v {
+        .Null => .None,
+        .Bool { value } => .Bool(value),
+        .Str { value } => .Str(value.clone()),
+        .Object { keys, values } => {
+            let x = values.get(0)
+            match keys.get(0) {
+                "i" => .Int(std.num.parse_i64(x.as_str() ?? "0") ?? 0),
+                "f" => .Float(aiogram.magic.to_float(x.as_str() ?? "0") ?? 0.0),
+                "dt" => .DateTime(x.as_i64() ?? 0),
+                "td" => .Delta(x.as_i64() ?? 0),
+                "list" => .Seq { kind: .List, items: [to_py(i) for i in items(x)] },
+                "tuple" => .Seq { kind: .Tuple, items: [to_py(i) for i in items(x)] },
+                "set" => .Seq { kind: .Set, items: [to_py(i) for i in items(x)] },
+                "dict" => {
+                    let ks: Vec<aiogram.magic.Py> = []
+                    let vs: Vec<aiogram.magic.Py> = []
+                    for p in items(x) {
+                        let kv = items(p)
+                        ks.push(to_py(kv[0]))
+                        vs.push(to_py(kv[1]))
+                    }
+                    .Dict { keys: move ks, values: move vs, attrs: false }
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+fn show(p: aiogram.magic.Py) -> str {
+    match p {
+        .None => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(n) => "{\"i\":\"$n\"}",
+        .Float(_) => "{\"f\":\"${aiogram.magic.text(p) ?? "?"}\"}",
+        .Str(s) => show_str(s),
+        .Seq { kind, items } => {
+            let name = match kind { .List => "list", .Tuple => "tuple", .Set => "set", .Keys => "keys", .Items => "list", .Values => "list", .Iter => "iter" }
+            "{\"$name\":[${std.text.join([show(i) for i in items], ",")}]}"
+        },
+        .Dict { keys, values, .. } => "{\"dict\":[${std.text.join(["[${show(keys[i])},${show(values[i])}]" for i in 0..keys.len()], ",")}]}",
+        .Object { value, .. } => "{\"obj\":\"${p.type_name()}\",\"json\":${std.json.encode(value)}}",
+        .DateTime(us) => "{\"dt\":$us}",
+        .Delta(us) => "{\"td\":$us}",
+        .Match(m) => show_match(m),
+        .Default(name) => "{\"default\":\"$name\"}",
+        .Error { text, .. } => "{\"error\":${show_str(text)}}",
+    }
+}
+fn show_match(m: aiogram.magic.Match) -> str {
+    let spans: Vec<str> = [match s { .Some(x) => "[${x.start},${x.end}]", .None => "null" } for s in m.spans]
+    let names = std.json.encode(m.names)
+    let last: str = match m.lastindex { .Some(i) => "$i", .None => "null" }
+    "{\"match\":[${std.text.join(spans, ",")}],\"names\":$names,\"last\":$last}"
+}
+
+fn op_named(name: str) -> aiogram.magic.BinaryOp {
+    match name {
+        "add" => .Add, "sub" => .Sub, "mul" => .Mul, "truediv" => .TrueDiv, "floordiv" => .FloorDiv, "mod" => .Mod, "pow" => .Pow,
+        "lshift" => .LShift, "rshift" => .RShift, "and" => .BitAnd, "or" => .BitOr, "xor" => .BitXor, "is" => .Is, _ => .IsNot,
+    }
+}
+fn opt_i64(v: std.json.Value) -> Option<i64> { v.as_i64() }
+fn mode_named(s: str) -> aiogram.magic.RegexpMode { match s { "search" => .Search, "findall" => .Findall, "finditer" => .Finditer, "fullmatch" => .Fullmatch, _ => .Match } }
+fn flags_named(s: str) -> aiogram.magic.RegexFlags {
+    aiogram.magic.RegexFlags { ignore_case: s.contains("i"), multi_line: s.contains("m"), dot_all: s.contains("s"), verbose: s.contains("x"), ascii: s.contains("a") }
+}
+/// The functions of the program.
+fn named(name: str, v: std.json.Value) -> Result<std.json.Value, aiogram.Error> {
+    match name {
+        "wrap" => {
+            let all: Vec<std.json.Value> = [v.clone()]
+            .Ok(.List { items: move all.items })
+        },
+        "drop" => if v is .Null || v.len() == 0 { .Err(.Raised { class: "ValueError", message: "empty" }) } else { .Ok(v.clone()) },
+        _ => .Ok(v.clone()),
+    }
+}
+
+// An operand is ["F", ops] or ["V", value].
+fn build(ops: std.json.Value) -> aiogram.magic.F {
+    let f = aiogram.magic.F.new()
+    for op in items(ops) {
+        let a = items(op)
+        let name = a[0].as_str() ?? ""
+        let s: str = if a.len() > 1 { a[1].as_str() ?? "" } else { "" }
+        f = match name {
+            "attr" => f.attr(s),
+            "path" => aiogram.magic.F.path(s),
+            "at" => f.at(a[1].as_i64() ?? 0),
+            "key" => f.key(s),
+            "slice" => f.slice(opt_i64(a[1]), opt_i64(a[2]), opt_i64(a[3])),
+            "any" => f.any(),
+            "all" => f.all(),
+            "select" => f.select(build(a[1])),
+            "extract" => f.extract(build(a[1])),
+            "cmp" => compared(move f, s, a[2]),
+            "bin" => binary(move f, s, a[2]),
+            "rbin" => reflected(move f, s, a[2]),
+            "and" => if is_filter(a[1]) { f.and(build(inner(a[1]))) } else { f.and(to_py(inner(a[1]))) },
+            "or" => if is_filter(a[1]) { f.or(build(inner(a[1]))) } else { f.or(to_py(inner(a[1]))) },
+            "not" => f.not(),
+            "neg" => f.neg(),
+            "pos" => f.pos(),
+            "len" => f.len(),
+            "in" => if is_filter(a[1]) { f.in_value(build(inner(a[1]))) } else { f.in_value(to_py(inner(a[1]))) },
+            "not_in" => if is_filter(a[1]) { f.not_in_value(build(inner(a[1]))) } else { f.not_in_value(to_py(inner(a[1]))) },
+            "contains" => if is_filter(a[1]) { f.contains(build(inner(a[1]))) } else { f.contains(to_py(inner(a[1]))) },
+            "not_contains" => if is_filter(a[1]) { f.not_contains(build(inner(a[1]))) } else { f.not_contains(to_py(inner(a[1]))) },
+            "re" => f.regexp(s, mode_named(a[2].as_str() ?? ""), flags_named(a[3].as_str() ?? "")),
+            "func" => f.func(s),
+            "cast" => match s {
+                "int" => f.cast(.Int), "float" => f.cast(.Float), "str" => f.cast(.Str), "bool" => f.cast(.Bool), "list" => f.cast(.List), "tuple" => f.cast(.Tuple), "len" => f.cast(.Len),
+                _ => f.cast_with(s),
+            },
+            "as" => f.as_(s),
+            "call" => f.call(s, [to_py(x) for x in items(a[2])]),
+            _ => f,
+        }
+    }
+    move f
+}
+fn is_filter(v: std.json.Value) -> bool { items(v)[0].as_str() == .Some("F") }
+fn inner(v: std.json.Value) -> std.json.Value { items(v)[1].clone() }
+fn compared(move f: aiogram.magic.F, op: str, arg: std.json.Value) -> aiogram.magic.F {
+    if is_filter(arg) { with_operand(move f, op, build(inner(arg))) } else { with_operand(move f, op, to_py(inner(arg))) }
+}
+fn with_operand<A: aiogram.magic.Operand>(move f: aiogram.magic.F, op: str, move a: A) -> aiogram.magic.F {
+    match op { "eq" => f.eq(move a), "ne" => f.ne(move a), "lt" => f.lt(move a), "gt" => f.gt(move a), "le" => f.le(move a), _ => f.ge(move a) }
+}
+fn binary(move f: aiogram.magic.F, op: str, arg: std.json.Value) -> aiogram.magic.F {
+    if is_filter(arg) { with_right(move f, op, build(inner(arg))) } else { with_right(move f, op, to_py(inner(arg))) }
+}
+fn with_right<A: aiogram.magic.Operand>(move f: aiogram.magic.F, op: str, move a: A) -> aiogram.magic.F {
+    match op_named(op) {
+        .Add => f.add(move a), .Sub => f.sub(move a), .Mul => f.mul(move a), .TrueDiv => f.truediv(move a), .FloorDiv => f.floordiv(move a), .Mod => f.mod(move a),
+        .Pow => f.pow(move a), .LShift => f.lshift(move a), .RShift => f.rshift(move a), .BitXor => f.xor(move a), .Is => f.is_(move a), .IsNot => f.is_not(move a),
+        .BitAnd => f.and(move a), .BitOr => f.or(move a),
+    }
+}
+fn reflected(move f: aiogram.magic.F, op: str, arg: std.json.Value) -> aiogram.magic.F {
+    if is_filter(arg) { with_left(move f, op, build(inner(arg))) } else { with_left(move f, op, to_py(inner(arg))) }
+}
+fn with_left<A: aiogram.magic.Operand>(move f: aiogram.magic.F, op: str, move a: A) -> aiogram.magic.F {
+    match op_named(op) {
+        .Add => f.radd(move a), .Sub => f.rsub(move a), .Mul => f.rmul(move a), .TrueDiv => f.rtruediv(move a), .FloorDiv => f.rfloordiv(move a), .Mod => f.rmod(move a),
+        .Pow => f.rpow(move a), .LShift => f.rlshift(move a), .RShift => f.rrshift(move a), .BitXor => f.rxor(move a), .BitAnd => f.rand(move a), _ => f.ror(move a),
+    }
+}
+
+fn magic_job(job: std.json.Value) -> str fails { aiogram.Error } {
+    let value = job.get_view("value") ?? job
+    let type_name = text(job, "type")
+    let f = build(job.get_view("expr") ?? job)
+    let start: Option<aiogram.magic.Py> = if type_name == "" { .Some(aiogram.magic.Py.from_json(value)) } else { aiogram.magic.Py.from_object(type_name, value) }
+    match start { .Some(v) => show(f.resolve_with(v, { n, x => named(n, x) })?), .None => "unknown type $type_name" }
+}
+fn regex_job(job: std.json.Value) -> str fails { aiogram.magic.PatternError } {
+    let m = aiogram.magic.Matcher.new(aiogram.magic.Pattern.compile(text(job, "pattern"), flags_named(text(job, "flags")))?, mode_named(text(job, "mode")))?
+    match m.mode {
+        .Findall => std.json.encode(m.find_texts(text(job, "text"))?),
+        .Finditer => "[${std.text.join([show_match(x) for x in m.find_all(text(job, "text"))?], ",")}]",
+        _ => match m.find(text(job, "text"))? { .Some(x) => show_match(x), .None => "null" },
+    }
+}
+fn command_job(job: std.json.Value) -> str fails { aiogram.Error } {
+    let rule: Option<aiogram.magic.F> = match job.get_view("magic") { .Some(.Null) | .None => .None, .Some(e) => .Some(build(e)) }
+    let c: aiogram.filters.Command = if flag(job, "start") {
+        aiogram.filters.Command.start(aiogram.filters.StartOptions { deep_link: opt_bool(job, "deep_link"), deep_link_encoded: flag(job, "encoded"), ignore_case: flag(job, "ignore_case"), ignore_mention: flag(job, "ignore_mention"), magic: move rule })
+    } else {
+        let all: Vec<aiogram.filters.CommandPattern> = []
+        for p in items(job.get_view("commands") ?? job) {
+            match p {
+                .Str { value } => all.push(.Name(value.clone())),
+                _ => all.push(.Regexp(aiogram.magic.Pattern.compile(text(p, "re"), flags_named(text(p, "flags"))) catch { e => fail .Raised { class: "re.error", message: "$e" } })),
+            }
+        }
+        aiogram.filters.Command.new(move all, aiogram.filters.CommandOptions { prefix: text(job, "prefix"), ignore_case: flag(job, "ignore_case"), ignore_mention: flag(job, "ignore_mention"), magic: move rule })
+    }
+    let names: Vec<str> = [u.as_str() ?? "" for u in items(job.get_view("usernames") ?? job)]
+    match c.parse(text(job, "text"), { => names.clone() })? {
+        .None => "false",
+        .Some((found, result)) => {
+            let matched: str = match found.regexp_match { .Some(m) => show_match(m), .None => "null" }
+            "[${show_str(found.prefix)},${show_str(found.command)},${std.json.encode(found.mention)},${std.json.encode(found.args)},$matched,${show(result)},${show_str(found.text())}]"
+        },
+    }
+}
+fn member_rule(v: std.json.Value) -> aiogram.filters.MemberStatusChanged {
+    let a = items(v)
+    match a[0].as_str() ?? "" {
+        "marker" => .Marker(marker(a[1])),
+        "group" => .Group(group(a[1])),
+        "to" => .Transition(group(a[1]).to(group(a[2]))),
+        "from" => .Transition(group(a[1]).came_from(group(a[2]))),
+        "named" => match a[1].as_str() ?? "" {
+            "IS_MEMBER" => .Group(aiogram.filters.is_member()),
+            "IS_ADMIN" => .Group(aiogram.filters.is_admin()),
+            "IS_NOT_MEMBER" => .Group(aiogram.filters.is_not_member()),
+            "JOIN_TRANSITION" => .Transition(aiogram.filters.join_transition()),
+            "LEAVE_TRANSITION" => .Transition(aiogram.filters.leave_transition()),
+            _ => .Transition(aiogram.filters.promoted_transition()),
+        },
+        _ => match member_rule(a[1]) { .Transition(t) => .Transition(t.inverted()), other => other },
+    }
+}
+fn marker(v: std.json.Value) -> aiogram.filters.Marker {
+    let s = v.as_str() ?? ""
+    let bare = aiogram.filters.Marker { name: s.replace("+", "").replace("-", "") }
+    if s.starts_with("+") { bare.plus() } else if s.starts_with("-") { bare.minus() } else { move bare }
+}
+fn group(v: std.json.Value) -> aiogram.filters.StatusGroup {
+    let all = items(v)
+    let g = aiogram.filters.Statuses.to_group(marker(all[0]))
+    for i in 1..all.len() { g = g.or(marker(all[i])) }
+    move g
+}
+fn member_job(job: std.json.Value) -> str {
+    let rule = member_rule(job.get_view("rule") ?? job)
+    let name: str = match rule { .Marker(m) => "$m", .Group(g) => "$g", .Transition(t) => "$t" }
+    let f = aiogram.filters.ChatMemberUpdatedFilter { member_status_changed: move rule }
+    "[${f.passes(job.get_view("old") ?? job, job.get_view("new") ?? job)},${show_str(name)}]"
+}
+fn link_job(job: std.json.Value) -> str fails { aiogram.Error } {
+    let kind: aiogram.utils.deep_linking.LinkType = match text(job, "kind") { "start" => .Start, "startgroup" => .Startgroup, _ => .Startapp }
+    show_str(aiogram.utils.deep_linking.create_deep_link(text(job, "username"), kind, text(job, "text"), flag(job, "encode"), opt_text(job, "app_name"))?)
+}
+fn state_job(job: std.json.Value) -> str {
+    let rules: Vec<aiogram.filters.StateRule> = []
+    for r in items(job.get_view("states") ?? job) {
+        match r {
+            .Null => rules.push(.Unset),
+            .Str { value } => rules.push(.Name(value.clone())),
+            .List { .. } => rules.push(.Group([n.as_str() ?? "" for n in items(r)])),
+            _ => rules.push(.State(aiogram.fsm.State { group: opt_text(r, "group"), name: text(r, "name") })),
+        }
+    }
+    "${aiogram.filters.StateFilter.new(move rules).allows(opt_text(job, "raw"))}"
+}

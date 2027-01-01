@@ -1,0 +1,373 @@
+/// Typed data of inline buttons (Python's `CallbackData`).
+///
+/// ```blood
+/// @derive(aiogram.filters.CallbackData)
+/// @aiogram.filters.CallbackData(prefix: "vote")
+/// pub struct Vote { pub post: i64, pub up: bool, pub note: Option<str> = .None }
+///
+/// let data = aiogram.filters.pack(Vote { post: 7, up: true })?   // "vote:7:1:"
+/// dp.callback_query.register("voted", [aiogram.filters.callback_data<Vote>()])
+/// // in the handler:
+/// let vote = aiogram.filters.unpacked<Vote>(ctx)?
+/// ```
+namespace aiogram.filters
+
+/// Longest `callback_data` Telegram accepts, in bytes.
+pub const MAX_CALLBACK_LENGTH: u64 = 64
+
+/// Class keywords of Python's `class Vote(CallbackData, prefix="vote", sep=":")`.
+pub struct CallbackDataAttrs {
+    /// Tells this data from others; required, and without the separator in it.
+    pub prefix: str = "",
+    /// Between the values.
+    pub sep: str = ":",
+}
+
+/// What a [[CallbackData]] type looks like.
+pub struct CallbackSpec { pub type_name: str, pub prefix: str, pub separator: str, pub fields: Vec<FieldSpec> }
+pub struct FieldSpec {
+    pub name: str,
+    pub kind: PartKind,
+    pub default: Option<aiogram.magic.Py> = .None,
+}
+/// The texts a field accepts, as data, so that a filter can read a button without knowing the type.
+pub enum PartKind {
+    Text,
+    Int,
+    Float,
+    Bool,
+    Uuid,
+    Decimal,
+    /// One of these texts.
+    OneOf(Vec<str>),
+    /// Empty for `None`.
+    Optional(Box<PartKind>),
+    Either(Box<PartKind>, Box<PartKind>),
+}
+
+/// One value on its way into the string.
+pub struct CallbackPart { pub name: str, pub text: str, pub value: aiogram.magic.Py }
+/// Why a part can't be read.
+pub struct BadPart { pub message: str }
+
+/// Data that fits into a button: derive it and name its prefix.
+@deriver(
+    aiogram.filters.derive_callback_data,
+    attrs: aiogram.filters.CallbackDataAttrs,
+    uses: [aiogram.filters.callback_part, aiogram.filters.required_part, aiogram.filters.default_part, aiogram.filters.field_spec, aiogram.filters.sample_of, aiogram.filters.CallbackSpec],
+)
+pub trait CallbackData {
+    /// Name, prefix, separator and fields.
+    fn spec() -> CallbackSpec
+    fn to_parts(x: Self) -> Vec<CallbackPart>
+    /// `parts` holds as many texts as there are fields.
+    fn from_parts(parts: [str]) -> Self fails { BadPart }
+}
+
+/// A type that a field of [[CallbackData]] can have. Implemented for texts, numbers, `bool` (`1` and
+/// `0`), [[std.Uuid]], [[decimal.Decimal]], [[Either]] and `Option` of them; derive it for enums
+/// without payloads, and implement it for types of your own; `decode` and `kind` must accept the same texts.
+@deriver(
+    aiogram.filters.derive_callback_field,
+    attrs: aiogram.filters.CallbackFieldAttrs,
+    uses: [aiogram.filters.enum_part, aiogram.filters.enum_value, aiogram.filters.enum_py, aiogram.filters.unknown_part, aiogram.filters.PartKind],
+)
+pub trait CallbackField {
+    fn encode(x: Self) -> str
+    fn decode(text: str) -> Self fails { BadPart }
+    /// The value an empty part stands for, when there is one: `.None` of an `Option`.
+    fn empty() -> Option<Self>
+    /// Whether the value is an empty text, which an empty part can stand for too.
+    fn is_blank(x: Self) -> bool
+    /// The texts `decode` accepts.
+    fn kind() -> PartKind
+    /// Any value of the type.
+    fn sample() -> Self
+    /// The value for the magic filter of [[callback_data]].
+    fn value(x: Self) -> aiogram.magic.Py
+}
+/// On a variant: its value, when it isn't the variant's name.
+pub struct CallbackFieldAttrs { pub value: str = "" }
+
+/// The string for [[types.InlineKeyboardButton]]'s `callback_data`.
+pub fn pack<T: CallbackData>(x: T) -> str fails { aiogram.Error } {
+    let spec = T.spec()
+    spec.check()?
+    let sep = spec.separator.clone()
+    let all: Vec<str> = [spec.prefix.clone()]
+    for p in T.to_parts(x) {
+        if p.text.contains(sep) { fail value_error("Separator symbol ${quote_text(sep)} can not be used in value ${p.name}=${quote_text(p.text)}") }
+        all.push(p.text.clone())
+    }
+    let data = std.text.join(all, sep)
+    // A separator of several characters can appear across the border of two values.
+    if aiogram.magic.count_text(sep) > 1 && aiogram.magic.split_by(data, sep) != all {
+        fail value_error("Separator symbol ${quote_text(sep)} can not be formed across the values in ${quote_text(data)}")
+    }
+    if data.len() > MAX_CALLBACK_LENGTH { fail value_error("Resulted callback data is too long! len(${quote_text(data)}.encode()) > $MAX_CALLBACK_LENGTH") }
+    move data
+}
+/// Reads what [[pack]] made.
+pub fn unpack<T: CallbackData>(data: str) -> T fails { aiogram.Error } {
+    let all = T.spec().split(data)?
+    T.from_parts(all) catch { BadPart { message } => fail .Raised { class: "ValidationError", message } }
+}
+/// The texts of the fields, after the checks of count and prefix.
+pub fn CallbackSpec.split(s: CallbackSpec, data: str) -> Vec<str> fails { aiogram.Error } {
+    s.check()?
+    let all = aiogram.magic.split_by(data, s.separator)
+    let want = s.fields.len()
+    let given = all.len() - 1
+    if given != want { fail .Raised { class: "TypeError", message: "Callback data ${quote_text(s.type_name)} takes $want arguments but $given were given" } }
+    if all[0] != s.prefix { fail value_error("Bad prefix (${quote_text(all[0])} != ${quote_text(s.prefix)})") }
+    all.drop_front(1)
+    move all
+}
+/// What Python checks when the class is made.
+priv fn CallbackSpec.check(s: CallbackSpec) fails { aiogram.Error } {
+    if s.separator == "" { fail value_error("empty separator") }
+    if s.prefix.contains(s.separator) { fail value_error("Separator symbol ${quote_text(s.separator)} can not be used inside prefix ${quote_text(s.prefix)}") }
+}
+/// The fields as a magic filter sees them; `.None` when [[unpack]] would fail.
+pub fn CallbackSpec.read(s: CallbackSpec, data: str) -> Option<aiogram.magic.Py> {
+    let parts = s.split(data) catch { _ => return .None }
+    let out: Vec<(str, aiogram.magic.Py)> = []
+    for i in 0..parts.len() {
+        let f = s.fields[i]
+        let value: Option<aiogram.magic.Py> = if parts[i] != "" { f.kind.read(parts[i]) } else {
+            // An empty part is `None` when the field accepts it, otherwise the default; an empty text
+            // stays one where it is the default.
+            match f.default {
+                .Some(.Str(d)) if d == "" => f.kind.read(""),
+                .Some(d) => if f.kind is .Optional(_) { .Some(.None) } else { .Some(d.clone()) },
+                .None => if f.kind is .Optional(_) { .Some(.None) } else { f.kind.read("") },
+            }
+        }
+        match move value { .Some(v) => out.push((f.name.clone(), move v)), .None => return .None }
+    }
+    .Some(aiogram.magic.Py.attr_dict(move out))
+}
+/// The value of a text that isn't the empty one of an `Option`.
+priv fn PartKind.read(k: PartKind, text: str) -> Option<aiogram.magic.Py> {
+    match k {
+        .Text => .Some(.Str(text.clone())),
+        .Int => read_as<i64>(text),
+        .Float => read_as<f64>(text),
+        .Bool => read_as<bool>(text),
+        .Uuid => read_as<std.Uuid>(text),
+        .Decimal => read_as<decimal.Decimal>(text),
+        .OneOf(all) => {
+            for one in all { if same_value(text, one) { return .Some(.Str(one.clone())) } }
+            .None
+        },
+        .Optional(inner) => inner.view().read(text),
+        .Either(a, b) => if b.view().is_text() && !a.view().is_text() { b.view().read(text) } else { match a.view().read(text) { .Some(v) => .Some(move v), .None => b.view().read(text) } },
+    }
+}
+priv fn read_as<T: CallbackField>(text: str) -> Option<aiogram.magic.Py> {
+    let x: Option<T> = try T.decode(text)
+    match x { .Some(v) => .Some(T.value(v)), .None => .None }
+}
+/// Whether any text at all is a value, so that no other type of a union is tried.
+pub fn PartKind.is_text(k: PartKind) -> bool {
+    match k { .Text => true, .Optional(inner) => inner.view().is_text(), .Either(a, b) => a.view().is_text() || b.view().is_text(), _ => false }
+}
+priv fn value_error(message: str) -> aiogram.Error { .Raised { class: "ValueError", message: message.clone() } }
+priv fn quote_text(s: str) -> str { aiogram.magic.text_repr(s) }
+
+/// Passes for buttons whose data is a `T`; the handler reads it with [[unpacked]]. `rule` is a magic
+/// filter over its fields: `callback_data<Vote>(.Some(magic.F.path("up").eq(true)))`.
+///
+/// The fields also go into `ctx.data` as `callback_data`, for filters that run later.
+pub fn callback_data<T: CallbackData>(move rule: Option<aiogram.magic.F> = .None) -> aiogram.Filter {
+    .CallbackData(CallbackQueryFilter { spec: T.spec(), rule: move rule })
+}
+/// The data of the pressed button: what Python's handler gets as `callback_data`.
+pub fn unpacked<T: CallbackData>(ctx: aiogram.Context) -> T fails { aiogram.Error } { unpack<T>(ctx.callback_query()?.data.clone() ?? "")? }
+/// Made by [[callback_data]].
+pub struct CallbackQueryFilter {
+    pub spec: CallbackSpec,
+    pub rule: Option<aiogram.magic.F>,
+}
+pub fn CallbackQueryFilter.check(f: CallbackQueryFilter, mut ctx: aiogram.Context) -> bool fails { aiogram.Error } {
+    let data: str = match ctx.callback_query() catch { _ => return false } { q => q.data.clone() ?? "" }
+    if data.is_empty() { return false }
+    let .Some(found) = f.spec.read(data) else { return false }
+    if f.rule is .Some(rule) && !rule.resolve_value(found)?.is_truthy() { return false }
+    ctx.data.insert("callback_data", found.to_json())
+    true
+}
+
+// Called by derived code ------------------------------------------------------------------------
+
+/// Describes the field that holds `x`, its default if it has one.
+pub fn field_spec<T: CallbackField>(x: T, name: str, has_default: bool) -> FieldSpec {
+    FieldSpec { name: name.clone(), kind: CallbackField.kind<T>(), default: if has_default { .Some(CallbackField.value<T>(x)) } else { .None } }
+}
+pub fn sample_of<T: CallbackField>() -> T { T.sample() }
+
+pub fn callback_part<T: CallbackField>(x: T, name: str) -> CallbackPart { CallbackPart { name: name.clone(), text: T.encode(x), value: T.value(x) } }
+/// A field without a default.
+pub fn required_part<T: CallbackField>(parts: [str], i: u64, name: str) -> T fails { BadPart } {
+    if parts[i] == "" && move T.empty() is .Some(none) { return move none }
+    decode_named(parts[i], name)?
+}
+/// A field with a default. An empty part is `None` when the field accepts it, otherwise the default,
+/// unless the default is an empty text itself.
+pub fn default_part<T: CallbackField + std.Clone>(parts: [str], i: u64, name: str, default: T) -> T fails { BadPart } {
+    if parts[i] == "" && !CallbackField.is_blank<T>(default) {
+        return match move CallbackField.empty<T>() { .Some(none) => move none, .None => default.clone() }
+    }
+    decode_named(parts[i], name)?
+}
+priv fn decode_named<T: CallbackField>(text: str, name: str) -> T fails { BadPart } {
+    T.decode(text) catch { BadPart { message } => fail BadPart { message: "1 validation error\n$name\n  $message" } }
+}
+pub fn enum_part(text: str, name: str, value: str) -> bool { aiogram.filters.same_value(text, if value == "" { name } else { value }) }
+pub fn enum_value(name: str, value: str) -> str { if value == "" { name.clone() } else { value.clone() } }
+pub fn enum_py(name: str, value: str) -> aiogram.magic.Py { .Str(enum_value(name, value)) }
+pub fn unknown_part(text: str) -> BadPart { BadPart { message: "Input should be one of the variants, not ${quote_text(text)}" } }
+/// Equal, or the same integer when the variant's value is one (Python's `IntEnum`).
+pub fn same_value(text: str, value: str) -> bool {
+    if text == value { return true }
+    let want: Option<i64> = try std.num.parse_i64(value)
+    let got: Option<i64> = try CallbackField.decode<i64>(text)
+    want is .Some(a) && "$a" == value && got == .Some(a)
+}
+
+// Types of fields -------------------------------------------------------------------------------
+
+impl CallbackField for str {
+    fn encode(x: Self) -> str { x.clone() }
+    fn decode(text: str) -> Self fails { BadPart } { text.clone() }
+    fn empty() -> Option<Self> { .None }
+    fn is_blank(x: Self) -> bool { x == "" }
+    fn kind() -> PartKind { .Text }
+    fn sample() -> Self { "" }
+    fn value(x: Self) -> aiogram.magic.Py { .Str(x.clone()) }
+}
+impl CallbackField for bool {
+    fn encode(x: Self) -> str { if x { "1" } else { "0" } }
+    fn decode(text: str) -> Self fails { BadPart } {
+        match std.text.ascii_lower_str(text) {
+            "1" | "on" | "t" | "true" | "y" | "yes" => true,
+            "0" | "off" | "f" | "false" | "n" | "no" => false,
+            _ => fail BadPart { message: "Input should be a valid boolean, unable to interpret input" },
+        }
+    }
+    fn empty() -> Option<Self> { .None }
+    fn is_blank(_x: Self) -> bool { false }
+    fn kind() -> PartKind { .Bool }
+    fn sample() -> Self { false }
+    fn value(x: Self) -> aiogram.magic.Py { .Bool(x) }
+}
+impl CallbackField for i64 {
+    fn encode(x: Self) -> str { "$x" }
+    fn decode(text: str) -> Self fails { BadPart } {
+        // pydantic: white space around, a sign, single underscores between digits, a fraction of zeros.
+        let bad = "Input should be a valid integer, unable to parse string as an integer"
+        let s = aiogram.magic.trim(text)
+        let digits: str = s.clone()
+        let point: Option<u64> = try s.find(".")
+        if point is .Some(p) {
+            if p + 1 == s.len() { fail BadPart { message: bad } }
+            for i in p + 1..s.len() { if s.byte(i) != '0' { fail BadPart { message: bad } } }
+            digits = s[0..p].clone()
+        }
+        match plain_number(digits, false) {
+            .Some(n) => std.num.parse_i64(n) catch { _ => fail BadPart { message: "Input should be an integer of at most 64 bits" } },
+            .None => fail BadPart { message: bad },
+        }
+    }
+    fn empty() -> Option<Self> { .None }
+    fn is_blank(_x: Self) -> bool { false }
+    fn kind() -> PartKind { .Int }
+    fn sample() -> Self { 0 }
+    fn value(x: Self) -> aiogram.magic.Py { .Int(x) }
+}
+impl CallbackField for f64 {
+    fn encode(x: Self) -> str { aiogram.magic.text(.Float(x)) ?? "" }
+    fn decode(text: str) -> Self fails { BadPart } {
+        let bad = "Input should be a valid number, unable to parse string as a number"
+        if !std.text.is_ascii(aiogram.magic.trim(text)) { fail BadPart { message: bad } }
+        aiogram.magic.to_float(text) ?? fail BadPart { message: bad }
+    }
+    fn empty() -> Option<Self> { .None }
+    fn is_blank(_x: Self) -> bool { false }
+    fn kind() -> PartKind { .Float }
+    fn sample() -> Self { 0.0 }
+    fn value(x: Self) -> aiogram.magic.Py { .Float(x) }
+}
+/// Sign and digits without underscores, as the integer parser takes them.
+priv fn plain_number(s: str, _float: bool) -> Option<str> {
+    let from: u64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+    if from == s.len() { return .None }
+    let out: str = if s.starts_with("-") { "-" } else { "" }
+    let digit_before = false
+    for i in from..s.len() {
+        let c = s.byte(i)
+        if c == '_' && digit_before && i + 1 < s.len() { digit_before = false }
+        else if c >= '0' && c <= '9' { out.push(s[i..i + 1]); digit_before = true }
+        else { return .None }
+    }
+    .Some(move out)
+}
+impl CallbackField for std.Uuid {
+    fn encode(x: Self) -> str { x.text().replace("-", "") }
+    fn decode(text: str) -> Self fails { BadPart } {
+        // 32 digits, or groups of 8-4-4-4-12, which may be in braces or after `urn:uuid:`.
+        let s: str = text.clone()
+        if s.starts_with("urn:uuid:") { s = s[9..s.len()].clone() }
+        else if s.starts_with("{") && s.ends_with("}") && s.len() == 38 { s = s[1..37].clone() }
+        let bad = BadPart { message: "Input should be a valid UUID" }
+        if s.len() == 32 && !s.contains("-") { s = "${s[0..8]}-${s[8..12]}-${s[12..16]}-${s[16..20]}-${s[20..32]}" }
+        if s.len() != 36 { fail bad }
+        std.Uuid.parse(s) catch { _ => fail bad }
+    }
+    fn empty() -> Option<Self> { .None }
+    fn is_blank(_x: Self) -> bool { false }
+    fn kind() -> PartKind { .Uuid }
+    fn sample() -> Self { std.Uuid.nil() }
+    /// The text with hyphens.
+    fn value(x: Self) -> aiogram.magic.Py { .Str(x.text()) }
+}
+impl CallbackField for decimal.Decimal {
+    fn encode(x: Self) -> str { x.to_str() }
+    fn decode(text: str) -> Self fails { BadPart } {
+        let bad = "Input should be a valid decimal"
+        let s = aiogram.magic.ascii_digits(text).replace("_", "")
+        let t: str = if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+        decimal.Decimal.parse_exact(t) catch { _ => fail BadPart { message: bad } }
+    }
+    fn empty() -> Option<Self> { .None }
+    fn is_blank(_x: Self) -> bool { false }
+    fn kind() -> PartKind { .Decimal }
+    fn sample() -> Self { decimal.Decimal.from_i64(0) }
+    fn value(x: Self) -> aiogram.magic.Py { .Float(x.to_f64()) }
+}
+impl<T: CallbackField> CallbackField for Option<T> {
+    fn encode(x: Self) -> str { match x { .Some(v) => T.encode(v), .None => "" } }
+    fn decode(text: str) -> Self fails { BadPart } { .Some(T.decode(text)?) }
+    fn empty() -> Option<Self> { .Some(.None) }
+    fn is_blank(x: Self) -> bool { match x { .Some(v) => T.is_blank(v), .None => false } }
+    fn kind() -> PartKind { .Optional(Box.new(T.kind())) }
+    fn sample() -> Self { .None }
+    fn value(x: Self) -> aiogram.magic.Py { match x { .Some(v) => T.value(v), .None => .None } }
+}
+/// A union: `int | str` is `Either<i64, str>`. Like pydantic, a part is read as the first type that
+/// accepts it, but any text is a `str` first when that is one of them.
+@derive(Eq, Show, std.Json)
+pub enum Either<A, B> { First(A), Second(B) }
+impl<A: CallbackField, B: CallbackField> CallbackField for Either<A, B> {
+    fn encode(x: Self) -> str { match x { .First(a) => A.encode(a), .Second(b) => B.encode(b) } }
+    fn decode(text: str) -> Self fails { BadPart } {
+        if A.kind().is_text() { return .First(A.decode(text)?) }
+        if B.kind().is_text() { return .Second(B.decode(text)?) }
+        match try A.decode(text) { .Ok(a) => .First(move a), .Err(_) => .Second(B.decode(text)?) }
+    }
+    fn empty() -> Option<Self> { .None }
+    fn is_blank(x: Self) -> bool { match x { .First(a) => A.is_blank(a), .Second(b) => B.is_blank(b) } }
+    fn kind() -> PartKind { .Either(Box.new(A.kind()), Box.new(B.kind())) }
+    fn sample() -> Self { .First(A.sample()) }
+    fn value(x: Self) -> aiogram.magic.Py { match x { .First(a) => A.value(a), .Second(b) => B.value(b) } }
+}

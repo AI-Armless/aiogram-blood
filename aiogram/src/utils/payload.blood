@@ -1,0 +1,52 @@
+/// Payloads of deep links as URL-safe Base64 without padding.
+namespace aiogram.utils.payload
+
+/// `encode_payload("foo")` is `Zm9v`.
+pub fn encode_payload(payload: str) -> str { std.enc.base64_str(payload, .UrlNoPad) }
+/// Passes the bytes through `encoder`, for example to encrypt them, before the Base64.
+pub fn encode_payload_with(payload: str, encoder: [u8] -> Vec<u8>) -> str {
+    let bytes = encoder(payload)
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+/// The text behind [[encode_payload]]. Fails with the class of Python's exception: `binascii.Error` or
+/// `UnicodeDecodeError`. Characters that aren't Base64 are skipped, as Python does.
+pub fn decode_payload(payload: str) -> str fails { aiogram.Error } { to_text(decode_bytes(payload)?)? }
+/// Passes the decoded bytes through `decoder` before they become text.
+pub fn decode_payload_with(payload: str, decoder: [u8] -> Result<Vec<u8>, aiogram.Error>) -> str fails { aiogram.Error } {
+    let raw = decode_bytes(payload)?
+    to_text(decoder(raw)?)?
+}
+priv fn to_text(bytes: [u8]) -> str fails { aiogram.Error } {
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { at } => fail .Raised { class: "UnicodeDecodeError", message: "'utf-8' codec can't decode the byte in position $at" } }
+}
+
+/// `binascii.a2b_base64` of the payload with the padding aiogram adds.
+priv fn decode_bytes(payload: str) -> Vec<u8> fails { aiogram.Error } {
+    let out: Vec<u8> = []
+    let quad: u64 = 0
+    let left: u8 = 0
+    let pads: u64 = 0
+    let data: [u8] = payload
+    let chars = aiogram.magic.count_text(payload)
+    let total = data.len() + (4 - chars % 4)
+    let letters: u64 = 0
+    for i in 0..total {
+        let c: u8 = if i < data.len() { data[i] } else { '=' }
+        if c == '=' { pads += 1; continue }
+        let v: u8 = if c >= 'A' && c <= 'Z' { c - 'A' } else if c >= 'a' && c <= 'z' { c - 'a' + 26 } else if c >= '0' && c <= '9' { c - '0' + 52 }
+            else if c == '-' || c == '+' { 62 } else if c == '_' || c == '/' { 63 } else { continue }
+        pads = 0
+        letters += 1
+        match quad {
+            0 => { quad = 1; left = v },
+            1 => { quad = 2; out.push((left << 2) | (v >> 4)); left = v & 15 },
+            2 => { quad = 3; out.push((left << 4) | (v >> 2)); left = v & 3 },
+            _ => { quad = 0; out.push((left << 6) | v); left = 0 },
+        }
+    }
+    if quad == 1 { fail .Raised { class: "binascii.Error", message: "Invalid base64-encoded string: number of data characters ($letters) cannot be 1 more than a multiple of 4", bases: ["ValueError"] } }
+    // Letters after a padding go on as if it weren't there; only the last one counts.
+    if quad != 0 && quad + pads < 4 { fail .Raised { class: "binascii.Error", message: "Incorrect padding", bases: ["ValueError"] } }
+    move out
+}

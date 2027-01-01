@@ -1,0 +1,420 @@
+/// Python's operators and conversions.
+namespace aiogram.magic
+
+/// Python's binary operators.
+@derive(Copy, Eq, Show)
+pub enum BinaryOp { Add, Sub, Mul, TrueDiv, FloorDiv, Mod, Pow, LShift, RShift, BitAnd, BitOr, BitXor, Is, IsNot }
+priv fn BinaryOp.sign(op: BinaryOp) -> str {
+    match op {
+        .Add => "+", .Sub => "-", .Mul => "*", .TrueDiv => "/", .FloorDiv => "//", .Mod => "%", .Pow => "** or pow()", .LShift => "<<", .RShift => ">>",
+        .BitAnd => "&", .BitOr => "|", .BitXor => "^", .Is => "is", .IsNot => "is not",
+    }
+}
+
+/// `a op b`. An integer result that doesn't fit `i64` is an error, never a wrong number.
+pub fn binary(a: Py, op: BinaryOp, b: Py) -> Py fails { Raised } {
+    match op {
+        .Is => return .Bool(is_same(a, b)),
+        .IsNot => return .Bool(!is_same(a, b)),
+        _ => {},
+    }
+    if a is .Bool(x) && b is .Bool(y) {
+        match op {
+            .BitAnd => return .Bool(x && y),
+            .BitOr => return .Bool(x || y),
+            .BitXor => return .Bool(x != y),
+            _ => {},
+        }
+    }
+    if num_of(a) is .Some(x) && num_of(b) is .Some(y) {
+        if x is .I(i) && y is .I(j) { return int_binary(i, op, j)? }
+        if !(op is .LShift | .RShift | .BitAnd | .BitOr | .BitXor) { return float_binary(as_float(x), op, as_float(y))? }
+    }
+    // Views of a dictionary combine with anything iterable.
+    if (is_view(a) || is_view(b)) && op is .Sub | .BitAnd | .BitOr | .BitXor {
+        if items_of(a) is .Some(x) && items_of(b) is .Some(y) {
+            let out = combined(x, op, y)
+            // Python makes sets of both sides, except for `&`, where only the result has to be one.
+            for i in if op == .BitAnd { out } else { x } { if !is_hashable(i) { fail type_error("unhashable type: '${i.type_name()}'") } }
+            if op is .BitOr | .BitXor { for i in y { if !is_hashable(i) { fail type_error("unhashable type: '${i.type_name()}'") } } }
+            return .Seq { kind: .Set, items: move out }
+        }
+    }
+    match (a, b) {
+        (.Str(x), .Str(y)) if op == .Add => return .Str("$x$y"),
+        (.Str(_), _) if op == .Mod => fail not_ported("formatting with %"),
+        (.Str(x), .Int(_) | .Bool(_)) if op == .Mul => return .Str(x.repeat(times(b, x.len())?)),
+        (.Int(_) | .Bool(_), .Str(y)) if op == .Mul => return .Str(y.repeat(times(a, y.len())?)),
+        (.Seq { kind: k1, items: x }, .Seq { kind: k2, items: y }) => {
+            if op == .Add && k1 == k2 && (k1 == .List || k1 == .Tuple) {
+                let out = x.clone()
+                for i in y { out.push(i.clone()) }
+                return .Seq { kind: k1, items: move out }
+            }
+            if k1 == .Set && k2 == .Set && op is .Sub | .BitAnd | .BitOr | .BitXor { return .Seq { kind: .Set, items: combined(x, op, y) } }
+        },
+        (.Seq { kind, items }, .Int(_) | .Bool(_)) if op == .Mul && (kind == .List || kind == .Tuple) => return repeated(kind, items, times(b, items.len())?),
+        (.Int(_) | .Bool(_), .Seq { kind, items }) if op == .Mul && (kind == .List || kind == .Tuple) => return repeated(kind, items, times(a, items.len())?),
+        (.Dict { keys: k1, values: v1, .. }, .Dict { keys: k2, values: v2, .. }) if op == .BitOr => {
+            let keys = k1.clone()
+            let values = v1.clone()
+            for i in 0..k2.len() { set_item(mut keys, mut values, k2[i].clone(), v2[i].clone()) }
+            return .Dict { keys: move keys, values: move values, attrs: false }
+        },
+        (.DateTime(x), .Delta(y)) if op == .Add => return .DateTime(add_us(x, y)?),
+        (.Delta(x), .DateTime(y)) if op == .Add => return .DateTime(add_us(x, y)?),
+        (.DateTime(x), .Delta(y)) if op == .Sub => return .DateTime(add_us(x, 0 - y)?),
+        (.DateTime(x), .DateTime(y)) if op == .Sub => return .Delta(x - y),
+        (.Delta(x), .Delta(y)) => match op {
+            .Add => return .Delta(add_us(x, y)?),
+            .Sub => return .Delta(add_us(x, 0 - y)?),
+            .TrueDiv => { if y == 0 { fail raise("ZeroDivisionError", "division by zero") }; return .Float(x.to_f64() / y.to_f64()) },
+            .FloorDiv => { if y == 0 { fail raise("ZeroDivisionError", "integer division or modulo by zero") }; return .Int(std.i64.div_floor(x, y)) },
+            .Mod => { if y == 0 { fail raise("ZeroDivisionError", "integer modulo by zero") }; return .Delta(std.i64.rem_floor(x, y)) },
+            _ => {},
+        },
+        (.Delta(_), _) | (_, .Delta(_)) if op == .Mul || op == .TrueDiv || op == .FloorDiv => {
+            if num_of(a) is .Some(_) || num_of(b) is .Some(_) { fail not_ported("multiplying and dividing a timedelta by a number") }
+        },
+        _ => {},
+    }
+    fail unsupported(a, op, b)
+}
+priv fn is_view(p: Py) -> bool { p is .Seq { kind: .Keys | .Items, .. } }
+/// The members of `x` and `y` that a set operator keeps, each once.
+priv fn combined(x: [Py], op: BinaryOp, y: [Py]) -> Vec<Py> {
+    let out: Vec<Py> = []
+    for i in x {
+        let keep = match op { .BitAnd => contains(y, i), .BitOr => true, _ => !contains(y, i) }
+        if keep && !contains(out, i) { out.push(i.clone()) }
+    }
+    if op is .BitOr | .BitXor { for i in y { if !contains(x, i) && !contains(out, i) { out.push(i.clone()) } } }
+    move out
+}
+priv fn unsupported(a: Py, op: BinaryOp, b: Py) -> Raised {
+    if op == .Add && a is .Str(_) { return type_error("can only concatenate str (not \"${b.type_name()}\") to str") }
+    type_error("unsupported operand type(s) for ${op.sign()}: '${a.type_name()}' and '${b.type_name()}'")
+}
+/// How often to repeat something of `size`. A number from an update must not exhaust the memory of the
+/// bot, so the result is limited.
+priv fn times(n: Py, size: u64) -> u64 fails { Raised } {
+    let count: u64 = match n { .Int(i) => if i < 0 { 0 } else { i.to_u64() }, .Bool(b) => if b { 1 } else { 0 }, _ => 0 }
+    if size > 0 && count > MAX_TEXT / size { fail raise("MemoryError", "the result is too large") }
+    if size == 0 { 0 } else { count }
+}
+/// Longest text or list a filter may build by repeating or padding.
+priv const MAX_TEXT: u64 = 100_000_000
+priv fn repeated(kind: SeqKind, items: [Py], n: u64) -> Py {
+    let out: Vec<Py> = []
+    for _ in 0..n { for i in items { out.push(i.clone()) } }
+    .Seq { kind, items: move out }
+}
+priv fn set_item(mut keys: Vec<Py>, mut values: Vec<Py>, move key: Py, move value: Py) {
+    for i in 0..keys.len() {
+        if keys[i].equals(key) {
+            values[i] = move value
+            return
+        }
+    }
+    keys.push(move key)
+    values.push(move value)
+}
+priv fn add_us(a: i64, b: i64) -> i64 fails { Raised } { std.i64.checked_add(a, b) catch { _ => fail raise("OverflowError", "date value out of range") } }
+priv fn as_float(n: Num) -> f64 { match n { .I(i) => i.to_f64(), .F(f) => f } }
+priv fn too_big() -> Raised { raise("OverflowError", "the result doesn't fit in 64 bits; integers of any size aren't supported by this port") }
+
+priv fn int_binary(a: i64, op: BinaryOp, b: i64) -> Py fails { Raised } {
+    let n: Option<i64> = match op {
+        .Add => try a.checked_add(b),
+        .Sub => try a.checked_sub(b),
+        .Mul => try a.checked_mul(b),
+        .TrueDiv => {
+            if b == 0 { fail raise("ZeroDivisionError", "division by zero") }
+            return .Float(a.to_f64() / b.to_f64())
+        },
+        .FloorDiv => {
+            if b == 0 { fail raise("ZeroDivisionError", "integer division or modulo by zero") }
+            if a == std.i64.MIN && b == -1 { .None } else { .Some(std.i64.div_floor(a, b)) }
+        },
+        .Mod => {
+            if b == 0 { fail raise("ZeroDivisionError", "integer modulo by zero") }
+            .Some(if b == -1 { 0 } else { std.i64.rem_floor(a, b) })
+        },
+        .Pow => {
+            if b < 0 {
+                if a == 0 { fail raise("ZeroDivisionError", "zero to a negative power") }
+                return .Float(std.f64.pow(a.to_f64(), b.to_f64()))
+            }
+            int_pow(a, b)
+        },
+        .LShift | .RShift => {
+            if b < 0 { fail raise("ValueError", "negative shift count") }
+            if op == .RShift { .Some(if b > 63 { if a < 0 { -1 } else { 0 } } else { a >> b }) }
+            else if a == 0 { .Some(0) }
+            else if b > 62 { .None }
+            else {
+                let one: i64 = 1
+                try a.checked_mul(one << b)
+            }
+        },
+        .BitAnd => .Some(a & b),
+        .BitOr => .Some(a | b),
+        _ => .Some(a ^ b),
+    }
+    match n { .Some(i) => .Int(i), .None => fail too_big() }
+}
+priv fn int_pow(a: i64, n: i64) -> Option<i64> {
+    if a == 0 || a == 1 { return .Some(if n == 0 { 1 } else { a }) }
+    if a == -1 { return .Some(if n % 2 == 0 { 1 } else { -1 }) }
+    let out: i64 = 1
+    let left = n
+    while left > 0 {
+        let next: Option<i64> = try out.checked_mul(a)
+        let .Some(x) = next else { return .None }
+        out = x
+        left -= 1
+    }
+    .Some(out)
+}
+priv fn float_binary(a: f64, op: BinaryOp, b: f64) -> Py fails { Raised } {
+    .Float(match op {
+        .Add => a + b,
+        .Sub => a - b,
+        .Mul => a * b,
+        .TrueDiv => { if b == 0.0 { fail raise("ZeroDivisionError", "float division by zero") }; a / b },
+        .FloorDiv => {
+            if b == 0.0 { fail raise("ZeroDivisionError", "float floor division by zero") }
+            let (q, _) = float_divmod(a, b)
+            q
+        },
+        .Mod => {
+            if b == 0.0 { fail raise("ZeroDivisionError", "float modulo by zero") }
+            let (_, r) = float_divmod(a, b)
+            r
+        },
+        _ => {
+            if a == 0.0 && b < 0.0 { fail raise("ZeroDivisionError", "zero to a negative power") }
+            if a < 0.0 && std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.trunc(b) != b { fail not_ported("a power with a complex result") }
+            let out = std.f64.pow(a, b)
+            if std.f64.is_infinite(out) && std.f64.is_finite(a) && std.f64.is_finite(b) { fail raise("OverflowError", "(34, 'Numerical result out of range')") }
+            out
+        },
+    })
+}
+/// CPython's `float_divmod`.
+priv fn float_divmod(a: f64, b: f64) -> (f64, f64) {
+    let r = a % b
+    let q = (a - r) / b
+    if r != 0.0 {
+        if (b < 0.0) != (r < 0.0) { r = r + b; q = q - 1.0 }
+    } else {
+        r = if b < 0.0 { -0.0 } else { 0.0 }
+    }
+    let whole: f64 = if q != 0.0 {
+        let f = std.f64.floor(q)
+        if q - f > 0.5 { f + 1.0 } else { f }
+    } else {
+        // A zero with the sign of the true quotient.
+        let sign = a / b
+        if sign < 0.0 || sign.to_bits() == (-0.0f64).to_bits() { -0.0 } else { 0.0 }
+    }
+    (whole, r)
+}
+/// `a is b`. Python promises identity for `None`, `True` and `False`; the small integers are shared by
+/// CPython too. Other values read from an update are new objects, so they are never the same.
+priv fn is_same(a: Py, b: Py) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y && x >= -5 && x <= 256,
+        _ => false,
+    }
+}
+
+// Conversions -----------------------------------------------------------------------------------
+
+/// What `F.cast` converts to.
+@derive(Copy, Eq, Show)
+pub enum Cast { Int, Float, Str, Bool, List, Tuple, Len }
+
+priv fn cast(p: Py, to: Cast) -> Py fails { Raised } {
+    match to {
+        .Bool => .Bool(p.is_truthy()),
+        .Str => .Str(text(p)?),
+        .Len => .Int(length(p)?),
+        .List | .Tuple => match items_of(p) {
+            .Some(all) => .Seq { kind: if to == .List { .List } else { .Tuple }, items: move all },
+            .None => fail type_error("'${p.type_name()}' object is not iterable"),
+        },
+        .Int => match p {
+            .Int(_) | .Bool(_) => as_int(p),
+            .Float(f) => {
+                if std.f64.is_nan(f) { fail raise("ValueError", "cannot convert float NaN to integer") }
+                if std.f64.is_infinite(f) { fail raise("OverflowError", "cannot convert float infinity to integer") }
+                if f >= 9223372036854775808.0 || f < -9223372036854775808.0 { fail not_ported("an integer beyond 64 bits") }
+                .Int(f.to_i64())
+            },
+            .Str(s) => parse_int(s)?,
+            _ => fail type_error("int() argument must be a string, a bytes-like object or a real number, not '${p.type_name()}'"),
+        },
+        .Float => match p {
+            .Int(n) => .Float(n.to_f64()),
+            .Bool(b) => .Float(if b { 1.0 } else { 0.0 }),
+            .Float(f) => .Float(f),
+            .Str(s) => .Float(parse_float(s)?),
+            _ => fail type_error("float() argument must be a string or a real number, not '${p.type_name()}'"),
+        },
+    }
+}
+/// Replaces the decimal digits of any script with ASCII ones and drops white space around.
+priv fn plain_digits(s: str) -> str {
+    let out = ""
+    for c in strip(s, .None, .Both).chars() {
+        let code: u32 = c
+        match digit_value(code) { .Some(d) => out.push_scalar('0' + d), .None => out.push_scalar(code) }
+    }
+    move out
+}
+/// `unicodedata.decimal`: digits come in runs of ten.
+priv fn digit_value(c: u32) -> Option<u32> {
+    if c < 128 { return if c >= '0' && c <= '9' { .Some(c - '0') } else { .None } }
+    for i in 0..DECIMAL.len() / 2 { if c >= DECIMAL[2 * i] && c <= DECIMAL[2 * i + 1] { return .Some((c - DECIMAL[2 * i]) % 10) } }
+    .None
+}
+/// Removes underscores between digits; `.None` when one is elsewhere.
+priv fn without_underscores(s: str) -> Option<str> {
+    let out = ""
+    for i in 0..s.len() {
+        if s.byte(i) == '_' {
+            let ok = i > 0 && i + 1 < s.len() && std.text.is_ascii_digit(s.byte(i - 1)) && std.text.is_ascii_digit(s.byte(i + 1))
+            if !ok { return .None }
+        }
+    }
+    out = s.replace("_", "")
+    .Some(move out)
+}
+priv fn parse_int(s: str) -> Py fails { Raised } {
+    let wrong = raise("ValueError", "invalid literal for int() with base 10: ${quoted(s)}")
+    let .Some(t) = without_underscores(plain_digits(s)) else { fail wrong }
+    let body: str = if t.starts_with("-") || t.starts_with("+") { t[1..t.len()].clone() } else { t.clone() }
+    if body.is_empty() { fail wrong }
+    for i in 0..body.len() { if !std.text.is_ascii_digit(body.byte(i)) { fail wrong } }
+    let digits: str = if t.starts_with("-") { "-$body" } else { body.clone() }
+    .Int(std.num.parse_i64(digits) catch { _ => fail not_ported("an integer beyond 64 bits") })
+}
+priv fn parse_float(s: str) -> f64 fails { Raised } {
+    let wrong = raise("ValueError", "could not convert string to float: ${quoted(s)}")
+    let .Some(t) = without_underscores(plain_digits(s)) else { fail wrong }
+    let sign: f64 = if t.starts_with("-") { -1.0 } else { 1.0 }
+    let body: str = if t.starts_with("-") || t.starts_with("+") { t[1..t.len()].clone() } else { t.clone() }
+    match std.text.ascii_lower_str(body) {
+        "inf" | "infinity" => return sign * std.f64.INFINITY,
+        "nan" => return std.f64.NAN,
+        _ => {},
+    }
+    // Digits with an optional point and exponent.
+    let digits: u64 = 0
+    let i: u64 = 0
+    while i < body.len() && std.text.is_ascii_digit(body.byte(i)) { i += 1; digits += 1 }
+    if i < body.len() && body.byte(i) == '.' {
+        i += 1
+        while i < body.len() && std.text.is_ascii_digit(body.byte(i)) { i += 1; digits += 1 }
+    }
+    if digits == 0 { fail wrong }
+    let mantissa: str = body[0..i].clone()
+    let exponent: str = ""
+    if i < body.len() {
+        if body.byte(i) != 'e' && body.byte(i) != 'E' { fail wrong }
+        i += 1
+        let start = i
+        if i < body.len() && (body.byte(i) == '-' || body.byte(i) == '+') { i += 1 }
+        let first = i
+        while i < body.len() && std.text.is_ascii_digit(body.byte(i)) { i += 1 }
+        if i == first || i < body.len() { fail wrong }
+        exponent = "e${body[start..i]}"
+    }
+    let padded: str = if mantissa.starts_with(".") { "0$mantissa" } else { mantissa.clone() }
+    let full: str = if padded.ends_with(".") { "${padded}0$exponent" } else { "$padded$exponent" }
+    sign * (std.num.parse_f64(full) catch { _ => fail wrong })
+}
+
+/// `len(value)`.
+priv fn length(p: Py) -> i64 fails { Raised } {
+    match p {
+        .Str(s) => count_chars(s).to_i64(),
+        .Seq { kind, items } if kind != .Iter => items.len().to_i64(),
+        .Dict { keys, .. } => keys.len().to_i64(),
+        _ => fail type_error("object of type '${p.type_name()}' has no len()"),
+    }
+}
+
+/// `value[key]`.
+priv fn item(p: Py, key: Py) -> Py fails { Rejected } {
+    match p {
+        .Str(s) => {
+            let i = index_in(count_chars(s), key)?
+            .Str(slice_chars(s, i, i + 1))
+        },
+        .Seq { kind, items } if kind == .List || kind == .Tuple => items[index_in(items.len(), key)?].clone(),
+        .Dict { .. } => {
+            if !is_hashable(key) { fail Rejected {} }
+            match dict_get(p, key) { .Some(v) => v.to_owned(), .None => fail Rejected {} }
+        },
+        .Match(m) => match group_index(m, key) { .Some(i) => group_value(m, i), .None => fail Rejected {} },
+        _ => fail Rejected {},
+    }
+}
+priv fn index_in(len: u64, key: Py) -> u64 fails { Rejected } {
+    let i: i64 = match key { .Int(i) => i, .Bool(b) => if b { 1 } else { 0 }, _ => fail Rejected {} }
+    let at = if i < 0 { i + len.to_i64() } else { i }
+    if at < 0 || at >= len.to_i64() { fail Rejected {} }
+    at.to_u64()
+}
+priv fn group_index(m: Match, key: Py) -> Option<u64> {
+    match key {
+        .Int(i) => if i >= 0 && i < m.spans.len().to_i64() { .Some(i.to_u64()) } else { .None },
+        .Bool(b) => if b { if m.spans.len() > 1 { .Some(1) } else { .None } } else { .Some(0) },
+        .Str(s) => m.index_of(s),
+        _ => .None,
+    }
+}
+priv fn group_value(m: Match, i: u64) -> Py { match m.group(i) { .Some(s) => .Str(s), .None => .None } }
+
+/// `value[start:stop:step]` of a text, a list or a tuple.
+priv fn slice(p: Py, start: Option<i64>, stop: Option<i64>, step: Option<i64>) -> Py fails { Raised, Rejected } {
+    let n: i64 = match p {
+        .Str(s) => count_chars(s).to_i64(),
+        .Seq { kind, items } if kind == .List || kind == .Tuple => items.len().to_i64(),
+        _ => fail Rejected {},
+    }
+    let by = step ?? 1
+    if by == 0 { fail raise("ValueError", "slice step cannot be zero") }
+    // `PySlice_AdjustIndices`.
+    let low: i64 = if by < 0 { -1 } else { 0 }
+    let high: i64 = if by < 0 { n - 1 } else { n }
+    let from = clamp_index(start, n, low, high, if by < 0 { high } else { low })
+    let to = clamp_index(stop, n, low, high, if by < 0 { low } else { high })
+    let picked: Vec<u64> = []
+    let i = from
+    while if by > 0 { i < to } else { i > to } {
+        picked.push(i.to_u64())
+        if by > 0 && i > std.i64.MAX - by { break }
+        if by < 0 && i < std.i64.MIN - by { break }
+        i += by
+    }
+    match p {
+        .Str(s) => {
+            let chars = chars_of(s)
+            let out = ""
+            for k in picked { out.push_scalar(chars[k]) }
+            .Str(move out)
+        },
+        .Seq { kind, items } => .Seq { kind, items: [items[k].clone() for k in picked] },
+        _ => fail Rejected {},
+    }
+}
+priv fn clamp_index(x: Option<i64>, n: i64, low: i64, high: i64, default: i64) -> i64 {
+    let .Some(i) = x else { return default }
+    let at = if i < 0 { i.saturating_add(n) } else { i }
+    if at < low { low } else if at > high { high } else { at }
+}

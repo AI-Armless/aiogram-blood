@@ -1,0 +1,73 @@
+/// Flags: notes on a handler that its middlewares read (`aiogram.dispatcher.flags`).
+///
+/// ```blood
+/// dp.message.register("draw", [aiogram.filters.command("draw")], aiogram.flags.chat_action("upload_photo"))
+/// dp.message.register("slow", [], aiogram.flags.merge([aiogram.flags.flag("rate_limit", 5i64), aiogram.flags.mark("admin")]))
+/// // in a middleware:
+/// let limit = ctx.flag("rate_limit")
+/// ```
+namespace aiogram.flags
+
+/// `flags.name(value)`. Python refuses names that start with an underscore, because they would clash with
+/// its own attributes; here any name will do.
+pub fn flag<T: std.Json>(name: str, value: T) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    out.insert(name.clone(), std.json.Value.parse(std.json.encode(value)) ?? .Null)
+    move out
+}
+/// `flags.name` without a value, which is `true`.
+pub fn mark(name: str) -> Map<str, std.json.Value> { flag(name, true) }
+/// Several flags for one handler; of the same name the last one counts.
+pub fn merge(move all: Vec<Map<str, std.json.Value>>) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    for one in all { for k in one.keys_view() { if one.get_view(k) is .Some(v) { out.insert(k.clone(), v.to_owned()) } } }
+    move out
+}
+
+/// Settings of [[chat_action]] in seconds; the middleware has its own defaults.
+pub struct ChatActionOptions { pub interval: Option<f64> = .None, pub initial_sleep: Option<f64> = .None }
+/// `flags.chat_action("typing", interval=..)`: what the chat action middleware shows while the handler runs.
+pub fn chat_action(action: str, options: ChatActionOptions = ChatActionOptions {}) -> Map<str, std.json.Value> {
+    let fields = std.json.object()
+    fields.push("action", .Str { value: action.clone() })
+    if options.interval is .Some(s) { fields.push("interval", std.json.Value.from_f64(s)) }
+    if options.initial_sleep is .Some(s) { fields.push("initial_sleep", std.json.Value.from_f64(s)) }
+    flag("chat_action", fields.finish())
+}
+
+/// Settings of [[callback_answer]]; what isn't given is up to the middleware.
+@derive(std.Json)
+pub struct CallbackAnswerOptions {
+    @std.Json(omit_empty)
+    pub pre: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub disabled: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub text: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub show_alert: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub url: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub cache_time: Option<i64> = .None,
+}
+/// `flags.callback_answer(text=.., cache_time=..)`: how the callback answer middleware answers.
+pub fn callback_answer(options: CallbackAnswerOptions = CallbackAnswerOptions {}) -> Map<str, std.json.Value> { flag("callback_answer", options) }
+
+/// All flags of the current handler (`extract_flags`); none outside of a handler.
+pub fn extract_flags(ctx: aiogram.Context) -> Map<str, std.json.Value> { match ctx.handler { .Some(h) => h.flags.clone(), .None => Map.new() } }
+/// One flag of the current handler as a `T`, or `default` when it is missing or isn't one.
+pub fn get_flag<T: std.Json>(ctx: aiogram.Context, name: str, move default: T) -> T {
+    let found = ctx.flag(name)
+    match found {
+        .Some(v) => {
+            let read: Option<T> = try std.json.decode<T>(std.json.encode(v))
+            match move read { .Some(x) => move x, .None => move default }
+        },
+        .None => move default,
+    }
+}
+/// What a magic filter gives for the flags of the current handler: `F.path("rate_limit.key")`.
+pub fn check_flags(ctx: aiogram.Context, filter: aiogram.magic.F) -> aiogram.magic.Py fails { aiogram.Error } {
+    filter.resolve_value(aiogram.magic.flags_value(extract_flags(ctx)))?
+}

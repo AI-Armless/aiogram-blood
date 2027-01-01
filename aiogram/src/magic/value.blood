@@ -1,0 +1,696 @@
+/// Values as Python's aiogram sees them, read from the JSON of an update.
+namespace aiogram.magic
+
+/// A Python value. A magic filter starts from the JSON of an event and works on these, because the
+/// same JSON means different things in Python: a date is an int in JSON and a `datetime` there, and a
+/// field that isn't in the JSON is `None` while a name the type doesn't have is an error.
+pub enum Py {
+    None,
+    Bool(bool),
+    /// Python's integers have no limit; here a result outside of `i64` is an error.
+    Int(i64),
+    Float(f64),
+    Str(str),
+    Seq { kind: SeqKind, items: Vec<Py> },
+    /// Keys in order. With `attrs` the keys are attributes as well (`AttrDict`).
+    Dict { keys: Vec<Py>, values: Vec<Py>, attrs: bool },
+    /// A Telegram object: its type and its JSON.
+    Object { kind: u32, value: std.json.Value },
+    /// A moment in microseconds since 1970, UTC (`datetime`).
+    DateTime(i64),
+    /// A span of time in microseconds (`timedelta`).
+    Delta(i64),
+    Match(Match),
+    /// Python's `Default("name")`, the value of a field that stands for a setting of the bot.
+    Default(str),
+    /// The exception of an error event: its text and its attributes.
+    Error { text: str, names: Vec<str>, values: Vec<Py> },
+}
+@derive(Copy, Eq, Show)
+pub enum SeqKind {
+    List,
+    Tuple,
+    Set,
+    /// `dict.keys()`.
+    Keys,
+    /// `dict.items()`.
+    Items,
+    /// `dict.values()`.
+    Values,
+    /// What `finditer` gives: always truthy, and without an index.
+    Iter,
+}
+
+/// Whether Python compares and combines it like a set.
+pub fn SeqKind.is_setlike(k: SeqKind) -> bool { k is .Set | .Keys | .Items }
+
+/// A Python exception raised while a filter ran.
+pub struct Raised { pub class: str, pub message: str }
+/// Python's `RejectOperations`: the rest of the chain is skipped.
+priv struct Rejected {}
+
+/// Class of errors about things this port can't do. They are never treated as a rejection.
+priv const NOT_PORTED: str = "NotImplementedError"
+priv fn raise(class: str, message: str) -> Raised { Raised { class: class.clone(), message: message.clone() } }
+priv fn type_error(message: str) -> Raised { raise("TypeError", message) }
+priv fn not_ported(what: str) -> Raised { raise(NOT_PORTED, "$what isn't supported by the magic filter of this port") }
+/// As an error of the library.
+pub fn Raised.into_error(move e: Raised) -> aiogram.Error {
+    let Raised { class, message } = move e
+    .Raised { class: move class, message: move message }
+}
+
+/// The exception Python has for an error of the library.
+priv fn Raised.from_error(e: aiogram.Error) -> Raised { Raised { class: aiogram.filters.class_names(e)[0].clone(), message: e.to_text() } }
+
+// Kinds of values in schema.blood ---------------------------------------------------------------
+
+/// Plain JSON: an object is a `dict`.
+priv const PLAIN: u32 = 0
+priv const FLOAT: u32 = 1
+priv const DATE: u32 = 2
+/// JSON of unknown origin: the keys of its objects are attributes, at any depth.
+priv const DYNAMIC: u32 = 3
+priv const FIRST_TYPE: u32 = 16
+priv const FIRST_UNION: u32 = 1024
+
+priv fn kind_named(name: str) -> Option<u32> {
+    for i in 0..TYPES.len() { if TYPES[i].name == name { return .Some(FIRST_TYPE + i.to_u32()) } }
+    .None
+}
+priv fn name_of(kind: u32) -> str { TYPES[(kind - FIRST_TYPE).to_u64()].name.clone() }
+priv fn is_type(kind: u32, name: str) -> bool { kind >= FIRST_TYPE && kind < FIRST_UNION && TYPES[(kind - FIRST_TYPE).to_u64()].name == name }
+/// Where the fields of a type are in `FIELDS`.
+@derive(Copy)
+priv struct FieldRange { start: u64, end: u64 }
+priv fn fields_of(kind: u32) -> FieldRange {
+    let i = (kind - FIRST_TYPE).to_u64()
+    FieldRange { start: TYPES[i].start, end: TYPES[i].start + TYPES[i].len }
+}
+/// Index in `FIELDS` of the field with this Python name.
+priv fn field_named(kind: u32, name: str) -> Option<u64> {
+    let t = fields_of(kind)
+    for i in t.start..t.end { if FIELDS[i].name == name { return .Some(i) } }
+    .None
+}
+/// The member of a union that the JSON is.
+priv fn member_kind(kind: u32, v: std.json.Value) -> u32 {
+    if kind < FIRST_UNION { return kind }
+    let u = UNIONS[(kind - FIRST_UNION).to_u64()]
+    let is_zero_date = u.key == "#date"
+    let tag: str = if is_zero_date {
+        if v.get_view("date") is .Some(d) && d.as_f64() == .Some(0.0) { "0" } else { "" }
+    } else {
+        match v.get_view(u.key) { .Some(.Str { value }) => value.clone(), .Some(other) => std.json.encode(other), .None => "" }
+    }
+    for i in u.start..u.start + u.len {
+        let m = MEMBERS[i]
+        if is_zero_date {
+            if (tag == "0") == (name_of(m.kind) == "InaccessibleMessage") { return m.kind }
+        } else if m.value == tag {
+            return m.kind
+        }
+    }
+    PLAIN
+}
+
+/// Reads JSON as the kind says.
+priv fn load(v: std.json.Value, kind: u32) -> Py {
+    match v {
+        .Null => .None,
+        .Bool { value } => .Bool(value),
+        .Number { value } => {
+            let n = number(value.text)
+            match n {
+                .Int(i) if kind == FLOAT => .Float(i.to_f64()),
+                .Int(i) if kind == DATE => .DateTime(i * 1_000_000),
+                .Float(f) if kind == DATE => .DateTime((f * 1_000_000.0).to_i64()),
+                _ => move n,
+            }
+        },
+        .Str { value } => .Str(value.clone()),
+        .List { items } => {
+            let out: Vec<Py> = []
+            for i in 0..items.len() { out.push(load(items.get(i), kind)) }
+            .Seq { kind: .List, items: move out }
+        },
+        .Object { keys, values } => {
+            let k = member_kind(kind, v)
+            if k >= FIRST_TYPE { return .Object { kind: k, value: v.clone() } }
+            let ks: Vec<Py> = []
+            let vs: Vec<Py> = []
+            for i in 0..keys.len() { ks.push(.Str(keys.get(i).clone())); vs.push(load(values.get(i), k)) }
+            .Dict { keys: move ks, values: move vs, attrs: k == DYNAMIC }
+        },
+    }
+}
+priv fn number(text: str) -> Py {
+    if !text.contains(".") && !text.contains("e") && !text.contains("E") {
+        let n: Option<i64> = try std.num.parse_i64(text)
+        if n is .Some(i) { return .Int(i) }
+    }
+    .Float(std.num.parse_f64(text) ?? 0.0)
+}
+
+/// Reads JSON whose type isn't known: keys of objects are attributes.
+pub fn Py.from_json(v: std.json.Value) -> Py { load(v, DYNAMIC) }
+/// Reads the JSON of a Telegram object, such as `Message`; `.None` for an unknown type name.
+pub fn Py.from_object(type_name: str, v: std.json.Value) -> Option<Py> {
+    match kind_named(type_name) { .Some(k) => .Some(load(v, k)), .None => .None }
+}
+/// A dictionary whose keys are attributes (`AttrDict`).
+pub fn Py.attr_dict(move entries: Vec<(str, Py)>) -> Py {
+    let keys: Vec<Py> = []
+    let values: Vec<Py> = []
+    for e in move entries {
+        let (k, v) = move e
+        keys.push(.Str(move k))
+        values.push(move v)
+    }
+    .Dict { keys: move keys, values: move values, attrs: true }
+}
+
+/// As JSON, for `ctx.data` and for functions: a date is its Unix time, a match is a [[Match]], and a
+/// Telegram object is the JSON it came as.
+pub fn Py.to_json(p: Py) -> std.json.Value {
+    match p {
+        .None | .Default(_) => .Null,
+        .Bool(b) => .Bool { value: b },
+        .Int(n) => std.json.Value.from_i64(n),
+        .Float(f) => std.json.Value.from_f64(f),
+        .Str(s) => .Str { value: s.clone() },
+        .Seq { items, .. } => {
+            let out: Vec<std.json.Value> = [i.to_json() for i in items]
+            .List { items: move out.items }
+        },
+        .Dict { keys, values, .. } => {
+            let ks: Vec<str> = [key_text(k) for k in keys]
+            let vs: Vec<std.json.Value> = [v.to_json() for v in values]
+            .Object { keys: move ks.items, values: move vs.items }
+        },
+        .Object { value, .. } => value.clone(),
+        .DateTime(us) => if us % 1_000_000 == 0 { std.json.Value.from_i64(us / 1_000_000) } else { std.json.Value.from_f64(us.to_f64() / 1_000_000.0) },
+        .Delta(us) => std.json.Value.from_f64(us.to_f64() / 1_000_000.0),
+        .Match(m) => std.json.Value.parse(std.json.encode(m)) ?? .Null,
+        .Error { text, .. } => .Str { value: text.clone() },
+    }
+}
+priv fn key_text(k: Py) -> str { match k { .Str(s) => s.clone(), _ => text(k) ?? "" } }
+
+/// `type(value).__name__` as Python's messages write it.
+pub fn Py.type_name(p: Py) -> str {
+    match p {
+        .None => "NoneType", .Bool(_) => "bool", .Int(_) => "int", .Float(_) => "float", .Str(_) => "str",
+        .Seq { kind, .. } => match kind { .List => "list", .Tuple => "tuple", .Set => "set", .Keys => "dict_keys", .Items => "dict_items", .Values => "dict_values", .Iter => "callable_iterator" },
+        .Dict { attrs, .. } => if attrs { "AttrDict" } else { "dict" },
+        .Object { kind, .. } => name_of(kind),
+        .DateTime(_) => "datetime.datetime", .Delta(_) => "datetime.timedelta", .Match(_) => "re.Match", .Default(_) => "Default", .Error { .. } => "Exception",
+    }
+}
+
+/// `bool(value)`.
+pub fn Py.is_truthy(p: Py) -> bool {
+    match p {
+        .None => false,
+        .Bool(b) => b,
+        .Int(n) => n != 0,
+        .Float(f) => f != 0.0,
+        .Str(s) => !s.is_empty(),
+        .Seq { kind, items } => kind == .Iter || !items.is_empty(),
+        .Dict { keys, .. } => !keys.is_empty(),
+        .Delta(us) => us != 0,
+        .Object { .. } | .DateTime(_) | .Match(_) | .Default(_) | .Error { .. } => true,
+    }
+}
+
+/// What a `for` loop over the value gives, `.None` when it isn't iterable.
+priv fn items_of(p: Py) -> Option<Vec<Py>> {
+    match p {
+        .Str(s) => .Some([Py.Str(std.text.from_scalar(c)) for c in chars_of(s)]),
+        .Seq { items, .. } => .Some(items.clone()),
+        .Dict { keys, .. } => .Some(keys.clone()),
+        // A pydantic model gives pairs of names and values.
+        .Object { kind, value } => {
+            let out: Vec<Py> = []
+            let t = fields_of(kind)
+            for i in t.start..t.end { out.push(pair(FIELDS[i].name, field_value(value, i))) }
+            for e in move extras(kind, value) {
+                let (k, v) = move e
+                out.push(pair(k, move v))
+            }
+            .Some(move out)
+        },
+        _ => .None,
+    }
+}
+priv fn pair(name: str, move v: Py) -> Py { .Seq { kind: .Tuple, items: [.Str(name.clone()), move v] } }
+/// Members of the JSON that the type has no field for (`extra="allow"`).
+priv fn extras(kind: u32, v: std.json.Value) -> Vec<(str, Py)> {
+    let out: Vec<(str, Py)> = []
+    let .Object { keys, values } = v else { return move out }
+    let t = fields_of(kind)
+    for i in 0..keys.len() {
+        let known = false
+        for f in t.start..t.end { if FIELDS[f].wire == keys.get(i) || FIELDS[f].name == keys.get(i) { known = true } }
+        if !known { out.push((keys.get(i).clone(), load(values.get(i), PLAIN))) }
+    }
+    move out
+}
+
+// Attributes ------------------------------------------------------------------------------------
+
+/// A value inside another one, not copied yet.
+priv enum Place { Json(view std.json.Value, u32), Own(view Py) }
+/// What `getattr` found.
+priv enum Found {
+    Place(Place),
+    Value(Py),
+    Missing,
+    /// Reading it raises: it is a method or a property that this port can't give, or Python raises too.
+    Fails(Raised),
+}
+
+/// The place of a value in hand; an object's fields are looked up in its JSON.
+priv fn place_of(p: Py) -> Place from { p } { match p { .Object { kind, value } => .Json(value, kind), _ => .Own(p) } }
+priv fn load_place(p: Place) -> Py { match p { .Json(v, k) => load(v, k), .Own(v) => v.to_owned() } }
+
+/// `getattr(value, name)`.
+priv fn attr_of(p: Place, name: str) -> Found from { p } {
+    match p {
+        .Json(v, kind) => {
+            if !(v is .Object { .. }) {
+                let whole = load(v, kind)
+                let found = plain_attr(whole, name)
+                if move found is .Some(x) { return .Value(move x) }
+                let error = unported(whole, name)
+                return match move error { .Some(e) => .Fails(move e), .None => .Missing }
+            }
+            let k = member_kind(kind, v)
+            if k == DYNAMIC { return match v.get_view(name) { .Some(x) => .Place(.Json(x, DYNAMIC)), .None => .Missing } }
+            if k < FIRST_TYPE {
+                let error = unported(load(v, kind), name)
+                return match move error { .Some(e) => .Fails(move e), .None => .Missing }
+            }
+            object_attr(v, k, name)
+        },
+        .Own(v) => match place_of(v) { .Json(x, k) => object_attr(x, k, name), .Own(w) => own_attr(w, name) },
+    }
+}
+priv fn own_attr(v: Py, name: str) -> Found from { v } {
+    match v {
+        .Dict { keys, values, attrs } => {
+            let at: Option<u64> = if attrs { keys.find_index({ k => k is .Str(s) && s == name }) } else { .None }
+            match at { .Some(i) => .Place(.Own(values[i])), .None => match unported(v, name) { .Some(e) => .Fails(move e), .None => .Missing } }
+        },
+        .Error { names, values, .. } => match names.find_index({ n => n == name }) { .Some(i) => .Place(.Own(values[i])), .None => .Missing },
+        _ => match plain_attr(v, name) { .Some(x) => .Value(move x), .None => match unported(v, name) { .Some(e) => .Fails(move e), .None => .Missing } },
+    }
+}
+/// Attributes that are computed from a value.
+priv fn plain_attr(v: Py, name: str) -> Option<Py> {
+    match v {
+        .DateTime(us) => date_attr(us, name),
+        .Delta(us) => delta_attr(us, name),
+        .Match(m) => match name {
+            "string" => .Some(.Str(m.string.clone())),
+            "pos" => .Some(.Int(0)),
+            "endpos" => .Some(.Int(count_chars(m.string).to_i64())),
+            "lastindex" => .Some(match m.lastindex { .Some(i) => .Int(i.to_i64()), .None => .None }),
+            "lastgroup" => .Some(match m.lastindex { .Some(i) if (m.names.get_cloned(i - 1) ?? "") != "" => .Str(m.names[i - 1].clone()), _ => .None }),
+            _ => .None,
+        },
+        .Int(_) | .Bool(_) | .Float(_) => match name {
+            "real" => .Some(as_int(v)),
+            "imag" => .Some(if v is .Float(_) { .Float(0.0) } else { .Int(0) }),
+            "numerator" if !(v is .Float(_)) => .Some(as_int(v)),
+            "denominator" if !(v is .Float(_)) => .Some(.Int(1)),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+priv fn as_int(p: Py) -> Py { match p { .Bool(b) => .Int(if b { 1 } else { 0 }), _ => p.clone() } }
+
+priv fn object_attr(v: std.json.Value, kind: u32, name: str) -> Found from { v } {
+    if field_named(kind, name) is .Some(f) {
+        if v.get_view(FIELDS[f].wire) is .Some(x) { return .Place(.Json(x, FIELDS[f].kind)) }
+        if FIELDS[f].wire != FIELDS[f].name && v.get_view(FIELDS[f].name) is .Some(x) { return .Place(.Json(x, FIELDS[f].kind)) }
+        return .Value(field_default(f))
+    }
+    if computed(v, kind, name) is .Some(x) { return .Value(move x) }
+    if (name == "html_text" || name == "md_text") && is_type(kind, "Message") {
+        return match try message_text(v, name == "html_text") { .Ok(t) => .Value(.Str(move t)), .Err(e) => .Fails(Raised.from_error(e)) }
+    }
+    // An unknown member is an attribute, unless a field took it (`from` is `from_user`).
+    let t = fields_of(kind)
+    for i in t.start..t.end { if FIELDS[i].wire == name { return .Missing } }
+    if v.get_view(name) is .Some(x) { return .Place(.Json(x, PLAIN)) }
+    if is_type(kind, "Update") && (name == "event" || name == "event_type") { return .Fails(raise("UpdateTypeLookupError", "Update does not contain any known event type.")) }
+    if has_method(kind, name) { .Fails(no_method(name_of(kind), name)) } else { .Missing }
+}
+/// The error when Python's type of the value has a method of that name.
+priv fn unported(p: Py, name: str) -> Option<Raised> { if is_builtin_method(p, name) { .Some(no_method(p.type_name(), name)) } else { .None } }
+priv fn no_method(type_name: str, name: str) -> Raised { not_ported("`$name` of a $type_name") }
+priv fn has_method(kind: u32, name: str) -> bool {
+    for i in 0..MODEL_MEMBERS.len() { if MODEL_MEMBERS[i] == name { return true } }
+    for i in 0..METHODS.len() { if METHODS[i].0 == kind && METHODS[i].1 == name { return true } }
+    false
+}
+/// What a field that isn't in the JSON holds.
+priv fn field_default(f: u64) -> Py {
+    let text: str = FIELDS[f].default.clone()
+    if text == "" { return .None }
+    if text.starts_with("@") { return .Default(text[1..text.len()].clone()) }
+    match try std.json.Value.parse(text) { .Ok(v) => load(v, FIELDS[f].kind), .Err(_) => .None }
+}
+priv fn field_value(v: std.json.Value, f: u64) -> Py {
+    if v.get_view(FIELDS[f].wire) is .Some(x) { return load(x, FIELDS[f].kind) }
+    if v.get_view(FIELDS[f].name) is .Some(x) { return load(x, FIELDS[f].kind) }
+    field_default(f)
+}
+/// Text of a field that is present.
+priv fn text_field(v: std.json.Value, key: str) -> Option<view str> from { v } { match v.get_view(key) { .Some(x) => x.as_str_view(), .None => .None } }
+
+/// The properties aiogram's types have besides their fields.
+priv fn computed(v: std.json.Value, kind: u32, name: str) -> Option<Py> {
+    match name {
+        "full_name" => {
+            let first: str = match text_field(v, "first_name") { .Some(f) => f.to_owned(), .None => "None" }
+            let last: Option<str> = match text_field(v, "last_name") { .Some(l) => .Some(l.to_owned()), .None => .None }
+            if is_type(kind, "User") || is_type(kind, "BotFullInfo") || is_type(kind, "Contact") {
+                return .Some(.Str(if last is .Some(l) && l != "" { "$first $l" } else { first.clone() }))
+            }
+            if !is_type(kind, "Chat") && !is_type(kind, "ChatFullInfo") { return .None }
+            if text_field(v, "title") is .Some(t) { return .Some(.Str(t.to_owned())) }
+            .Some(.Str(if last is .Some(l) { "$first $l" } else { first.clone() }))
+        },
+        "url" if is_type(kind, "User") || is_type(kind, "BotFullInfo") => .Some(.Str("tg://user?id=${int_field(v, "id")}")),
+        "shifted_id" if is_type(kind, "Chat") || is_type(kind, "ChatFullInfo") => {
+            let id = int_field(v, "id")
+            let short = "$id".replace("-100", "")
+            let shift: i64 = -1
+            for _ in 0..short.len() + 2 { shift = shift * 10 }
+            .Some(.Int(shift - id))
+        },
+        "content_type" if is_type(kind, "Message") => .Some(.Str(content_type(v))),
+        "event_type" if is_type(kind, "Update") => match update_event(v) { .Some(e) => .Some(.Str(e)), .None => .None },
+        "event" if is_type(kind, "Update") => match update_event(v) { .Some(e) => match field_named(kind, e) { .Some(f) => .Some(field_value(v, f)), .None => .None }, .None => .None },
+        _ => .None,
+    }
+}
+priv fn int_field(v: std.json.Value, key: str) -> i64 { match v.get_view(key) { .Some(x) => x.as_i64() ?? 0, .None => 0 } }
+/// Whether a field of an update is there and isn't empty.
+priv fn has_value(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(.Str { value }) => !value.is_empty(),
+        .Some(.List { items }) => items.len() > 0,
+        .Some(.Bool { value }) => value,
+        .Some(.Number { value }) => number(value.text).is_truthy(),
+        .Some(.Object { .. }) => true,
+        .Some(.Null) | .None => false,
+    }
+}
+priv fn content_type(v: std.json.Value) -> str {
+    for i in 0..CONTENT_TYPES.len() { if has_value(v, CONTENT_TYPES[i].0) { return CONTENT_TYPES[i].1.clone() } }
+    "unknown"
+}
+priv fn update_event(v: std.json.Value) -> Option<str> {
+    for i in 0..EVENTS.len() { if has_value(v, EVENTS[i]) { return .Some(EVENTS[i].clone()) } }
+    .None
+}
+
+/// `Message.html_text` and `Message.md_text`.
+priv fn message_text(v: std.json.Value, html: bool) -> str fails { aiogram.Error } {
+    let m: aiogram.types.Message = std.json.decode(std.json.encode(v)) catch { e => fail .Misuse { message: "$e" } }
+    if html { m.html_text()? } else { m.md_text()? }
+}
+
+priv fn date_attr(us: i64, name: str) -> Option<Py> {
+    let t = civil(us)
+    .Some(.Int(match name {
+        "year" => t.year,
+        "month" => t.month,
+        "day" => t.day,
+        "hour" => t.hour,
+        "minute" => t.minute,
+        "second" => t.second,
+        "microsecond" => std.i64.rem_floor(us, 1_000_000),
+        "fold" => 0,
+        _ => return .None,
+    }))
+}
+priv struct Civil { year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64 }
+priv fn civil(us: i64) -> Civil {
+    let secs = std.i64.div_floor(us, 1_000_000)
+    let rest = std.i64.rem_floor(secs, 86_400)
+    let d = std.time.civil_from_days(std.i64.div_floor(secs, 86_400))
+    let month: u8 = d.month
+    let day: u8 = d.day
+    Civil { year: d.year.to_i64(), month: month.to_i64(), day: day.to_i64(), hour: rest / 3600, minute: rest / 60 % 60, second: rest % 60 }
+}
+/// Days, seconds and microseconds as `timedelta` keeps them: only the days can be negative.
+priv fn delta_attr(us: i64, name: str) -> Option<Py> {
+    let day: i64 = 86_400_000_000
+    .Some(.Int(match name {
+        "days" => std.i64.div_floor(us, day),
+        "seconds" => std.i64.rem_floor(us, day) / 1_000_000,
+        "microseconds" => std.i64.rem_floor(us, 1_000_000),
+        _ => return .None,
+    }))
+}
+
+// Comparing -------------------------------------------------------------------------------------
+
+priv enum Num { I(i64), F(f64) }
+priv fn num_of(p: Py) -> Option<Num> {
+    match p { .Bool(b) => .Some(.I(if b { 1 } else { 0 })), .Int(n) => .Some(.I(n)), .Float(f) => .Some(.F(f)), _ => .None }
+}
+/// `.None` when one of them is NaN. Ints and floats are compared exactly, as in Python.
+priv fn cmp_num(a: Num, b: Num) -> Option<Ordering> {
+    match (a, b) {
+        (.I(x), .I(y)) => .Some(x.cmp(y)),
+        (.F(x), .F(y)) => cmp_f64(x, y),
+        (.I(x), .F(y)) => cmp_int_float(x, y),
+        (.F(x), .I(y)) => match cmp_int_float(y, x) { .Some(.Less) => .Some(.Greater), .Some(.Greater) => .Some(.Less), other => other },
+    }
+}
+priv fn cmp_f64(x: f64, y: f64) -> Option<Ordering> { if x < y { .Some(.Less) } else if x > y { .Some(.Greater) } else if x == y { .Some(.Equal) } else { .None } }
+priv fn cmp_int_float(x: i64, y: f64) -> Option<Ordering> {
+    if std.f64.is_nan(y) { return .None }
+    if y >= 9223372036854775808.0 { return .Some(.Less) }
+    if y < -9223372036854775808.0 { return .Some(.Greater) }
+    let whole = std.f64.trunc(y)
+    match x.cmp(whole.to_i64()) { .Equal => cmp_f64(0.0, y - whole), other => .Some(other) }
+}
+
+/// `a == b`.
+pub fn Py.equals(a: Py, b: Py) -> bool {
+    if num_of(a) is .Some(x) { return match num_of(b) { .Some(y) => cmp_num(x, y) == .Some(.Equal), .None => false } }
+    match (a, b) {
+        (.None, .None) => true,
+        (.Str(x), .Str(y)) => x == y,
+        (.Seq { kind: k1, items: x }, .Seq { kind: k2, items: y }) => {
+            if k1.is_setlike() && k2.is_setlike() { return x.len() == y.len() && is_subset(x, y) }
+            if k1 != k2 || k1 == .Iter || k1 == .Values { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !x[i].equals(y[i]) { return false } }
+            true
+        },
+        (.Dict { keys: k1, values: v1, .. }, .Dict { keys: k2, .. }) => {
+            if k1.len() != k2.len() { return false }
+            for i in 0..k1.len() { if !(dict_get(b, k1[i]) is .Some(v) && v1[i].equals(v)) { return false } }
+            true
+        },
+        (.Object { kind: k1, value: x }, .Object { kind: k2, value: y }) => {
+            if k1 != k2 { return false }
+            let t = fields_of(k1)
+            for i in t.start..t.end { if !field_value(x, i).equals(field_value(y, i)) { return false } }
+            let e1 = extras(k1, x)
+            let e2 = extras(k2, y)
+            if e1.len() != e2.len() { return false }
+            for p in e1 { if e2.find_index({ q => q.0 == p.0 && q.1.equals(p.1) }) is .None { return false } }
+            true
+        },
+        (.DateTime(x), .DateTime(y)) => x == y,
+        (.Delta(x), .Delta(y)) => x == y,
+        (.Default(x), .Default(y)) => x == y,
+        _ => false,
+    }
+}
+priv fn is_subset(x: [Py], y: [Py]) -> bool {
+    for e in x { if !contains(y, e) { return false } }
+    true
+}
+priv fn contains(items: [Py], x: Py) -> bool {
+    for i in items { if i.equals(x) { return true } }
+    false
+}
+priv fn dict_get(d: Py, key: Py) -> Option<view Py> from { d } {
+    let .Dict { keys, values, .. } = d else { return .None }
+    for i in 0..keys.len() { if keys[i].equals(key) { return .Some(values[i]) } }
+    .None
+}
+/// Whether Python could look it up in a set or a dict.
+priv fn is_hashable(p: Py) -> bool {
+    match p {
+        .Seq { kind, items } => match kind { .Tuple => items.find_index({ i => !is_hashable(i) }) is .None, .Iter | .Values => true, .List | .Set | .Keys | .Items => false },
+        .Dict { .. } => false,
+        // Models are frozen: hashable when their fields are. An update hashes its id only.
+        .Object { kind, value } => {
+            if is_type(kind, "Update") { return true }
+            let t = fields_of(kind)
+            for i in t.start..t.end { if !is_hashable(field_value(value, i)) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CompareOp { Eq, Ne, Lt, Gt, Le, Ge }
+priv fn CompareOp.sign(op: CompareOp) -> str { match op { .Eq => "==", .Ne => "!=", .Lt => "<", .Gt => ">", .Le => "<=", .Ge => ">=" } }
+priv fn CompareOp.holds(op: CompareOp, o: Ordering) -> bool {
+    match op { .Eq => o == .Equal, .Ne => o != .Equal, .Lt => o == .Less, .Gt => o == .Greater, .Le => o != .Greater, .Ge => o != .Less }
+}
+/// `a < b` and the others.
+pub fn compare(a: Py, op: CompareOp, b: Py) -> bool fails { Raised } {
+    if op == .Eq { return a.equals(b) }
+    if op == .Ne { return !a.equals(b) }
+    if num_of(a) is .Some(x) && num_of(b) is .Some(y) { return match cmp_num(x, y) { .Some(o) => op.holds(o), .None => false } }
+    match (a, b) {
+        (.Str(x), .Str(y)) => return op.holds(x.cmp(y)),
+        (.DateTime(x), .DateTime(y)) | (.Delta(x), .Delta(y)) => return op.holds(x.cmp(y)),
+        (.Seq { kind: k1, items: x }, .Seq { kind: k2, items: y }) => {
+            if k1 == k2 && (k1 == .List || k1 == .Tuple) {
+                for i in 0..std.num.min<u64>(x.len(), y.len()) { if !x[i].equals(y[i]) { return compare(x[i], op, y[i])? } }
+                return op.holds(x.len().cmp(y.len()))
+            }
+            if k1.is_setlike() && k2.is_setlike() {
+                return match op {
+                    .Le => is_subset(x, y),
+                    .Lt => is_subset(x, y) && x.len() < y.len(),
+                    .Ge => is_subset(y, x),
+                    _ => is_subset(y, x) && y.len() < x.len(),
+                }
+            }
+        },
+        _ => {},
+    }
+    fail type_error("'${op.sign()}' not supported between instances of '${a.type_name()}' and '${b.type_name()}'")
+}
+/// `x in container`.
+priv fn is_in(x: Py, container: Py) -> bool fails { Raised } {
+    match container {
+        .Str(s) => match x { .Str(t) => s.contains(t), _ => fail type_error("'in <string>' requires string as left operand, not ${x.type_name()}") },
+        .Seq { kind, items } => {
+            if kind.is_setlike() && kind != .Items && !is_hashable(x) { fail type_error("unhashable type: '${x.type_name()}'") }
+            contains(items, x)
+        },
+        .Dict { keys, .. } => {
+            if !is_hashable(x) { fail type_error("unhashable type: '${x.type_name()}'") }
+            contains(keys, x)
+        },
+        .Object { .. } => match items_of(container) { .Some(all) => contains(all, x), .None => false },
+        _ => fail type_error("argument of type '${container.type_name()}' is not iterable"),
+    }
+}
+
+// Texts -----------------------------------------------------------------------------------------
+
+/// `str(value)`.
+pub fn text(p: Py) -> str fails { Raised } { match p { .Str(s) => s.clone(), _ => repr(p, true)? } }
+/// `repr(value)`; with `outer` it is what `str` gives for the value itself.
+priv fn repr(p: Py, outer: bool) -> str fails { Raised } {
+    match p {
+        .None => "None",
+        .Bool(b) => if b { "True" } else { "False" },
+        .Int(n) => "$n",
+        .Float(f) => float_text(f),
+        .Str(s) => quoted(s),
+        .Seq { kind, items } => {
+            let all: Vec<str> = []
+            for i in items { all.push(repr(i, false)?) }
+            let joined = std.text.join(all, ", ")
+            match kind {
+                .List => "[$joined]",
+                .Tuple => if items.len() == 1 { "($joined,)" } else { "($joined)" },
+                .Set => if items.is_empty() { "set()" } else { "{$joined}" },
+                .Keys => "dict_keys([$joined])",
+                .Items => "dict_items([$joined])",
+                .Values => "dict_values([$joined])",
+                .Iter => fail not_ported("the text of an iterator"),
+            }
+        },
+        .Dict { keys, values, .. } => {
+            let all: Vec<str> = []
+            for i in 0..keys.len() { all.push("${repr(keys[i], false)?}: ${repr(values[i], false)?}") }
+            "{${std.text.join(all, ", ")}}"
+        },
+        .DateTime(us) => if outer { date_text(us, " ") } else { fail not_ported("the text of a date inside a collection") },
+        .Delta(us) => if outer { delta_text(us) } else { fail not_ported("the text of a timedelta inside a collection") },
+        .Default(name) => if outer { "Default('$name')" } else { "<Default('$name')>" },
+        .Error { text, .. } if outer => text.clone(),
+        _ => fail not_ported("the text of a ${p.type_name()}"),
+    }
+}
+/// `repr(float)`: the shortest text that reads back, `1e+16` from there on and `1e-05` from there down.
+priv fn float_text(f: f64) -> str {
+    if std.f64.is_nan(f) { return "nan" }
+    if std.f64.is_infinite(f) { return if f > 0.0 { "inf" } else { "-inf" } }
+    let raw = ""
+    std.text.push_f64_shortest(mut raw, f)
+    // Digits and the position of the point, whatever form `raw` has.
+    let negative = raw.starts_with("-")
+    let digits = ""
+    let point: Option<i64> = .None
+    let exp: i64 = 0
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c >= '0' && c <= '9' { digits.push(raw[i..i + 1]) }
+        else if c == '.' { point = .Some(digits.len().to_i64()) }
+        else if c == 'e' || c == 'E' {
+            let tail: str = raw[i + 1..raw.len()].clone()
+            exp = std.num.parse_i64(tail) ?? 0
+            break
+        }
+    }
+    let at = (point ?? digits.len().to_i64()) + exp
+    let lead: u64 = 0
+    while lead + 1 < digits.len() && digits.byte(lead) == '0' { lead += 1 }
+    let end = digits.len()
+    while end > lead + 1 && digits.byte(end - 1) == '0' { end -= 1 }
+    let d: str = digits[lead..end].clone()
+    at -= lead.to_i64()
+    let n = d.len().to_i64()
+    let body: str = if d == "0" { "0.0" }
+        else if at > 16 || at < -3 {
+            let e = at - 1
+            let mantissa: str = if n == 1 { d.clone() } else { "${d[0..1]}.${d[1..d.len()]}" }
+            let sign: str = if e < 0 { "-" } else { "+" }
+            let size = std.i64.abs(e)
+            "${mantissa}e$sign${if size < 10 { "0" } else { "" }}$size"
+        }
+        else if at <= 0 { "0.${"0".repeat((0 - at).to_u64())}$d" }
+        else if at >= n { "$d${"0".repeat((at - n).to_u64())}.0" }
+        else { "${d[0..at.to_u64()]}.${d[at.to_u64()..d.len()]}" }
+    if negative { "-$body" } else { move body }
+}
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+/// `datetime.isoformat(sep)` of a moment in UTC.
+priv fn date_text(us: i64, sep: str) -> str {
+    let t = civil(us)
+    let year = "${t.year}"
+    let micro = std.i64.rem_floor(us, 1_000_000)
+    let fraction: str = if micro == 0 { "" } else { ".${pad("$micro", 6, '0', "zfill")}" }
+    "${pad(year, 4, '0', "zfill")}-${two(t.month)}-${two(t.day)}$sep${two(t.hour)}:${two(t.minute)}:${two(t.second)}$fraction+00:00"
+}
+priv fn delta_text(us: i64) -> str {
+    let day: i64 = 86_400_000_000
+    let days = std.i64.div_floor(us, day)
+    let rest = std.i64.rem_floor(us, day)
+    let secs = rest / 1_000_000
+    let micro = rest % 1_000_000
+    let head: str = if days == 0 { "" } else if days == 1 || days == -1 { "$days day, " } else { "$days days, " }
+    let fraction: str = if micro == 0 { "" } else { ".${pad("$micro", 6, '0', "zfill")}" }
+    "$head${secs / 3600}:${two(secs / 60 % 60)}:${two(secs % 60)}$fraction"
+}

@@ -1,0 +1,129 @@
+/// Conditions on how a user's status in a chat changed.
+///
+/// | Python | Blood |
+/// |---|---|
+/// | `+RESTRICTED`, `-RESTRICTED` | `RESTRICTED.plus()`, `RESTRICTED.minus()` |
+/// | `CREATOR \| ADMINISTRATOR` | `CREATOR.or(ADMINISTRATOR)` |
+/// | `LEFT >> MEMBER`, `MEMBER << LEFT` | `LEFT.to(MEMBER)`, `MEMBER.came_from(LEFT)` |
+/// | `~JOIN_TRANSITION` | `join_transition().inverted()` |
+/// | `IS_MEMBER`, `JOIN_TRANSITION`, ... | `is_member()`, `join_transition()`, ... |
+namespace aiogram.filters
+
+/// One status, such as `member` (`_MemberStatusMarker`).
+@derive(Eq, Hash)
+pub struct Marker {
+    pub name: str,
+    /// Also requires this value of `is_member`, which only restricted users have.
+    pub is_member: Option<bool> = .None,
+}
+/// Any of several statuses (`_MemberStatusGroupMarker`).
+pub struct StatusGroup { priv statuses: Vec<Marker> }
+/// From one group of statuses to another (`_MemberStatusTransition`).
+@derive(Eq)
+pub struct Transition { pub old: StatusGroup, pub new: StatusGroup }
+
+pub const CREATOR: Marker = Marker { name: "creator" }
+pub const ADMINISTRATOR: Marker = Marker { name: "administrator" }
+pub const MEMBER: Marker = Marker { name: "member" }
+pub const RESTRICTED: Marker = Marker { name: "restricted" }
+pub const LEFT: Marker = Marker { name: "left" }
+pub const KICKED: Marker = Marker { name: "kicked" }
+
+/// `IS_MEMBER`: in the chat, restricted users who didn't leave included.
+pub fn is_member() -> StatusGroup { CREATOR.or(ADMINISTRATOR).or(MEMBER).or(RESTRICTED.plus()) }
+/// `IS_ADMIN`.
+pub fn is_admin() -> StatusGroup { CREATOR.or(ADMINISTRATOR) }
+/// `IS_NOT_MEMBER`.
+pub fn is_not_member() -> StatusGroup { LEFT.or(KICKED).or(RESTRICTED.minus()) }
+/// `JOIN_TRANSITION`.
+pub fn join_transition() -> Transition { is_not_member().to(is_member()) }
+/// `LEAVE_TRANSITION`.
+pub fn leave_transition() -> Transition { join_transition().inverted() }
+/// `PROMOTED_TRANSITION`.
+pub fn promoted_transition() -> Transition { MEMBER.or(RESTRICTED).or(LEFT).or(KICKED).to(ADMINISTRATOR) }
+
+/// A [[Marker]] or a [[StatusGroup]].
+pub trait Statuses { fn to_group(x: Self) -> StatusGroup }
+impl Statuses for Marker { fn to_group(x: Self) -> StatusGroup { StatusGroup { statuses: [x.clone()] } } }
+impl Statuses for StatusGroup { fn to_group(x: Self) -> StatusGroup { x.clone() } }
+
+/// `+marker`.
+pub fn Marker.plus(m: Marker) -> Marker { Marker { name: m.name.clone(), is_member: .Some(true) } }
+/// `-marker`.
+pub fn Marker.minus(m: Marker) -> Marker { Marker { name: m.name.clone(), is_member: .Some(false) } }
+pub fn Marker.or<S: Statuses>(m: Marker, other: S) -> StatusGroup { StatusGroup.or(m.to_group(), other) }
+/// `old >> new`.
+pub fn Marker.to<S: Statuses>(old: Marker, new: S) -> Transition { Transition { old: old.to_group(), new: new.to_group() } }
+/// `new << old`.
+pub fn Marker.came_from<S: Statuses>(new: Marker, old: S) -> Transition { Transition { old: old.to_group(), new: new.to_group() } }
+
+pub fn StatusGroup.or<S: Statuses>(a: StatusGroup, other: S) -> StatusGroup {
+    let all = a.statuses.clone()
+    for m in other.to_group().statuses { if !all.contains(m) { all.push(m.clone()) } }
+    StatusGroup { statuses: move all }
+}
+pub fn StatusGroup.to<S: Statuses>(old: StatusGroup, new: S) -> Transition { Transition { old: old.clone(), new: new.to_group() } }
+pub fn StatusGroup.came_from<S: Statuses>(new: StatusGroup, old: S) -> Transition { Transition { old: old.to_group(), new: new.clone() } }
+pub fn StatusGroup.statuses(g: StatusGroup) -> [Marker] from { g } { g.statuses }
+/// `~transition`: the way back.
+pub fn Transition.inverted(t: Transition) -> Transition { Transition { old: t.new.clone(), new: t.old.clone() } }
+
+/// Whether a member with this status, and `is_member` if it has one, fits.
+pub fn Marker.check(m: Marker, status: str, is_member: Option<bool>) -> bool { m.name == status && (m.is_member is .None || m.is_member == is_member) }
+pub fn StatusGroup.check(g: StatusGroup, status: str, is_member: Option<bool>) -> bool { g.statuses.find_index({ m => m.check(status, is_member) }) is .Some(_) }
+
+// The order of a group doesn't matter.
+impl Eq for StatusGroup { fn eq(a: Self, b: Self) -> bool { a.statuses.len() == b.statuses.len() && a.statuses.find_index({ m => !b.statuses.contains(m) }) is .None } }
+impl std.Show for Marker {
+    fn show(x: Self, mut s: str) {
+        if x.is_member is .Some(yes) { s.push(if yes { "+" } else { "-" }) }
+        s.push(std.text.ascii_upper_str(x.name))
+    }
+}
+impl std.Show for StatusGroup {
+    fn show(x: Self, mut s: str) {
+        let names = ["$m" for m in x.statuses]
+        names.sort()
+        let all = std.text.join(names, " | ")
+        s.push(if names.len() == 1 { all } else { "($all)" })
+    }
+}
+impl std.Show for Transition { fn show(x: Self, mut s: str) { s.push("${x.old} >> ${x.new}") } }
+
+/// What a [[ChatMemberUpdatedFilter]] asks for.
+pub enum MemberStatusChanged {
+    /// The new status is this.
+    Marker(Marker),
+    /// The new status is one of these.
+    Group(StatusGroup),
+    /// The old and the new status fit.
+    Transition(Transition),
+}
+pub struct ChatMemberUpdatedFilter { pub member_status_changed: MemberStatusChanged }
+
+/// Passes when the status changed as the rule says:
+/// `aiogram.filters.chat_member_updated(.Transition(aiogram.filters.join_transition()))`.
+pub fn chat_member_updated(move rule: MemberStatusChanged) -> aiogram.Filter { .ChatMemberUpdated(ChatMemberUpdatedFilter { member_status_changed: move rule }) }
+
+/// Fails for an event that isn't a [[types.ChatMemberUpdated]], where Python raises `AttributeError`.
+pub fn ChatMemberUpdatedFilter.check(f: ChatMemberUpdatedFilter, ctx: aiogram.Context) -> bool fails { aiogram.Error } {
+    let _ = ctx.chat_member_updated() catch { _ => fail .Raised { class: "AttributeError", message: "'${ctx.event_type}' has no attribute 'old_chat_member'" } }
+    let event = ctx.event_value()
+    f.passes(event.get_view("old_chat_member") ?? event, event.get_view("new_chat_member") ?? event)
+}
+/// The same for two `ChatMember` objects as JSON.
+pub fn ChatMemberUpdatedFilter.passes(f: ChatMemberUpdatedFilter, old: std.json.Value, new: std.json.Value) -> bool {
+    let (status, member) = status_of(new)
+    match f.member_status_changed {
+        .Marker(m) => m.check(status, member),
+        .Group(g) => g.check(status, member),
+        .Transition(t) => {
+            let (old_status, old_member) = status_of(old)
+            t.old.check(old_status, old_member) && t.new.check(status, member)
+        },
+    }
+}
+priv fn status_of(v: std.json.Value) -> (str, Option<bool>) {
+    let status: str = match v.get_view("status") { .Some(.Str { value }) => value.clone(), _ => "" }
+    (move status, match v.get_view("is_member") { .Some(m) => m.as_bool(), .None => .None })
+}
