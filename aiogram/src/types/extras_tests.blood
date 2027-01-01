@@ -144,6 +144,11 @@ test "as_reply_parameters takes a quote" {
     }
     assert plain().as_reply_parameters(allow_sending_without_reply: .Value(true), r#quote: .Some("q"), quote_parse_mode: .None, quote_entities: .Some([bold.clone()]), quote_position: .Some(3)) == want
 }
+test "send_copy refuses what can't be copied" {
+    assert text_of(try with_fields(r#""new_chat_title":"x""#)?.send_copy(.Id(42))) == "This type of message can't be copied."
+    assert text_of(try with_fields(r#""checklist":{"title":"Groceries","tasks":[]}"#)?.send_copy(.Id(42)))
+        == "Checklist messages can't be copied without business_connection_id: checklists can be sent only on behalf of a connected business account."
+}
 test "a reply to an ephemeral message uses its own id and no chat" {
     let m = message(EPHEMERAL)?
     assert m.as_reply_parameters() == ReplyParameters { ephemeral_message_id: .Some(7) }
@@ -169,11 +174,12 @@ test "only an ephemeral message with a sender has ephemeral parameters" {
 test "send_copy chooses the method by the kind of the message" {
     for c in COPIES {
         let m = message(c.0)?
-        // Checklists need a business connection, which the next test covers.
-        let r = try m.send_copy(.Id(42))
-        let got = match r { .Ok(x) => aiogram.methods.TelegramMethod.api_method(x), .Err(e) => if e.to_text() == "This type of message can't be copied." { "" } else { e.to_text() } }
-        let want = if c.1 == "sendChecklist" { "Checklist messages can't be copied without business_connection_id: checklists can be sent only on behalf of a connected business account." } else { c.1.clone() }
-        assert got == want
+        // No method: the kind can't be copied, or not without a business connection.
+        let got = match try m.send_copy(.Id(42)) {
+            .Ok(x) => aiogram.methods.TelegramMethod.api_method(x),
+            .Err(e) => if e.to_text().contains("can't be copied") { "" } else { e.to_text() },
+        }
+        assert got == c.1
     }
 }
 test "send_copy uses no parse mode unless one is given" {
@@ -287,7 +293,7 @@ test "get_url of a message in a topic" {
     for c in TOPIC_URLS {
         let chat = Chat { id: -1001234567890, username: c.0.clone(), r#type: "supergroup", is_forum: .Some(true) }
         let m = Message { message_id: 10, chat: move chat, is_topic_message: .Some(true), message_thread_id: c.3, ..plain() }
-        assert m.get_url(c.1, c.2) == .Some(c.4)
+        assert m.get_url(c.1, c.2) == .Some(c.4.clone())
     }
 }
 test "a message without an id has no url" {
@@ -303,8 +309,9 @@ test "html_text and md_text take the text or the caption" {
     assert caption.html_text()? == "<i>a</i>_b" && caption.md_text()? == "_\ra_\r\\_b"
 }
 test "full_name of a chat" {
-    let chat = { first: Option<str>, last: Option<str>, title: Option<str> => Chat { id: 42, r#type: "x", first_name: first.clone(), last_name: last.clone(), title: title.clone() }.full_name() }
-    assert chat(.Some("First"), .None, .None) == "First" && chat(.Some("First"), .Some("Last"), .None) == "First Last" && chat(.None, .None, .Some("Title")) == "Title"
+    assert Chat { id: 42, r#type: "private", first_name: .Some("First") }.full_name() == "First"
+    assert Chat { id: 42, r#type: "private", first_name: .Some("First"), last_name: .Some("Last") }.full_name() == "First Last"
+    for kind in ["group", "supergroup", "channel"] { assert Chat { id: 42, r#type: kind.clone(), title: .Some("Title") }.full_name() == "Title" }
 }
 test "names and mentions of a user" {
     for c in [("User", "", "bebra"), ("", "", "telegram"), (" ", "", "queue🤬"), ("User", "Name", "Alex"), ("User", " ", "aslo "), (" ", " ", "telebot")] {
@@ -313,8 +320,8 @@ test "names and mentions of a user" {
         let full = if c.1.len() > 0 { "${c.0} ${c.1}" } else { c.0.clone() }
         assert u.full_name() == full && u.url() == "tg://user?id=42"
         assert Contact { phone_number: "911", first_name: c.0.clone(), last_name: last.clone() }.full_name() == full
-        assert u.mention_markdown() == "[$full](tg://user?id=42)" && u.mention_markdown(.Some(c.2)) == "[${c.2}](tg://user?id=42)"
-        assert u.mention_html() == "<a href=\"tg://user?id=42\">$full</a>" && u.mention_html(.Some(c.2)) == "<a href=\"tg://user?id=42\">${c.2}</a>"
+        assert u.mention_markdown() == "[$full](tg://user?id=42)" && u.mention_markdown(.Some(c.2.clone())) == "[${c.2}](tg://user?id=42)"
+        assert u.mention_html() == "<a href=\"tg://user?id=42\">$full</a>" && u.mention_html(.Some(c.2.clone())) == "<a href=\"tg://user?id=42\">${c.2}</a>"
     }
 }
 test "names and mentions of the bot" {

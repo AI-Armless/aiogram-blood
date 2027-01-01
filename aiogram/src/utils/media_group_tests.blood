@@ -1,0 +1,31 @@
+// Ported from tests/test_utils/test_media_group.py.
+namespace aiogram.utils.media_group
+
+priv fn caption_of(m: aiogram.types.MediaUnion) -> Option<str> { match m { .Photo(p) => p.caption.clone(), .Video(v) => v.caption.clone(), .Audio(a) => a.caption.clone(), .Document(d) => d.caption.clone(), .LivePhoto(l) => l.caption.clone() } }
+
+test "an album holds ten media" {
+    let b = MediaGroupBuilder {}
+    for _i in 0..10 { b.add_photo(media: .Str("test"))? }
+    let r = try b.add_photo(media: .Str("test"))
+    assert r is .Err(e) && e.to_text() == "Media group can't contain more than 10 elements" && b.media().len() == 10
+    assert (try MediaGroupBuilder.new(b.build())) is .Ok(_)
+}
+test "each kind has its own method" {
+    let b = MediaGroupBuilder {}
+    b.add_audio(media: .Str("test"))?
+    b.add_photo(media: .Str("test"))?
+    b.add_video(media: .Str("test"))?
+    b.add_document(media: .Str("test"))?
+    b.add(.Photo(aiogram.types.InputMediaPhoto { media: .Str("test") }))?
+    assert b.media()[0] is .Audio(_) && b.media()[1] is .Photo(_) && b.media()[2] is .Video(_) && b.media()[3] is .Document(_) && b.media()[4] is .Photo(_)
+    assert b.build() == b.media().to_vec() && MediaGroupBuilder {}.build().is_empty()
+}
+test "the caption of the album goes to the first item" {
+    let bold = aiogram.types.MessageEntity { r#type: "bold", offset: 0, length: 8 }
+    let b = MediaGroupBuilder { caption: .Some("override caption"), caption_entities: .Some([bold.clone()]) }
+    for _i in 0..3 { b.add_photo(media: .Str("test"), caption: .Some("test"))? }
+    let media = b.build()
+    assert media.len() == 3 && caption_of(media[0]) == .Some("override caption") && caption_of(media[1]) == .Some("test") && caption_of(media[2]) == .Some("test")
+    assert media[0] is .Photo(p) && p.parse_mode is .None && p.caption_entities == .Some([bold.clone()])
+    assert media[1] is .Photo(p) && p.parse_mode is .Default && p.caption_entities is .None
+}

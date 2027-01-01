@@ -1,0 +1,109 @@
+// Ported from tests/test_utils/test_keyboard.py. What Python checks about types of buttons, rows and
+// builders is checked by the compiler here.
+namespace aiogram.utils.keyboard
+
+priv fn reply(names: [str]) -> Vec<aiogram.types.KeyboardButton> { [ aiogram.types.KeyboardButton { text: n.clone() } for n in names ] }
+priv fn inline(names: [str]) -> Vec<aiogram.types.InlineKeyboardButton> { [ aiogram.types.InlineKeyboardButton { text: n.clone() } for n in names ] }
+priv fn many(count: u64) -> Vec<aiogram.types.KeyboardButton> { [ aiogram.types.KeyboardButton { text: "test-$i" } for i in 0..count ] }
+priv fn shape(b: ReplyKeyboardBuilder) -> Vec<u64> { [ row.len() for row in b.export() ] }
+priv fn text_of<T>(r: Result<T, aiogram.Error>) -> str { match r { .Ok(_) => "no error", .Err(e) => e.to_text() } }
+
+test "rows are limited" {
+    for count in 0u64..=10 { assert ReplyKeyboardBuilder.with_rows([many(count)])?.buttons().len() == count }
+    assert text_of(try ReplyKeyboardBuilder.with_rows([many(15)])).ends_with("is too long (max width: 10)")
+    assert text_of(try InlineKeyboardBuilder.with_rows([inline(["1", "2", "3", "4", "5", "6", "7", "8", "9"])])).ends_with("is too long (max width: 8)")
+    let rows: Vec<Vec<aiogram.types.KeyboardButton>> = []
+    for _i in 0..31 { rows.push(many(10)) }
+    assert text_of(try ReplyKeyboardBuilder.with_rows(move rows)) == "Too much buttons detected Max allowed count - 300"
+}
+test "sizes are limited" {
+    let b = ReplyKeyboardBuilder.new()
+    assert text_of(try b.row([], .Some(0))) == "Row size 0 is not allowed, range: [1, 10]" && text_of(try b.row([], .Some(15))) == "Row size 15 is not allowed, range: [1, 10]"
+    for size in 1i64..=9 { b.row([], .Some(size))? }
+    assert text_of(try b.adjust([-1])) == "Row size -1 is not allowed, range: [1, 10]"
+}
+test "a size is checked when it is reached, and a failure changes nothing" {
+    let b = ReplyKeyboardBuilder.with_rows([many(3)])?
+    b.adjust([3, 99])?
+    assert shape(b) == [3]
+    assert text_of(try b.adjust([2, 99])) == "Row size 99 is not allowed, range: [1, 10]" && shape(b) == [3]
+}
+test "export and duplicate give copies" {
+    let b = ReplyKeyboardBuilder.with_rows([reply(["test"])])?
+    let rows = b.export()
+    rows.clear()
+    assert b.export().len() == 1
+    let c = b.duplicate()?
+    b.add(reply(["test2"]))
+    c.row(reply(["test2"]))?
+    assert shape(b) == [2] && shape(c) == [1, 1]
+}
+test "add fills the last row" {
+    for c in [(0u64, 0u64, 0u64), (3, 1, 3), (8, 1, 8), (12, 2, 2), (16, 2, 6), (22, 3, 2)] {
+        let b = ReplyKeyboardBuilder.new()
+        for one in many(c.0) { b.add([one.clone()]) }
+        let rows = b.export()
+        assert b.buttons().len() == c.0 && rows.len() == c.1
+        if c.2 > 0 { assert rows[rows.len() - 1].len() == c.2 }
+        let at_once = ReplyKeyboardBuilder.new()
+        at_once.add(many(c.0))
+        assert at_once.export() == rows
+    }
+}
+test "a builder without limits puts each add on its own row" {
+    let b: KeyboardBuilder<aiogram.types.KeyboardButton> = KeyboardBuilder {}
+    for one in many(42) { b.add([one.clone()]) }
+    assert b.buttons().len() == 42 && b.rows().len() == 42
+}
+test "row splits its buttons" {
+    let b = ReplyKeyboardBuilder.with_rows([reply(["test"])])?
+    b.row(many(10), .Some(3))?
+    assert shape(b) == [1, 3, 3, 3, 1]
+}
+test "adjust" {
+    let cases: Vec<(u64, bool, Vec<i64>, Vec<u64>)> = [
+        (0, false, [], []), (0, false, [2], []), (1, false, [2], [1]), (3, false, [2], [2, 1]), (10, false, [3, 2, 1], [3, 2, 1, 1, 1, 1, 1]),
+        (12, false, [], [10, 2]), (12, true, [3, 2, 1], [3, 2, 1, 3, 2, 1]),
+    ]
+    for c in cases {
+        let b = ReplyKeyboardBuilder.new()
+        b.row(many(c.0))?
+        b.adjust(c.2, c.1)?
+        assert shape(b) == c.3
+    }
+}
+test "button takes the fields of the button" {
+    let r = ReplyKeyboardBuilder.new()
+    r.button(text: "test", icon_custom_emoji_id: .Some("emoji-id"), style: .Some("success"))
+    assert r.as_markup().keyboard == [[aiogram.types.KeyboardButton { text: "test", icon_custom_emoji_id: .Some("emoji-id"), style: .Some("success") }]]
+    let i = InlineKeyboardBuilder.new()
+    i.button(text: "test", icon_custom_emoji_id: .Some("emoji-id"), style: .Some("primary"), callback_data: .Some("callback"))
+    assert i.as_markup().inline_keyboard == [[aiogram.types.InlineKeyboardButton { text: "test", icon_custom_emoji_id: .Some("emoji-id"), style: .Some("primary"), callback_data: .Some("callback") }]]
+}
+test "options of the markup" {
+    assert ReplyKeyboardBuilder.new().as_markup(
+        is_persistent: .Some(true), resize_keyboard: .Some(true), one_time_keyboard: .Some(true), input_field_placeholder: .Some("placeholder"), selective: .Some(true), force_reply: .Some(true),
+    ) == aiogram.types.ReplyKeyboardMarkup {
+        keyboard: [], is_persistent: .Some(true), resize_keyboard: .Some(true), one_time_keyboard: .Some(true), input_field_placeholder: .Some("placeholder"), selective: .Some(true), force_reply: .Some(true),
+    }
+    assert InlineKeyboardBuilder.new().as_markup(force_reply: .Some(true)) == aiogram.types.InlineKeyboardMarkup { inline_keyboard: [], force_reply: .Some(true) }
+}
+test "from_markup keeps buttons and options" {
+    let i = aiogram.types.InlineKeyboardMarkup { inline_keyboard: [inline(["test-1", "test-2"]), inline(["test-3"])], force_reply: .Some(true) }
+    let b = InlineKeyboardBuilder.from_markup(i)?
+    assert b.export().len() == 2 && b.buttons().len() == 3
+    assert b.as_markup() == i && b.duplicate()?.as_markup() == i && b.as_markup(force_reply: .Some(false)).force_reply == .Some(false)
+    let r = aiogram.types.ReplyKeyboardMarkup {
+        keyboard: [reply(["a"])], is_persistent: .Some(true), resize_keyboard: .Some(true), one_time_keyboard: .Some(true), input_field_placeholder: .Some("placeholder"), selective: .Some(true), force_reply: .Some(true),
+    }
+    let c = ReplyKeyboardBuilder.from_markup(r)?
+    assert c.as_markup() == r && c.duplicate()?.as_markup() == r
+    let other = c.as_markup(resize_keyboard: .Some(false), input_field_placeholder: .Some("other"))
+    assert other.resize_keyboard == .Some(false) && other.input_field_placeholder == .Some("other") && other.one_time_keyboard == .Some(true)
+}
+test "attach adds the rows below" {
+    let b = ReplyKeyboardBuilder.with_rows([reply(["test1", "test2", "test3"])])?
+    b.adjust([2])?
+    b.attach(ReplyKeyboardBuilder.with_rows([reply(["test2"])])?)
+    assert shape(b) == [2, 1, 1]
+}

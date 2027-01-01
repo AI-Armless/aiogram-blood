@@ -1,0 +1,175 @@
+// Ported from tests/test_utils/test_formatting.py.
+namespace aiogram.utils.formatting
+
+priv fn person() -> aiogram.types.User { aiogram.types.User { id: 42, is_bot: false, first_name: "Test" } }
+priv fn entity(kind: str, offset: i64, length: i64) -> aiogram.types.MessageEntity { aiogram.types.MessageEntity { r#type: kind.clone(), offset, length } }
+priv fn text_of(r: Result<Text, aiogram.Error>) -> str { match r { .Ok(_) => "no error", .Err(e) => e.to_text() } }
+
+/// The element has one entity of its type and this HTML.
+priv fn check_node(t: Text, html: str) fails { aiogram.Error } {
+    let (_, entities) = t.render()
+    if t.kind().len() > 0 { assert entities.len() == 1 && entities[0].r#type == t.kind() }
+    assert t.as_html()? == html
+}
+test "every element renders as its entity" {
+    check_node(text("test"), "test")?
+    check_node(hash_tag("#test"), "#test")?
+    check_node(cash_tag("$$TEST"), "$$TEST")?
+    check_node(bot_command("/test"), "/test")?
+    check_node(url("https://example.com"), "https://example.com")?
+    check_node(email("test@example.com"), "test@example.com")?
+    check_node(phone_number("test"), "test")?
+    check_node(bank_card_number("test"), "test")?
+    check_node(ton_address("test"), "test")?
+    check_node(bold("test"), "<b>test</b>")?
+    check_node(italic("test"), "<i>test</i>")?
+    check_node(underline("test"), "<u>test</u>")?
+    check_node(strikethrough("test"), "<s>test</s>")?
+    check_node(spoiler("test"), "<tg-spoiler>test</tg-spoiler>")?
+    check_node(code("test"), "<code>test</code>")?
+    check_node(pre("test", .Some("python")), r#"<pre><code class="language-python">test</code></pre>"#)?
+    check_node(text_link("test", "https://example.com"), r#"<a href="https://example.com">test</a>"#)?
+    check_node(text_mention("test", person()), r#"<a href="tg://user?id=42">test</a>"#)?
+    check_node(custom_emoji("test", "42"), r#"<tg-emoji emoji-id="42">test</tg-emoji>"#)?
+    check_node(block_quote("test"), "<blockquote>test</blockquote>")?
+    check_node(expandable_block_quote("test"), "<blockquote expandable>test</blockquote>")?
+    check_node(date_time("test", 42, .Some("yMd")), r#"<tg-time unix="42" format="yMd">test</tg-time>"#)?
+    check_node(date_time("test", 42), r#"<tg-time unix="42">test</tg-time>"#)?
+}
+test "strings, numbers, elements and tuples of them are content" {
+    let t = text(("a", 5i64, 7u64, bold(("b", italic("c"))), [Node.Str("d")].to_vec(), ()))
+    let (s, entities) = t.render()
+    assert s == "a57bcd" && entities == [entity("bold", 3, 2), entity("italic", 4, 1)]
+}
+test "nested elements render sorted by offset" {
+    let node = text((
+        text(("Hello, ", bold("World"), "!")), "\n",
+        text((bold(("This ", underline("is"), " test", italic("!"))))), "\n",
+        hash_tag("#test"),
+    ))
+    let (s, entities) = node.render()
+    assert s == "Hello, World!\nThis is test!\n#test"
+    assert entities == [entity("bold", 7, 5), entity("bold", 14, 13), entity("underline", 19, 2), entity("italic", 26, 1), entity("hashtag", 28, 5)]
+}
+test "offsets count UTF-16 code units of the text before" {
+    let (_, entities) = text(("😀", bold("я😀"))).render()
+    assert entities == [entity("bold", 2, 3)] && text("😀я").len() == 3
+}
+
+test "arguments for the calls" {
+    let node = text(("Hello, ", bold("World"), "!"))
+    let want = [entity("bold", 7, 5)]
+    let a = node.as_kwargs()
+    assert a.text == "Hello, World!" && a.entities == want && a.parse_mode is .None
+    assert node.as_kwargs(false).parse_mode is .Default
+    let b = node.as_caption_kwargs()
+    assert b.caption == .Some("Hello, World!") && b.caption_entities == .Some(want.to_vec()) && b.parse_mode is .None
+    let c = node.as_poll_question_kwargs()
+    assert c.question == "Hello, World!" && c.question_entities == .Some(want.to_vec()) && c.question_parse_mode is .None
+    let d = node.as_poll_explanation_kwargs()
+    assert d.explanation == .Some("Hello, World!") && d.explanation_entities == .Some(want.to_vec()) && d.explanation_parse_mode is .None
+    let e = node.as_gift_text_kwargs()
+    assert e.text == .Some("Hello, World!") && e.text_entities == .Some(want.to_vec()) && e.text_parse_mode is .None
+}
+test "the bot's parse mode doesn't touch formatted text" {
+    provide { std.sys.Clock.Fixed } {
+        let bot = aiogram.Bot.new("42:TEST", aiogram.BotOptions { default: aiogram.client.DefaultBotProperties { parse_mode: .Some("HTML") } })?
+        let k = bold("<x>").as_kwargs()
+        let r = bot.build_request(aiogram.methods.SendMessage { chat_id: .Some(.Id(1)), text: move k.text, entities: .Some(move k.entities), parse_mode: move k.parse_mode })?
+        assert std.text.join([ "${f.0}=${aiogram.client.form_value(f.1)}" for f in r.fields ], "|") == r#"chat_id=1|text=<x>|entities=[{"type":"bold","offset":0,"length":3}]"#
+    }
+}
+test "markup" {
+    let node = text(("Hello, ", bold("World"), "!"))
+    assert node.as_html()? == "Hello, <b>World</b>!" && node.as_markdown()? == "Hello, *World*\\!"
+    assert text(custom_emoji("👍", "5368324170671202286")).as_markdown()? == "![👍](tg://emoji?id=5368324170671202286)"
+    assert text((block_quote(("quoted ", italic("word"), "\n")), "after")).as_markdown()? == ">quoted _\rword_\r\nafter"
+    assert text((expandable_block_quote("a\n\n"), "after")).as_markdown()? == ">a\n>||\nafter"
+    assert date_time("test", 42, .Some("yMd")).as_markdown()? == "![test](tg://time?unix=42&format=yMd)"
+}
+
+test "replace keeps the type and the parameters" {
+    let node = text("test0").with_param("param0", .Str("test1"))
+    let other = node.replace(("test1", "test2"))?.with_param("param1", .Str("test1"))
+    assert node.body() == [Node.Str("test0")] && other.body() == [Node.Str("test1"), Node.Str("test2")]
+    assert node.param("param1") is .None && other.param("param1") is .Some(.Str(s)) && s == "test1" && other.param("param0") is .Some(_)
+}
+test "add joins elements of one type" {
+    let node = text("Hello").add(text(", "))?.add(bold("World"))?.add("!")?
+    assert node.body().len() == 3 && node.render().0 == "Hello, World!"
+    assert bold("a").add(bold("b"))? == bold(("a", "b")) && text("a").add("b")? == text(("a", "b")) && bold("a").add("b")? == text((bold("a"), "b"))
+    assert text_link("a", "x").add(text_link("b", "x"))? == text_link(("a", "b"), "x") && text_link("a", "x").add(text_link("b", "y"))?.kind() == ""
+    assert text_of(try hash_tag("a").add(hash_tag("b"))) == "Hashtag can contain only one element"
+}
+test "slice keeps the entities inside" {
+    let node = text(("Hello, ", bold("World"), "!"))
+    assert node.slice()? == node && node.slice(.Some(2), .Some(2))?.body().is_empty()
+    let (s, entities) = node.slice(.Some(2), .Some(10))?.render()
+    assert s == "llo, Wor" && entities == [entity("bold", 5, 3)]
+    let (inside, one) = node.slice(.Some(8), .Some(10))?.render()
+    assert inside == "or" && one == [entity("bold", 0, 2)]
+    let (tail, none) = node.slice(.Some(12), .Some(13))?.render()
+    assert tail == "!" && none.is_empty()
+}
+test "slice of a tag adds the sign again, and a cut without the tag fails" {
+    assert text(("a", hash_tag("#bcd"))).slice(.Some(2), .Some(4))?.render().0 == "#bc"
+    assert text_of(try text(("a", hash_tag("#b"))).slice(.Some(0), .Some(1))) == "Hashtag can contain only one element"
+}
+test "slice counts characters inside strings and code units elsewhere" {
+    // Python's len(str) doesn't know surrogates, so the cut is off by one after an emoji.
+    assert text("😀ab").slice(.Some(1), .Some(2))?.render().0 == "a"
+}
+
+test "from_entities gives the tree back" {
+    let entities = [entity("bold", 6, 29), entity("underline", 12, 5), entity("italic", 24, 5)]
+    let node = strikethrough(Text.from_entities("test1 test2 test3 test4 test5 test6 test7", entities)?.into_body())
+    assert node.body().len() == 3
+    assert node.as_html()? == "<s>test1 <b>test2 <u>test3</u> test4 <i>test5</i> test6</b> test7</s>"
+}
+test "from_entities knows every type and its parameters" {
+    for kind in ["bank_card_number", "ton_address"] {
+        let (s, entities) = Text.from_entities("test", [entity(kind, 0, 4)])?.render()
+        assert s == "test" && entities == [entity(kind, 0, 4)]
+    }
+    let moment = aiogram.types.MessageEntity { r#type: "date_time", offset: 0, length: 4, unix_time: .Some(42), date_time_format: .Some("yMd") }
+    let t = Text.from_entities("test", [moment.clone()])?
+    assert t.body()[0] is .Text(d) && d.kind() == "date_time" && d.param("unix_time") is .Some(.Int(n)) && n == 42 && d.param("date_time_format") is .Some(.Str(f)) && f == "yMd"
+    assert t.render().1 == [moment.clone()]
+    // An unknown type is plain text with parameters.
+    assert Text.from_entities("test", [entity("new", 0, 4)])?.render().1.is_empty()
+    assert text_of(try Text.from_entities("#ab", [entity("hashtag", 0, 3), entity("bold", 1, 1)])) == "Hashtag can contain only one element"
+}
+test "as_pretty_string is Python code" {
+    let emoji = aiogram.types.MessageEntity { r#type: "custom_emoji", offset: 0, length: 1, custom_emoji_id: .Some("42") }
+    let node = strikethrough(Text.from_entities("X", [move emoji])?.into_body())
+    assert node.as_pretty_string(true) == "Strikethrough(\n    CustomEmoji(\n        'X',\n        custom_emoji_id='42'\n    )\n)"
+    assert text(("it's", expandable_block_quote("\n"), bot_command(()))).as_pretty_string() == "Text(\"it's\", ExpandableBlockQuote('\\n'), BotCommand())"
+}
+
+test "tags get their sign" {
+    assert hash_tag("test").body() == [Node.Str("#test")] && hash_tag("#test").body() == [Node.Str("#test")]
+    assert cash_tag("USD").body() == [Node.Str("$$USD")] && cash_tag("$$USD").body() == [Node.Str("$$USD")]
+    assert text_of(try hash_tag("test").replace(("test", "test"))) == "Hashtag can contain only one element"
+    assert text_of(try hash_tag("test").replace(text("test"))) == "Hashtag can contain only string"
+    assert text_of(try cash_tag("test").replace(("test", "test"))) == "Cashtag can contain only one element"
+    assert text_of(try cash_tag("test").replace(text("test"))) == "Cashtag can contain only string"
+}
+test "lines and lists" {
+    assert as_line(("test", "test", "test"))?.body().len() == 4
+    assert as_line(("test", "test", "test"), sep: " ")?.body().len() == 6
+    assert as_line("test", sep: " ")?.body().len() == 2
+    assert as_list(("test", "test", "test"))?.body().len() == 5
+    assert as_marked_list(("test 1", "test 2", "test 3"))?.as_html()? == "- test 1\n- test 2\n- test 3"
+    assert as_numbered_list(("test 1", "test 2", "test 3"), start: 5)?.as_html()? == "5. test 1\n6. test 2\n7. test 3"
+    assert as_numbered_list(("a", "b"), fmt: "{:02d}) ")?.render().0 == "01) a\n02) b"
+}
+test "sections and pairs" {
+    assert as_section("title", ("test 1", "test 2", "test 3")).as_html()? == "title\ntest 1test 2test 3"
+    assert as_marked_section("Section", ("test 1", "test 2", "test 3"))?.as_html()? == "Section\n- test 1\n- test 2\n- test 3"
+    assert as_numbered_section("Section", ("test 1", "test 2", "test 3"), start: 5)?.as_html()? == "Section\n5. test 1\n6. test 2\n7. test 3"
+    assert as_key_value("key", "test 1").as_html()? == "<b>key:</b> test 1"
+}
+test "lists need an item" {
+    assert text_of(try as_list(())) == "tuple index out of range" && text_of(try as_marked_list(())) == "tuple index out of range"
+    assert text_of(try as_line((), sep: " ")) == "tuple index out of range" && as_line(())?.render().0 == "\n"
+}
