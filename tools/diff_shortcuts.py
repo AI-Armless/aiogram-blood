@@ -46,7 +46,8 @@ async def main():
         try: return num(json.loads(s))
         except Exception: return s
     bad = collections.defaultdict(list); refused = 0
-    if os.environ.get("BREAK"): out[5] += "x"  # proves that a difference is noticed
+    if os.environ.get("BREAK"):  # proves that a difference is noticed
+        i = next(i for i, g in enumerate(out) if g.startswith("[")); n, fs = json.loads(out[i]); fs[0][1] += "x"; out[i] = json.dumps([n, fs])
     for j, w, g in zip(jobs, want, out):
         if isinstance(w, str): ok = g == w; refused += ok
         elif g.startswith("!"): ok = False
