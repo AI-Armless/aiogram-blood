@@ -270,6 +270,7 @@ test "without a timeout shutdown doesn't wait, and the rest is cancelled after i
             test: cancelled 1
             test: stop_polling returned
             """
+        assert r.ms < 1200
     }
 }
 

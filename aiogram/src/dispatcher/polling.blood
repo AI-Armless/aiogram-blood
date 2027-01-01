@@ -296,7 +296,7 @@ priv fn Dispatcher.handle_jobs(dp: Dispatcher, bots: [Bot], options: PollingOpti
             }
         }
         match options.tasks_shutdown_timeout {
-            .Some(limit) => wait_for_handlers(run, limit),
+            .Some(limit) => wait_for_handlers(run.active, limit),
             .None => { let _ = run.closing.wait_cancel(.None) },
         }
         std.tasks.scope_token().cancel()
@@ -338,8 +338,8 @@ priv fn Dispatcher.process(dp: Dispatcher, bot: Bot, text: str, data: Map<str, s
 }
 
 /// Gives the updates that are still being handled up to `limit` (`_wait_for_handle_update_tasks`).
-priv fn wait_for_handlers(run: Run, limit: std.time.Duration) needs { std.sys.Clock, std.Log, std.tasks.Tasks } {
-    let count = run.active.load(.Acquire)
+priv fn wait_for_handlers(active: std.sync.Atomic<u64>, limit: std.time.Duration) needs { std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let count = active.load(.Acquire)
     if count == 0 { return }
     let seconds = ""
     std.text.push_f64_trimmed(mut seconds, limit.to_seconds_f64(), 9)
@@ -347,13 +347,13 @@ priv fn wait_for_handlers(run: Run, limit: std.time.Duration) needs { std.sys.Cl
     let step: i64 = 10_000_000
     let timer = std.time.Timer.start()
     let slept: i64 = 0
-    while run.active.load(.Acquire) > 0 {
+    while active.load(.Acquire) > 0 {
         let passed = std.num.max(timer.elapsed_ns().to_i64(), slept)
         if passed >= limit.ns { break }
         std.tasks.sleep(std.time.nanos(std.num.min(step, limit.ns - passed).to_u64())) catch { std.tasks.Cancelled {} => { return } }
         slept += step
     }
-    let left = run.active.load(.Acquire)
+    let left = active.load(.Acquire)
     if left > 0 {
         std.Log.log(.Warn, loggers.DISPATCHER, "$left update(s) were not handled within $seconds seconds, cancelling them")
     }

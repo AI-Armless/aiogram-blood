@@ -1,0 +1,195 @@
+/// The webhook part of tests/test_dispatcher/test_dispatcher.py, in virtual time.
+namespace aiogram.webhook_feed_tests
+
+/// Handlers chosen by the text: `slow` takes ten seconds and answers, and so on.
+layer App.Slow: aiogram.App needs { std.Log, std.tasks.Tasks, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) {
+        dp.message.register("message")
+        dp.error.register("error")
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        if name == "error" {
+            if ctx.update.message is .Some(_) { return .Unhandled }
+            say("error handler")
+            pause(10)
+            say("error handler ends")
+            return .Done
+        }
+        let text = ctx.message()?.text.clone() ?? ""
+        say("start $text")
+        if text.contains("slow") { if !pause(10) { say("cancelled at ${now()}"); return .Done } }
+        say("end $text")
+        if text.contains("boom") { fail .Misuse { message: "Kaboom" } }
+        if text.contains("answer") { return ctx.reply_with(aiogram.methods.SendMessage { chat_id: .Some(.Id(42)), text: "PASS" })? }
+        if text == "skip" { .Cancel } else { .Done }
+    }
+}
+/// Answers every request and logs it.
+layer Session.Said: aiogram.client.Session needs { std.Log } {
+    fn send(_bot: aiogram.Bot, request: aiogram.client.Request, _timeout: std.time.Duration) -> aiogram.client.RawResponse {
+        say("call ${request.method}")
+        aiogram.client.RawResponse { status: 200, body: r#"{"ok":true,"result":true}"# }
+    }
+    fn stream(_url: str, _headers: [(str, str)], _timeout: std.time.Duration, _chunk_size: u64, _on_chunk: ([u8]) -> bool) {}
+}
+layer Storage.Nothing: aiogram.fsm.Storage {
+    fn set_state(_key: aiogram.fsm.StorageKey, _state: Option<str>) {}
+    fn get_state(_key: aiogram.fsm.StorageKey) -> Option<str> { .None }
+    fn set_data(_key: aiogram.fsm.StorageKey, _data: Map<str, std.json.Value>) {}
+    fn get_data(_key: aiogram.fsm.StorageKey) -> Map<str, std.json.Value> { Map.new() }
+    fn update_data(_key: aiogram.fsm.StorageKey, _data: Map<str, std.json.Value>) -> Map<str, std.json.Value> { Map.new() }
+}
+priv layer World = { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Sim, aiogram.fsm.EventIsolation.Disabled, Storage.Nothing, Session.Said, App.Slow }
+
+priv fn say(line: str) needs { std.Log } { std.Log.log(.Info, "test", line) }
+/// `false` when cancelled.
+priv fn pause(seconds: i64) -> bool needs { std.tasks.Tasks } { (try std.tasks.sleep(std.time.seconds(seconds))).is_ok() }
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+priv fn text_update(text: str) -> str {
+    "{\"update_id\":1,\"message\":{\"message_id\":1,\"date\":1,\"chat\":{\"id\":42,\"type\":\"private\"},\"text\":\"$text\"}}"
+}
+priv fn log() -> str needs { std.sim.Log } {
+    let all: Vec<str> = []
+    for r in std.sim.Log.records() { if !r.msg.starts_with("Update id") { all.push(r.msg.split("\n")[0].clone()) } }
+    std.text.join(all, "\n")
+}
+
+/// What a request got.
+priv fn shown(r: Result<Option<aiogram.client.Request>, aiogram.Error>) -> str {
+    match r { .Ok(.Some(request)) => request.method.clone(), .Ok(.None) => "nothing", .Err(e) => "failed: ${e.to_text()}" }
+}
+priv fn bot() -> aiogram.Bot fails { aiogram.Error } { aiogram.Bot.new("42:TEST")? }
+
+test "a quick answer is the response" {
+    provide { World } {
+        let b = bot()?
+        let got = aiogram.Dispatcher.new().with_webhook_queue() { q => [shown(try q.feed(b, text_update("answer"))), shown(try q.feed(b, text_update("hi")))] }
+        assert got == ["sendMessage", "nothing"] && now() == 0
+        assert log() == "start answer\nend answer\nstart hi\nend hi"
+    }
+}
+
+test "a slow one is requested later" {
+    provide { World } {
+        let b = bot()?
+        let got = aiogram.Dispatcher.new().with_webhook_queue() { q =>
+            let first = shown(try q.feed(b, text_update("slow answer"), Map.new(), std.time.seconds(4)))
+            let at = now()
+            let second = shown(try q.feed(b, text_update("slow answer"), Map.new(), std.time.seconds(4)))
+            let _ = pause(20)
+            "$first at $at, $second"
+        }
+        assert got == "nothing at 4000, nothing"
+        assert log() == """
+            start slow answer
+            start slow answer
+            end slow answer
+            Detected slow response into webhook.
+            call sendMessage
+            end slow answer
+            call sendMessage
+            """
+    }
+}
+
+test "the deadline is 55 seconds unless told otherwise" {
+    assert aiogram.WEBHOOK_TIMEOUT.ns == 55_000_000_000
+    provide { World } {
+        // Ten seconds are quick enough.
+        let b = bot()?
+        let got = aiogram.Dispatcher.new().with_webhook_queue() { q => shown(try q.feed(b, text_update("slow answer"))) }
+        assert got == "sendMessage" && now() == 10_000 && !log().contains("Detected")
+    }
+}
+
+test "a failure comes back while the request waits, and is logged in any case" {
+    provide { World } {
+        let b = bot()?
+        let got = aiogram.Dispatcher.new().with_webhook_queue() { q =>
+            let all = [shown(try q.feed(b, text_update("boom"))), shown(try q.feed(b, text_update("skip"))), shown(try q.feed(b, text_update("slow boom"), Map.new(), std.time.seconds(1)))]
+            let _ = pause(20)
+            move all
+        }
+        assert got == ["failed: Kaboom", "failed: CancelHandler", "nothing"]
+        let causes: u64 = 0
+        for line in log().split("\n") { if line.starts_with("Cause exception while process update id=1 by bot id=42") { causes += 1 } }
+        assert causes == 3
+    }
+}
+
+test "an update that can't be read gets an empty answer in time" {
+    provide { World } {
+        let b = bot()?
+        let got = aiogram.Dispatcher.new().with_webhook_queue() { q =>
+            let answer = shown(try q.feed(b, r#"{"update_id":42,"message":[]}"#, Map.new(), std.time.seconds(1)))
+            let at = now()
+            let _ = pause(20)
+            "$answer at $at"
+        }
+        assert got == "nothing at 1000"
+        assert log().contains("error handler\n") && log().contains("error handler ends")
+    }
+}
+
+test "in the background nothing waits, and answers are requested" {
+    provide { World } {
+        let b = bot()?
+        let at = aiogram.Dispatcher.new().with_webhook_queue() { q =>
+            let _ = try q.feed_in_background(b, text_update("slow answer"))
+            let _ = try q.feed_in_background(b, text_update("answer"))
+            let fed_at = now()
+            let _ = pause(11)
+            fed_at
+        }
+        assert at == 0
+        assert log() == "start slow answer\nstart answer\nend answer\ncall sendMessage\nend slow answer\ncall sendMessage"
+    }
+}
+
+test "at the end handlers are waited for" {
+    provide { World } {
+        let b = bot()?
+        aiogram.Dispatcher.new().with_webhook_queue(.Some(std.time.seconds(30))) { q => {
+            let _ = try q.feed_in_background(b, text_update("slow answer"))
+            let _ = pause(1)
+        } }
+        assert log() == "start slow answer\nWaiting up to 30 seconds for 1 update(s) to be handled\nend slow answer\ncall sendMessage"
+        assert now() >= 10_000 && now() < 10_100
+    }
+}
+
+test "or cancelled, and a closed queue takes nothing" {
+    provide { World } {
+        let b = bot()?
+        let got = aiogram.Dispatcher.new().with_webhook_queue() { q =>
+            let _ = try q.feed_in_background(b, text_update("slow"))
+            let _ = pause(1)
+            q.close()
+            "${shown(try q.feed(b, text_update("late")))}, ${(try q.feed_in_background(b, text_update("late"))).is_err()}"
+        }
+        assert got == "failed: The webhook is shutting down, true"
+        assert log() == "start slow\ncancelled at 1000" && now() == 1000
+    }
+}
+
+test "on threads: answers find their requests" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Sim, aiogram.fsm.EventIsolation.Disabled, Storage.Nothing, Session.Said, App.Slow } {
+        let b = bot()?
+        let got = aiogram.Dispatcher.new().with_webhook_queue() { q =>
+            std.tasks.for_n_bounded(200, 16) { i =>
+                // A third of them stops waiting right when the answer comes.
+                let wait = if i % 3 == 0 { std.time.nanos(i * 1000) } else { std.time.seconds(20) }
+                shown(try q.feed(b, text_update(if i % 2 == 0 { "answer" } else { "hi" }), Map.new(), wait))
+            }
+        }
+        let answers: u64 = 0
+        for i in 0..200u64 {
+            if i % 3 != 0 { assert got[i] == (if i % 2 == 0 { "sendMessage" } else { "nothing" }) }
+            if got[i] == "sendMessage" { answers += 1 }
+        }
+        let called: u64 = 0
+        for line in log().split("\n") { if line == "call sendMessage" { called += 1 } }
+        // Every answer went one way: with the response or as a request of its own.
+        assert answers + called == 100
+    }
+}

@@ -1,0 +1,182 @@
+/// Updates that come with web requests (`Dispatcher.feed_webhook_update`).
+///
+/// Telegram waits a minute for the response to an update, and sends the update again when it gets
+/// none. So a request waits for its handler 55 seconds; after that it gets an empty response, the
+/// handler goes on in the background, and what it returns is requested as usual.
+///
+/// In Python "the background" is the event loop. Here it is whoever runs
+/// [[Dispatcher.handle_webhook_queue]]: the updates are handled there, and requests only wait.
+/// [[Dispatcher.with_webhook_queue]] sets both up; [[aiogram.webhook.serve]] is a whole server.
+namespace aiogram
+
+/// How long a request waits for the answer of its handler.
+pub const WEBHOOK_TIMEOUT: std.time.Duration = std.time.Duration { ns: 55_000_000_000 }
+
+/// What a waiting request gets: the request its handler returned, if any, or the failure.
+priv enum WebhookAnswer { Ready(Option<client.Request>), Broken(Error) }
+
+priv struct WebhookJob {
+    bot: Bot,
+    text: str,
+    data: Map<str, std.json.Value>,
+    /// Where the request waits, unless it doesn't.
+    reply: Option<std.sync.Sink<WebhookAnswer>>,
+}
+
+/// Updates between their requests and their handlers.
+pub struct WebhookQueue {
+    priv jobs: std.sync.Channel<WebhookJob>,
+    /// A ticket for each job: a task can't be given the job itself, so it takes one.
+    priv tickets: std.sync.Channel<u64>,
+    priv active: std.sync.Atomic<u64>,
+    priv warned_slow: std.sync.Atomic<bool>,
+    priv closing: std.sync.WaitFlag,
+}
+
+pub fn WebhookQueue.new() -> WebhookQueue {
+    WebhookQueue {
+        jobs: std.sync.Channel.new(0), tickets: std.sync.Channel.new(0), active: std.sync.Atomic.new(0), warned_slow: std.sync.Atomic.new(false),
+        closing: std.sync.WaitFlag.new(),
+    }
+}
+/// Takes no more updates; those taken before are still handled.
+pub fn WebhookQueue.close(q: WebhookQueue) { std.sync.Channel.close(q.tickets) }
+/// Ends [[Dispatcher.handle_webhook_queue]], cancelling what it still does.
+pub fn WebhookQueue.finish(q: WebhookQueue) {
+    q.close()
+    q.closing.notify_all()
+}
+pub fn WebhookQueue.release(move q: WebhookQueue) {
+    let WebhookQueue { jobs, tickets, .. } = move q
+    std.sync.Channel.close_drain(move jobs) { move job => drop_job(move job) }
+    std.sync.Channel.release(move tickets)
+}
+priv fn drop_job(move job: WebhookJob) {
+    let WebhookJob { reply, .. } = move job
+    match move reply { .Some(sink) => std.sync.Sink.release(move sink), .None => {} }
+}
+
+priv fn WebhookQueue.put(q: WebhookQueue, move job: WebhookJob) -> bool {
+    match move std.sync.Channel.try_send(q.jobs, move job) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            drop_job(move item)
+            return false
+        },
+    }
+    std.sync.Channel.try_send(q.tickets, 0).is_ok()
+}
+
+/// Has the update handled and waits for it up to `timeout`. Returns the request that the handler
+/// wants to be made with the response, or `.None`: there is no such request, or it is too late for
+/// it. Fails with what the handler failed with.
+pub fn WebhookQueue.feed(
+    q: WebhookQueue, bot: Bot, text: str, data: Map<str, std.json.Value> = Map.new(), timeout: std.time.Duration = WEBHOOK_TIMEOUT,
+) -> Option<client.Request> fails { Error } {
+    let answers: std.sync.Channel<WebhookAnswer> = std.sync.Channel.new(1)
+    let job = WebhookJob { bot: bot.clone(), text: text.clone(), data: data.clone(), reply: .Some(std.sync.Channel.sink(answers)) }
+    let taken = q.put(move job)
+    let first: Option<WebhookAnswer> = if taken { (answers.recv_timeout(std.num.max(timeout.ns, 0).to_u64())).ok() } else { .None }
+    // Closing the channel and looking into it is one step: an answer that came in the last moment is
+    // found here, and a later one learns that it is late.
+    let rest = std.sync.Channel.into_vec(move answers)
+    let got: Option<WebhookAnswer> = match move first { .Some(a) => .Some(a), .None => rest.try_remove(0) }
+    match move got {
+        .Some(.Ready(request)) => move request,
+        .Some(.Broken(e)) => { fail e },
+        .None => {
+            if !taken { fail .Misuse { message: "The webhook is shutting down" } }
+            .None
+        },
+    }
+}
+
+/// Has the update handled without waiting for it. What the handler returns is requested.
+pub fn WebhookQueue.feed_in_background(q: WebhookQueue, bot: Bot, text: str, data: Map<str, std.json.Value> = Map.new()) fails { Error } {
+    let job = WebhookJob { bot: bot.clone(), text: text.clone(), data: data.clone(), reply: .None }
+    if !q.put(move job) { fail .Misuse { message: "The webhook is shutting down" } }
+}
+
+/// Handles the updates of `q`, each in its own task, until [[WebhookQueue.close]]. Then it gives those
+/// still being handled up to `shutdown_timeout`, or without one waits for [[WebhookQueue.finish]], and
+/// cancels the rest.
+pub fn Dispatcher.handle_webhook_queue(dp: Dispatcher, q: WebhookQueue, shutdown_timeout: Option<std.time.Duration> = .None)
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log, std.tasks.Tasks }
+{
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let sweep_at: u64 = 64
+        while (try q.tickets.recv()).ok() is .Some(_) {
+            let _ = q.active.fetch_add(1, .AcqRel)
+            tasks.push_linear(fork { dp.handle_webhook_job(q) })
+            if tasks.len() >= sweep_at {
+                forget_finished(mut tasks)
+                sweep_at = tasks.len() * 2 + 64
+            }
+        }
+        match shutdown_timeout {
+            .Some(limit) => wait_for_handlers(q.active, limit),
+            .None => { let _ = q.closing.wait_cancel(.None) },
+        }
+        std.tasks.scope_token().cancel()
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn Dispatcher.handle_webhook_job(dp: Dispatcher, q: WebhookQueue)
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log }
+{
+    let .Ok(job) = q.jobs.try_recv() else { return }
+    let WebhookJob { bot, text, data, reply } = move job
+    let outcome = dp.feed_raw_update(bot, text, data)
+    let answer: WebhookAnswer = match move outcome {
+        .Reply(request) => .Ready(.Some(request)),
+        .Failed(e) => .Broken(e),
+        .Skip => .Broken(.Misuse { message: "SkipHandler" }),
+        .Cancel => .Broken(.Misuse { message: "CancelHandler" }),
+        _ => .Ready(.None),
+    }
+    let late: Option<WebhookAnswer> = match move reply {
+        .Some(sink) => {
+            let sent = sink.try_send(move answer)
+            std.sync.Sink.release(move sink)
+            match move sent {
+                .Ok(_) => .None,
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    q.warn_slow()
+                    .Some(item)
+                },
+            }
+        },
+        .None => .Some(move answer),
+    }
+    if move late is .Some(.Ready(.Some(request))) {
+        silent_call_request(bot, request) catch { e => std.Log.log(.Error, loggers.EVENT, "Failed to make answer: ${error_class(e)}: ${e.to_text()}") }
+    }
+    let _ = q.active.fetch_sub(1, .AcqRel)
+}
+
+/// Says so once: Python shows a warning once, too.
+priv fn WebhookQueue.warn_slow(q: WebhookQueue) needs { std.Log } {
+    if q.warned_slow.load(.Relaxed) { return }
+    q.warned_slow.store(true, .Relaxed)
+    std.Log.log(.Warn, loggers.WEBHOOK, "Detected slow response into webhook.\nTelegram is waiting for response only first 60 seconds and then re-send update.\nFor preventing this situation response into webhook returned immediately and handler is moved to background and still processing update.")
+}
+
+/// Runs `body` beside a task that handles the updates it feeds to the queue, and ends that task after
+/// it: `dp.with_webhook_queue() { q => serve_requests(q) }`. `body` can use shareable services only;
+/// others it provides itself.
+pub fn Dispatcher.with_webhook_queue<R>(dp: Dispatcher, shutdown_timeout: Option<std.time.Duration> = .None, body: (WebhookQueue) -> R from { body }) -> R
+    needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log, std.tasks.Tasks }
+{
+    let q = WebhookQueue.new()
+    defer q.release()
+    scope {
+        let handling = fork { dp.handle_webhook_queue(q, shutdown_timeout) }
+        defer {
+            q.finish()
+            std.tasks.Task.join_ok(move handling)
+        }
+        body(q)
+    }
+}
