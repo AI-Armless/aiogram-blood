@@ -144,3 +144,7 @@ test "error handlers see the update and the exception" {
 
 priv fn assert_shareable<T: std.Shareable>() -> bool { true }
 test "filters can be shared between tasks" { assert assert_shareable<aiogram.Filter>() && assert_shareable<aiogram.Router>() }
+test "the texts with markup wait for the text decorations" {
+    // Replaced at the merge, see `message_text`.
+    assert (try aiogram.magic.F.path("html_text").resolve_value(message("hi"))) is .Err(.Raised { class, .. }) && class == "NotImplementedError"
+}

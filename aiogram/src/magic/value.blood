@@ -60,6 +60,9 @@ pub fn Raised.into_error(move e: Raised) -> aiogram.Error {
     .Raised { class: move class, message: move message }
 }
 
+/// The exception Python has for an error of the library.
+priv fn Raised.from_error(e: aiogram.Error) -> Raised { Raised { class: aiogram.filters.class_names(e)[0].clone(), message: e.to_text() } }
+
 // Kinds of values in schema.blood ---------------------------------------------------------------
 
 /// Plain JSON: an object is a `dict`.
@@ -335,6 +338,9 @@ priv fn object_attr(v: std.json.Value, kind: u32, name: str) -> Found from { v }
         return .Value(field_default(f))
     }
     if computed(v, kind, name) is .Some(x) { return .Value(move x) }
+    if (name == "html_text" || name == "md_text") && is_type(kind, "Message") {
+        return match try message_text(v, name == "html_text") { .Ok(t) => .Value(.Str(move t)), .Err(e) => .Fails(Raised.from_error(e)) }
+    }
     // An unknown member is an attribute, unless a field took it (`from` is `from_user`).
     let t = fields_of(kind)
     for i in t.start..t.end { if FIELDS[i].wire == name { return .Missing } }
@@ -387,8 +393,6 @@ priv fn computed(v: std.json.Value, kind: u32, name: str) -> Option<Py> {
             .Some(.Int(shift - id))
         },
         "content_type" if is_type(kind, "Message") => .Some(.Str(content_type(v))),
-        "html_text" if is_type(kind, "Message") => .Some(.Str(message_text(v, true))),
-        "md_text" if is_type(kind, "Message") => .Some(.Str(message_text(v, false))),
         "event_type" if is_type(kind, "Update") => match update_event(v) { .Some(e) => .Some(.Str(e)), .None => .None },
         "event" if is_type(kind, "Update") => match update_event(v) { .Some(e) => match field_named(kind, e) { .Some(f) => .Some(field_value(v, f)), .None => .None }, .None => .None },
         _ => .None,
@@ -416,10 +420,12 @@ priv fn update_event(v: std.json.Value) -> Option<str> {
 }
 
 // MERGE: the only place that needs the text decorations. Once `types.Message.html_text` and
-// `types.Message.md_text` exist, decode `v` as `aiogram.types.Message` and call them here.
+// `types.Message.md_text` exist, the body becomes
+//     let m: aiogram.types.Message = std.json.decode(std.json.encode(v)) catch { e => fail .Misuse { message: "$e" } }
+//     if html { m.html_text()? } else { m.md_text()? }
 /// `Message.html_text` and `Message.md_text`.
-priv fn message_text(v: std.json.Value, _html: bool) -> str {
-    (if has_value(v, "text") { text_field(v, "text") } else { text_field(v, "caption") }) ?? ""
+priv fn message_text(_v: std.json.Value, html: bool) -> str fails { aiogram.Error } {
+    fail not_ported(if html { "`html_text`" } else { "`md_text`" }).into_error()
 }
 
 priv fn date_attr(us: i64, name: str) -> Option<Py> {

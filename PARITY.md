@@ -38,7 +38,7 @@ Differences of `F`
 - Results reach `ctx.data` as JSON: dates as Unix time, objects as they came, matches as `magic.Match`, sets and tuples as lists.
 - In `MagicData` `bot` has only `id`, `event_router` only `name`, `handler` only `flags`; `state`, `bots`, `dispatcher`, `fsm_storage` and `event_isolation` are missing.
 - An exception of an error event has its text, `message`, `retry_after` and `migrate_to_chat_id`; other attributes (`method`, `label`, `url`) are missing.
-- Not wired: `html_text` and `md_text` give the plain text until `message_text` in `magic/value.blood` (marked `MERGE`) calls the text decorations.
+- Not wired: `F.html_text` and `F.md_text` are a `NotImplementedError` until `message_text` in `magic/value.blood` (marked `MERGE`) calls the text decorations.
 
 Regular expressions (`F.regexp`, commands, exception messages)
 - Python's syntax is translated for the PCRE engine of `regex`. Refused: conditional groups `(?(1)a|b)` and `\N{..}`. Lookbehinds of varying width are accepted, Python refuses them.
