@@ -72,7 +72,7 @@ fn bot_changed(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clo
 }
 
 fn say(ctx: aiogram.Context, chat_id: i64, text: str) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
-    let _ = ctx.bot.send_message(aiogram.methods.SendMessage { chat_id: .Some(.Id(chat_id)), text: text.clone() })?
+    let _ = ctx.bot.send_message(chat_id: .Some(.Id(chat_id)), text: text.clone())?
 }
 
 pub fn main() -> u8 needs { std.sys.Env } {

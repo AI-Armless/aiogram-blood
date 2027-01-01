@@ -11,6 +11,6 @@ pub fn router() -> aiogram.Router {
 pub fn start(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     let user = ctx.from_user() ?? return
     // Most event objects have shortcuts for the methods that make sense for them. `message.answer(..)` fills in the
-    // chat; the long way is `ctx.bot.send_message(aiogram.methods.SendMessage { chat_id: .., text: .. })`.
+    // chat; the long way is `ctx.bot.send_message(chat_id: .., text: ..)`.
     let _ = ctx.message()?.answer("Hello, <b>${user.full_name()}!</b>").emit(ctx.bot)?
 }

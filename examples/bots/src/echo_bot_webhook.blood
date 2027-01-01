@@ -32,7 +32,7 @@ layer App.EchoWebhook: aiogram.App needs { aiogram.client.Session, std.sys.Clock
     fn on_startup(name: str, mut ctx: aiogram.LifecycleContext) fails { aiogram.Error } {
         if name == "set_webhook" {
             // If you have a self-signed SSL certificate, you need to send it to Telegram: see `echo_bot_webhook_ssl.blood`.
-            let _ = ctx.bot.set_webhook(aiogram.methods.SetWebhook { url: "$BASE_WEBHOOK_URL$WEBHOOK_PATH", secret_token: .Some(WEBHOOK_SECRET) })?
+            let _ = ctx.bot.set_webhook(url: "$BASE_WEBHOOK_URL$WEBHOOK_PATH", secret_token: .Some(WEBHOOK_SECRET))?
         }
     }
 }

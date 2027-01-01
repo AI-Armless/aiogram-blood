@@ -46,7 +46,7 @@ fn paid(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fa
     let message = ctx.message()?
     let user = ctx.from_user() ?? return
     let payment = aiogram.types.peek(message.successful_payment) ?? return
-    let _ = ctx.bot.refund_star_payment(aiogram.methods.RefundStarPayment { user_id: user.id, telegram_payment_charge_id: payment.telegram_payment_charge_id.clone() })?
+    let _ = ctx.bot.refund_star_payment(user_id: user.id, telegram_payment_charge_id: payment.telegram_payment_charge_id.clone())?
     let _ = message.answer("Thanks. Your payment has been refunded.").emit(ctx.bot)?
 }
 

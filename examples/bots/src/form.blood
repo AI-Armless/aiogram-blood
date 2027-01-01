@@ -1,6 +1,7 @@
-/// finite_state_machine.py
+/// finite_state_machine.py: asks questions one after another and remembers the answers.
 namespace bots.form
 
+/// Which question the user is at.
 fn form() -> aiogram.fsm.StatesGroup { aiogram.fsm.StatesGroup.new("Form", ["name", "like_bots", "language"]) }
 fn in_state(name: str) -> aiogram.Filter { aiogram.filters.state(aiogram.fsm.State.new("Form", name)) }
 fn text_is(word: str) -> aiogram.Filter { .Magic(aiogram.magic.F.path("text").casefold().eq(word.clone())) }
@@ -23,9 +24,11 @@ layer App.Form: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage,
         let text = message.text.clone() ?? ""
         match name {
             "start" => {
+                // The next message of the user goes to the handler of this state.
                 state.set_state(.Some(form().state("name")?))?
                 say(ctx, "Hi there! What's your name?")?
             },
+            // Allows the user to cancel any action.
             "cancel" => {
                 let .Some(current) = state.get_state()? else { return .Done }
                 std.Log.info("Cancelling state '$current'")
@@ -36,8 +39,8 @@ layer App.Form: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage,
                 state.put("name", text)?
                 state.set_state(.Some(form().state("like_bots")?))?
                 let reply = message.answer("Nice to meet you, ${aiogram.HTML.quote(text)}!\nDid you like to write bots?")
-                let yes_no: Vec<Vec<aiogram.types.KeyboardButton>> = [[aiogram.types.KeyboardButton { text: "Yes" }, aiogram.types.KeyboardButton { text: "No" }]]
-                reply.reply_markup = .Some(aiogram.types.Ref.new(.ReplyKeyboardMarkup(aiogram.types.ReplyKeyboardMarkup { keyboard: move yes_no, resize_keyboard: .Some(true) })))
+                let yes_no = [aiogram.types.KeyboardButton { text: "Yes" }, aiogram.types.KeyboardButton { text: "No" }]
+                reply.reply_markup = aiogram.types.markup(aiogram.types.ReplyKeyboardMarkup { keyboard: [yes_no.to_vec()], resize_keyboard: .Some(true) })
                 let _ = reply.emit(ctx.bot)?
             },
             "dont_like" => {
@@ -69,13 +72,14 @@ layer App.Form: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage,
 }
 
 fn no_keyboard() -> Option<aiogram.types.Ref<aiogram.types.ReplyMarkupUnion>> {
-    .Some(aiogram.types.Ref.new(.ReplyKeyboardRemove(aiogram.types.ReplyKeyboardRemove {})))
+    aiogram.types.markup(aiogram.types.ReplyKeyboardRemove {})
 }
 fn say(ctx: aiogram.Context, text: str) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     let reply = ctx.message()?.answer(text.clone())
     reply.reply_markup = no_keyboard()
     let _ = reply.emit(ctx.bot)?
 }
+/// Tells what the bot has learned.
 fn summary(ctx: aiogram.Context, data: Map<str, std.json.Value>, positive: bool) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     let name = (data.get("name") ?? .Null).as_str() ?? ""
     let language = (data.get("language") ?? .Null).as_str() ?? "<something unexpected>"

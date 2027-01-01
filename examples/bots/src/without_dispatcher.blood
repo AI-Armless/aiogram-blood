@@ -15,7 +15,7 @@ struct Args {
 fn send(args: Args) needs { aiogram.client.Session, std.sys.Clock, std.sys.Env } fails { aiogram.Error } {
     let bot = aiogram.Bot.new(args.token ?? "", bots.bot_options())?
     let chat_id: Option<aiogram.types.ChatIdUnion> = args.chat_id.map() { move id => .Id(id) }
-    let _ = bot.send_message(aiogram.methods.SendMessage { chat_id, text: args.message.clone() })?
+    let _ = bot.send_message(chat_id: chat_id, text: args.message.clone())?
 }
 
 pub fn main() -> u8 needs { std.sys.Env } {

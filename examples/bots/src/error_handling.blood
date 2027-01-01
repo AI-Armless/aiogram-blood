@@ -34,7 +34,7 @@ fn handle_invalid_age(ctx: aiogram.Context) needs { aiogram.client.Session, std.
     let message = aiogram.types.peek(ctx.update.message) ?? return
     // `ctx.message()` is for the event itself, which is an error here. But everything a bot can do is in `ctx.bot`.
     let text = "Error caught: ${aiogram.utils.text_decorations.html_escape(error)}"
-    let _ = ctx.bot.send_message(aiogram.methods.SendMessage { chat_id: .Some(.Id(message.chat.id)), text })?
+    let _ = ctx.bot.send_message(chat_id: .Some(.Id(message.chat.id)), text: text)?
 }
 
 /// Receives errors with "Invalid" at the start of their message.

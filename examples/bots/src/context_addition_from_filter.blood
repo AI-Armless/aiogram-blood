@@ -22,9 +22,9 @@ layer App.Hello: aiogram.App needs { std.sys.Clock } {
     fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
         match name {
             "my_handler" => {
-                let name = ctx.get<str>("name") ?? ""
+                let user = ctx.get<str>("name") ?? ""
                 // Python's `return message.answer(..)`: the request is made after the handler.
-                ctx.reply_with(ctx.message()?.answer("Hello, $name!"))?
+                ctx.reply_with(ctx.message()?.answer("Hello, $user!"))?
             },
             _ => .Unhandled,
         }

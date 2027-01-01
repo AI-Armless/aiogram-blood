@@ -21,10 +21,10 @@ layer App.Demo: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
     fn on_startup(name: str, mut ctx: aiogram.LifecycleContext) fails { aiogram.Error } {
         if name == "set_webhook" {
             let base_url = ctx.get<str>("base_url") ?? ""
-            let _ = ctx.bot.set_webhook(aiogram.methods.SetWebhook { url: "$base_url/webhook" })?
+            let _ = ctx.bot.set_webhook(url: "$base_url/webhook")?
             // The button beside the field for messages, in every chat with the bot.
             let menu = aiogram.types.MenuButtonWebApp { text: "Open Menu", web_app: demo_at(base_url) }
-            let _ = ctx.bot.set_chat_menu_button(aiogram.methods.SetChatMenuButton { menu_button: .Some(aiogram.types.Ref.new(.WebApp(move menu))) })?
+            let _ = ctx.bot.set_chat_menu_button(menu_button: .Some(aiogram.types.Ref.new(.WebApp(move menu))))?
         }
     }
 }

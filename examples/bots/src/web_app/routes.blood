@@ -41,7 +41,7 @@ fn check_data(bot: aiogram.Bot, req: http.Request) -> http.Response needs { cryp
 /// Sends a message on behalf of the user.
 fn send_message(bot: aiogram.Bot, req: http.Request) -> http.Response needs { aiogram.client.Session, crypto.Crypto, std.sys.Clock } fails { aiogram.Error } {
     // Checks the signature, too.
-    let init_data = aiogram.utils.web_app.safe_parse_webapp_init_data(bot.token(), field(req, "_auth")) catch { _ => return unauthorized() }
+    let .Ok(init_data) = try aiogram.utils.web_app.safe_parse_webapp_init_data(bot.token(), field(req, "_auth")) else { return unauthorized() }
     let query_id = init_data.query_id ?? fail .Misuse { message: "The Web App wasn't opened from a message" }
 
     let result = aiogram.types.InlineQueryResultArticle {
@@ -53,6 +53,6 @@ fn send_message(bot: aiogram.Bot, req: http.Request) -> http.Response needs { ai
         let url = "https://${req.header("Host") ?? ""}"
         result.reply_markup = .Some(aiogram.types.Ref.new(bots.web_app.open_button("Open", bots.web_app.demo_at(url))))
     }
-    let _ = bot.answer_web_app_query(aiogram.methods.AnswerWebAppQuery { web_app_query_id: query_id, result: .Article(move result) })?
+    let _ = bot.answer_web_app_query(web_app_query_id: query_id, result: .Article(move result))?
     http.Response.json(200, Answer { ok: true })
 }

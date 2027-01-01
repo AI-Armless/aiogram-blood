@@ -40,7 +40,7 @@ layer App.Multibot(main_bot: i64, base_url: str): aiogram.App needs { aiogram.Ap
         }
     }
     fn on_startup(name: str, mut ctx: aiogram.LifecycleContext) fails { aiogram.Error } {
-        if name == "set_webhook" { let _ = ctx.bot.set_webhook(aiogram.methods.SetWebhook { url: "$base_url$MAIN_BOT_PATH" })? }
+        if name == "set_webhook" { let _ = ctx.bot.set_webhook(url: "$base_url$MAIN_BOT_PATH")? }
     }
     ..
 }
@@ -53,8 +53,8 @@ fn add_bot(ctx: aiogram.Context, base_url: str) -> aiogram.Outcome needs { aiogr
         if e is .Api(a) && a.kind is .Unauthorized { return ctx.reply_with(ctx.message()?.answer("Invalid token"))? }
         fail e
     } }
-    let _ = bot.delete_webhook(aiogram.methods.DeleteWebhook { drop_pending_updates: .Some(true) })?
-    let _ = bot.set_webhook(aiogram.methods.SetWebhook { url: "$base_url${OTHER_BOTS_PATH.replace("{bot_token}", token)}" })?
+    let _ = bot.delete_webhook(drop_pending_updates: .Some(true))?
+    let _ = bot.set_webhook(url: "$base_url${OTHER_BOTS_PATH.replace("{bot_token}", token)}")?
     let _ = ctx.message()?.answer("Bot @${me.username ?? ""} successful added").emit(ctx.bot)?
     .Done
 }

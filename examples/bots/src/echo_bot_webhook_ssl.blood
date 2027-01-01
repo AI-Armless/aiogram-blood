@@ -34,11 +34,11 @@ layer App.EchoSsl(certificate: str): aiogram.App needs { aiogram.client.Session,
         if name == "set_webhook" {
             // A self-signed certificate has to be sent to Telegram, which checks the server against it
             // (see https://core.telegram.org/bots/self-signed). Do NOT send one that is valid by itself.
-            let _ = ctx.bot.set_webhook(aiogram.methods.SetWebhook {
+            let _ = ctx.bot.set_webhook(
                 url: "$BASE_WEBHOOK_URL$WEBHOOK_PATH",
                 certificate: .Some(.Fs(aiogram.types.FSInputFile { path: certificate.clone() })),
                 secret_token: .Some(WEBHOOK_SECRET),
-            })?
+            )?
         }
     }
 }

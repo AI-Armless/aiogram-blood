@@ -1,7 +1,7 @@
 /// scene.py: the form of `form.blood` made of scenes.
 ///
 /// A scene is a state with handlers of its own and actions for entering and leaving it. It is a value here: names of
-/// events, handlers and filters, and what to do `after` a handler. The handlers themselves are in `play`, like any others.
+/// events, handlers and filters, and what to do `after` a handler. The handlers themselves are in `App.Form`, like any others.
 namespace bots.scene
 
 const CANCEL: str = "❌ Cancel"
@@ -102,10 +102,10 @@ fn handle_message(name: str, ctx: aiogram.Context, message: aiogram.types.Messag
 
         "name.enter" => ask_name(ctx, message)?,
         "name.leave" => {
-            let name = state.get_value<str>("name")? ?? "Anonymous"
-            say(ctx, message, "Nice to meet you, ${aiogram.HTML.quote(name)}!")?
+            let user = state.get_value<str>("name")? ?? "Anonymous"
+            say(ctx, message, "Nice to meet you, ${aiogram.HTML.quote(user)}!")?
         },
-        "name.input" => state.put("name", text)?,
+        "name.input" => state.put("name", message.text)?,
 
         "like_bots.enter" => say(ctx, message, "Did you like to write bots?", keyboard([["Yes", "No"], [BACK, CANCEL]]))?,
         "like_bots.yes" => { let _ = message.reply("Cool! I'm too!").emit(ctx.bot)? },

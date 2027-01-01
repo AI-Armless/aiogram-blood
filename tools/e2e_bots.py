@@ -6,6 +6,7 @@ ends. The next update is given only after the bot is done with the one before it
 
 usage: tools/e2e_bots.py DIR_WITH_PYTHON_EXAMPLES [example ..]
 Build the ports first: for n in echo form ..; do blood build --dev bots.$n.main -o target/bot_$n; done
+TARGET=DIR takes the ports from elsewhere. SHOW=1 prints what Python did.
 BREAK=1 spoils every recorded value of the port in turn and expects each of them to be noticed.
 
 Three originals don't do what they say, see `REPAIRS`: the ports do, and are compared with the repaired originals.
@@ -165,7 +166,7 @@ def signed(token=TOKEN, **fields):
 def refused_webhook(path, **more): return [
     Ask("POST", path, b'{"update_id": 900}', {"X-Telegram-Bot-Api-Secret-Token": "wrong"}, **more), Ask("POST", path, b'{"update_id": 901}', **more),
     Ask("POST", path, b"not json", {"X-Telegram-Bot-Api-Secret-Token": "my-secret"}, whole=False, **more), Ask("GET", path, whole=False, **more), Ask("POST", "/elsewhere", whole=False, **more)]
-WEBHOOK = [*[Post(u, secret="my-secret") for u in ECHO], Post({"message": {"bad": 1}}, secret="my-secret")]
+WEBHOOK = [*[Post(u, secret="my-secret") for u in (*ECHO, text("/start@testbot"), text("/start@other"))], Post({"message": {"bad": 1}}, secret="my-secret")]
 MAIN, OTHER, THIRD = "/webhook/main", "/webhook/bot/77:OTHER", "/webhook/bot/88:THIRD"
 FORM = [*map(text, ("hello", "/cancel", "/start", "Ann <i>", "maybe", "YES", "Python", "/start", "Bob", "no", "/start", "/start@testbot", "CANCEL", "cancel", "/start", "Eve", "yes", "C++ & <b>", "/start@other", "x"))]
 
@@ -192,8 +193,8 @@ TALKS = {
         button("start", message={"message_id": 8, "date": 0, "chat": CHAT}), text("x")], 57),
     "quiz_scene": Talk("quiz_scene.py", [text("hi"), text("/start"), *quiz("Paris", "Madrid", "Berlin", "London", "Rome"), text("hi"), *quiz("🔙 Back"), *quiz("Paris", "🔙 Back", "London", "Paris"), PHOTO, text("<b>"), text("🚫 Exit"),
         *quiz("Madrid"), text("/quiz"), text("Paris"), text("/start"), text("/start"), *quiz("🚫 Exit")], 36),
-    "echo_bot_webhook": Talk("echo_bot_webhook.py", [*WEBHOOK, *refused_webhook("/webhook"), Post(text("/start"), secret="my-secret")], 23, port=8080),
-    "echo_bot_webhook_ssl": Talk("echo_bot_webhook_ssl.py", [*WEBHOOK, *refused_webhook("/webhook"), Ask("GET", "/webhook", plain=True, whole=False), Post(text("/start"), secret="my-secret")], 24, port=8080, tls=True),
+    "echo_bot_webhook": Talk("echo_bot_webhook.py", [*WEBHOOK, *refused_webhook("/webhook"), Post(text("/start"), secret="my-secret")], 28, port=8080),
+    "echo_bot_webhook_ssl": Talk("echo_bot_webhook_ssl.py", [*WEBHOOK, *refused_webhook("/webhook"), Ask("GET", "/webhook", plain=True, whole=False), Post(text("/start"), secret="my-secret")], 29, port=8080, tls=True),
     "web_app": Talk("web_app/main.py", [*[Post(u) for u in (text("/start"), text("/webview"), text("hi"), PHOTO, text("x", via_bot=BOT), {"edited_message": text("x")["message"]})],
         Ask("GET", "/demo"), Ask("POST", "/demo", whole=False), Ask("GET", "/demo.html", whole=False),
         *[Ask("POST", p, {"_auth": auth, "with_webview": w}) for p in ("/demo/checkData", "/demo/sendMessage") for auth, w in ((signed(), "0"), (signed(), "1"), (signed() + "0", "1"), (signed("43:OTHER"), "1"), ("", "0"), ("hash=1", "0"))],
@@ -247,10 +248,11 @@ async def talk(t, command, base_env, port_of_server=None):
                 except ClientConnectionError: answer = ["no response"]
                 await s.quiet(update_id); s.log.insert(at, ["response to", method, path, answer])
     code = await s.bot.stop(); await runner.cleanup()
-    return {"did": s.log, "handled": s.bot.find(HANDLED), "says": s.bot.find(t.says), "exit": code}, s.bot.lines
+    return json.loads(json.dumps({"did": s.log, "handled": s.bot.find(HANDLED), "says": s.bot.find(t.says), "exit": code})), s.bot.lines
 
 
 def first_difference(want, got):
+    if want.keys() != got.keys(): return "a part is missing"
     for part in want:
         if isinstance(want[part], list):
             for i in range(max(len(want[part]), len(got[part]))):
@@ -279,7 +281,7 @@ async def main(examples, *only):
         for name in only or TALKS:
             t = TALKS[name]; n = sum(isinstance(u, (dict, Post)) for u in t.steps)
             want, python = await talk(t, [sys.executable, f"{H}/e2e_python.py", f"{examples}/{t.python}", "SERVER"], env)
-            got, port = await talk(t, [f"{root}/target/bot_{name}"], env)
+            got, port = await talk(t, [f"{os.environ.get('TARGET', root + '/target')}/bot_{name}"], env)
             did = len([x for x in want["did"] if x[0] not in ("run", "ok", "failed")]) if not n else len(want["did"]); least = t.least
             # Every process says which lines it didn't run: nobody ran those that all of them name.
             said = [line.strip() for line in python if line.startswith("NEVER RUN")]; runs = 1 if n else len(t.steps)
