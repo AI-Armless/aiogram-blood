@@ -18,8 +18,11 @@ pub fn check_webapp_signature(bot_id: i64, init_data: str, public_key: [u8] = PR
     let message = "$bot_id:WebAppData\n${aiogram.utils.web_app.data_check_string(fields)}"
     let bytes = lenient_base64url(signature)?
     if public_key.len() != 32 { fail .Misuse { message: "An Ed25519 public key is 32 bytes long" } }
-    let key = crypto.ed25519.PublicKey.from_bytes(public_key) catch { _ => return false }
-    let sig = crypto.ed25519.Signature.from_bytes(bytes) catch { _ => return false }
+    let key = crypto.ed25519.PublicKey.from_bytes(public_key) catch { e => fail aiogram.utils.web_app.crypto_error(e) }
+    let sig = crypto.ed25519.Signature.from_bytes(bytes) catch {
+        crypto.Error.InvalidSignatureLength => return false,
+        e => fail aiogram.utils.web_app.crypto_error(e),
+    }
     key.verify(message, sig)
 }
 

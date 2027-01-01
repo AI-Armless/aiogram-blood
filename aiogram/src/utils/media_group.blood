@@ -6,18 +6,26 @@ pub const MAX_MEDIA_GROUP_SIZE: u64 = 10
 /// Collects media for `send_media_group`; the caption of the album goes to its first item.
 ///
 /// ```blood
-/// let album = aiogram.utils.media_group.MediaGroupBuilder { caption: .Some("Holidays") }
+/// let album = aiogram.utils.media_group.MediaGroupBuilder.new(caption: .Some("Holidays"))?
 /// album.add_photo(media: .Str("file_id"))?
-/// bot.send_media_group(chat_id: .Some(.Id(1)), media: album.build())?
+/// bot.send_media_group(chat_id: .Id(1), media: album.build())?
 /// ```
 pub struct MediaGroupBuilder {
-    priv media: Vec<aiogram.types.MediaUnion> = [],
+    priv media: Vec<aiogram.types.MediaUnion>,
+    pub caption: Option<str>,
+    pub caption_entities: Option<Vec<aiogram.types.MessageEntity>>,
+}
+/// What [[MediaGroupBuilder.new]] starts with.
+pub struct AlbumOptions {
+    pub media: Vec<aiogram.types.MediaUnion> = [],
     pub caption: Option<str> = .None,
     pub caption_entities: Option<Vec<aiogram.types.MessageEntity>> = .None,
 }
 
-pub fn MediaGroupBuilder.new(move media: Vec<aiogram.types.MediaUnion> = [], move caption: Option<str> = .None, move caption_entities: Option<Vec<aiogram.types.MessageEntity>> = .None) -> MediaGroupBuilder fails { aiogram.Error } {
-    let b = MediaGroupBuilder { caption: move caption, caption_entities: move caption_entities }
+/// Fails when `media` has more than ten items.
+pub fn MediaGroupBuilder.new(move options: AlbumOptions = AlbumOptions {}) -> MediaGroupBuilder fails { aiogram.Error } {
+    let AlbumOptions { media, caption, caption_entities } = move options
+    let b = MediaGroupBuilder { media: [], caption: move caption, caption_entities: move caption_entities }
     for one in move media { b.add(move one)? }
     move b
 }

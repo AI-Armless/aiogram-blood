@@ -1,7 +1,7 @@
 /// Builds formatted messages out of nodes, without markup and without escaping.
 ///
 /// ```blood
-/// let content = formatting.text(("Hello, ", formatting.bold(name), "!"))
+/// let content = aiogram.utils.formatting.text(("Hello, ", aiogram.utils.formatting.bold(name), "!"))
 /// let k = content.as_kwargs()
 /// bot.send_message(chat_id: .Some(.Id(1)), text: move k.text, entities: .Some(move k.entities), parse_mode: move k.parse_mode)?
 /// ```

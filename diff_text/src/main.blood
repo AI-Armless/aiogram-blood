@@ -244,9 +244,9 @@ fn copy(bot: aiogram.Bot, arg: str) -> str needs { std.sys.Clock } fails { std.j
         suggested_post_parameters: c.suggested_post_parameters.clone(),
     })?)?
 }
-fn message(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
+fn message(arg: str) -> str fails { std.json.Bad } {
     let m = std.json.decode<aiogram.types.Message>(arg)?
-    let urls: Vec<Option<str>> = [m.get_url(), m.get_url(true), m.get_url(false, true), m.get_url(true, true)]
+    let urls: Vec<Option<str>> = [m.get_url(), m.get_url(force_private: true), m.get_url(include_thread_id: true), m.get_url(force_private: true, include_thread_id: true)]
     let gone = aiogram.types.InaccessibleMessage { chat: m.chat.clone(), message_id: m.message_id }
     std.json.encode((
         (show(try m.html_text()), show(try m.md_text()), urls), (m.as_reply_parameters(), gone.as_reply_parameters()),
@@ -356,7 +356,7 @@ fn markdown(arg: str) -> str fails { std.json.Bad } {
 struct Album { media: Vec<aiogram.types.MediaUnion>, caption: Option<str> = .None, caption_entities: Option<Vec<aiogram.types.MessageEntity>> = .None }
 fn album(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
     let a = std.json.decode<Album>(arg)?
-    std.json.encode(aiogram.utils.media_group.MediaGroupBuilder.new(a.media.clone(), a.caption.clone(), a.caption_entities.clone())?.build())
+    std.json.encode(aiogram.utils.media_group.MediaGroupBuilder.new(media: a.media.clone(), caption: a.caption.clone(), caption_entities: a.caption_entities.clone())?.build())
 }
 fn dump(arg: str) -> str needs { std.sys.Clock } fails { std.json.Bad, aiogram.Error } {
     let (m, name) = std.json.decode<(aiogram.methods.SendMessage, bool)>(arg)?

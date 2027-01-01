@@ -134,7 +134,7 @@ pub fn int_format(n: i64, spec: str) -> str fails { aiogram.Error } {
     let body = ""
     for k in 0..digits.len() {
         let at = digits.len() - 1 - k
-        std.text.push_byte(mut body, digits[at])
+        std.text.push_scalar(mut body, digits[at].to_u32())
         if group.len() > 0 && at > 0 && at % every == 0 { body.push(group) }
     }
     padded(prefix, move body, fill, align, width)

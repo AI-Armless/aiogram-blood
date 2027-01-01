@@ -41,6 +41,7 @@ pub struct HtmlDecoration {
     pub blockquote_tag: str = "blockquote",
 }
 /// Telegram's MarkdownV2.
+@derive(Copy)
 pub struct MarkdownDecoration {}
 
 /// Python's `html_decoration`.

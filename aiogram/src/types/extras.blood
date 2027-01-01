@@ -65,16 +65,24 @@ pub fn Message.md_text(m: Message) -> str fails { aiogram.Error } { m.with_marku
 
 priv fn filled(s: Option<str>) -> bool { s is .Some(x) && x.len() > 0 }
 
+/// How [[Message.get_url]] writes the link.
+@derive(Copy)
+pub struct UrlOptions {
+    /// Gives the private form also for a public chat.
+    pub force_private: bool = false,
+    /// Puts the topic before the message.
+    pub include_thread_id: bool = false,
+}
 /// Link to the message. There is none in private chats and basic groups, and for ephemeral and
 /// scheduled messages.
 ///
-/// A public chat gives `https://t.me/username/42`; a private one, or any with `force_private`, gives
-/// `https://t.me/c/1234567890/42`. With `include_thread_id` the topic goes before the message.
-pub fn Message.get_url(m: Message, force_private: bool = false, include_thread_id: bool = false) -> Option<str> {
+/// A public chat gives `https://t.me/username/42`, a private one `https://t.me/c/1234567890/42`:
+/// `m.get_url(include_thread_id: true)`.
+pub fn Message.get_url(m: Message, options: UrlOptions = UrlOptions {}) -> Option<str> {
     if m.chat.r#type is "private" | "group" || m.message_id == 0 { return .None }
-    let chat = if !filled(m.chat.username) || force_private { "c/${m.chat.shifted_id()}" } else { m.chat.username.clone() ?? "" }
+    let chat = if !filled(m.chat.username) || options.force_private { "c/${m.chat.shifted_id()}" } else { m.chat.username.clone() ?? "" }
     let thread = m.message_thread_id ?? 0
-    let topic = if include_thread_id && thread != 0 && m.is_topic_message == .Some(true) { "$thread/" } else { "" }
+    let topic = if options.include_thread_id && thread != 0 && m.is_topic_message == .Some(true) { "$thread/" } else { "" }
     .Some("https://t.me/$chat/$topic${m.message_id}")
 }
 

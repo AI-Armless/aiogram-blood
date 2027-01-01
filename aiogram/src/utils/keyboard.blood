@@ -2,7 +2,7 @@
 ///
 /// ```blood
 /// let kb = aiogram.utils.keyboard.InlineKeyboardBuilder.new()
-/// for i in 1..=10 { kb.button(text: "$i", callback_data: .Some("set:$i")) }
+/// for i in 1u64..=10 { kb.button(text: "$i", callback_data: .Some("set:$i")) }
 /// kb.adjust([3, 2])?
 /// let markup = kb.as_markup()
 /// ```
@@ -10,13 +10,18 @@ namespace aiogram.utils.keyboard
 
 /// Rows of buttons of any kind and the limits of its keyboard. [[InlineKeyboardBuilder]] and
 /// [[ReplyKeyboardBuilder]] are made of it; use it directly to have other limits.
-pub struct KeyboardBuilder<B> {
-    priv markup: Vec<Vec<B>> = [],
+pub struct KeyboardBuilder<B> { priv markup: Vec<Vec<B>>, priv limits: Limits }
+
+/// What a keyboard allows.
+@derive(Copy)
+pub struct Limits {
     /// Buttons in a row at most; `0` puts every [[KeyboardBuilder.add]] on a row of its own.
     pub max_width: i64 = 0,
     pub min_width: i64 = 0,
+    /// Buttons at most in rows that are given ready-made.
     pub max_buttons: i64 = 0,
 }
+pub fn KeyboardBuilder.new<B>(limits: Limits = Limits {}) -> KeyboardBuilder<B> { KeyboardBuilder<B> { markup: [], limits } }
 
 priv fn refuse(message: str) -> aiogram.Error { .Misuse { message: message.clone() } }
 
@@ -24,15 +29,15 @@ priv fn refuse(message: str) -> aiogram.Error { .Misuse { message: message.clone
 pub fn KeyboardBuilder.with_markup<B: std.Json>(move k: KeyboardBuilder<B>, move markup: Vec<Vec<B>>) -> KeyboardBuilder<B> fails { aiogram.Error } {
     let count: i64 = 0
     for row in markup {
-        if row.len().to_i64() > k.max_width { fail refuse("Row ${std.json.encode(row)} is too long (max width: ${k.max_width})") }
+        if row.len().to_i64() > k.limits.max_width { fail refuse("Row ${std.json.encode(row)} is too long (max width: ${k.limits.max_width})") }
         count += row.len().to_i64()
     }
-    if count > k.max_buttons { fail refuse("Too much buttons detected Max allowed count - ${k.max_buttons}") }
+    if count > k.limits.max_buttons { fail refuse("Too much buttons detected Max allowed count - ${k.limits.max_buttons}") }
     k.markup = move markup
     move k
 }
 priv fn check_size<B>(k: KeyboardBuilder<B>, size: i64) -> i64 fails { aiogram.Error } {
-    if size < k.min_width || size > k.max_width { fail refuse("Row size $size is not allowed, range: [${k.min_width}, ${k.max_width}]") }
+    if size < k.limits.min_width || size > k.limits.max_width { fail refuse("Row size $size is not allowed, range: [${k.limits.min_width}, ${k.limits.max_width}]") }
     size
 }
 
@@ -49,11 +54,11 @@ pub fn KeyboardBuilder.buttons<B: std.Clone + std.Storable>(k: KeyboardBuilder<B
 
 /// Adds buttons to the end of the last row while it has room, then on new rows.
 pub fn KeyboardBuilder.add<B: std.Storable>(mut k: KeyboardBuilder<B>, move buttons: Vec<B>) {
-    if k.max_width <= 0 {
+    if k.limits.max_width <= 0 {
         k.markup.push(move buttons)
         return
     }
-    let width = k.max_width.to_u64()
+    let width = k.limits.max_width.to_u64()
     let fresh = k.markup.is_empty()
     for one in move buttons {
         if fresh || k.markup[k.markup.len() - 1].len() >= width { k.markup.push([]) }
@@ -64,7 +69,7 @@ pub fn KeyboardBuilder.add<B: std.Storable>(mut k: KeyboardBuilder<B>, move butt
 /// Starts a new row with the buttons, and more rows when there are more than `width` (by default
 /// `max_width`) of them.
 pub fn KeyboardBuilder.row<B: std.Storable>(mut k: KeyboardBuilder<B>, move buttons: Vec<B>, width: Option<i64> = .None) fails { aiogram.Error } {
-    let size = check_size(k, width ?? k.max_width)?
+    let size = check_size(k, width ?? k.limits.max_width)?
     // Only a builder with limits of its own can get here with 0.
     if size == 0 { fail refuse("range() arg 3 must not be zero") }
     let i: i64 = 0
@@ -80,13 +85,13 @@ pub fn KeyboardBuilder.adjust<B: std.Storable>(mut k: KeyboardBuilder<B>, sizes:
     // Sizes are checked when they are reached, before anything is moved: a failure changes nothing.
     let count: i64 = 0
     for row in k.markup { count += row.len().to_i64() }
-    let plan: Vec<i64> = [check_size(k, if sizes.len() == 0 { k.max_width } else { sizes[0] })?]
+    let plan: Vec<i64> = [check_size(k, if sizes.len() == 0 { k.limits.max_width } else { sizes[0] })?]
     let room = plan[0]
     let in_row: i64 = 0
     for _i in 0..count {
         if in_row >= room {
             let n = plan.len()
-            room = if sizes.len() == 0 { k.max_width } else if n < sizes.len() { sizes[n] } else if repeat { sizes[n % sizes.len()] } else { sizes[sizes.len() - 1] }
+            room = if sizes.len() == 0 { k.limits.max_width } else if n < sizes.len() { sizes[n] } else if repeat { sizes[n % sizes.len()] } else { sizes[sizes.len() - 1] }
             plan.push(check_size(k, room)?)
             in_row = 0
         }
@@ -112,12 +117,13 @@ pub fn KeyboardBuilder.attach<B: std.Clone + std.Storable>(mut k: KeyboardBuilde
 /// Inline keyboard. At most 8 buttons in a row and 100 in all.
 pub struct InlineKeyboardBuilder { priv keyboard: KeyboardBuilder<aiogram.types.InlineKeyboardButton>, priv options: InlineKeyboardOptions }
 /// Everything of `InlineKeyboardMarkup` besides the buttons.
+@derive(Copy)
 pub struct InlineKeyboardOptions {
     pub force_reply: Option<bool> = .None,
 }
 
 pub fn InlineKeyboardBuilder.new() -> InlineKeyboardBuilder {
-    InlineKeyboardBuilder { keyboard: KeyboardBuilder<aiogram.types.InlineKeyboardButton> { max_width: 8, min_width: 1, max_buttons: 100 }, options: InlineKeyboardOptions {} }
+    InlineKeyboardBuilder { keyboard: KeyboardBuilder.new<aiogram.types.InlineKeyboardButton>(max_width: 8, min_width: 1, max_buttons: 100), options: InlineKeyboardOptions {} }
 }
 /// Starts from rows that exist already. Fails when they break the limits.
 pub fn InlineKeyboardBuilder.with_rows(move rows: Vec<Vec<aiogram.types.InlineKeyboardButton>>) -> InlineKeyboardBuilder fails { aiogram.Error } {
@@ -176,7 +182,7 @@ pub struct ReplyKeyboardOptions {
 }
 
 pub fn ReplyKeyboardBuilder.new() -> ReplyKeyboardBuilder {
-    ReplyKeyboardBuilder { keyboard: KeyboardBuilder<aiogram.types.KeyboardButton> { max_width: 10, min_width: 1, max_buttons: 300 }, options: ReplyKeyboardOptions {} }
+    ReplyKeyboardBuilder { keyboard: KeyboardBuilder.new<aiogram.types.KeyboardButton>(max_width: 10, min_width: 1, max_buttons: 300), options: ReplyKeyboardOptions {} }
 }
 /// Starts from rows that exist already. Fails when they break the limits.
 pub fn ReplyKeyboardBuilder.with_rows(move rows: Vec<Vec<aiogram.types.KeyboardButton>>) -> ReplyKeyboardBuilder fails { aiogram.Error } {

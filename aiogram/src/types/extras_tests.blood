@@ -286,19 +286,19 @@ test "a copy is sent like any other request" {
 test "get_url of a message outside a topic" {
     for c in URLS {
         let m = Message { message_id: 10, chat: Chat { id: c.1, username: c.2.clone(), r#type: c.0.clone() }, ..plain() }
-        assert m.get_url(c.3) == c.4 && m.get_url(c.3, true) == c.4
+        assert m.get_url(force_private: c.3) == c.4 && m.get_url(force_private: c.3, include_thread_id: true) == c.4
     }
 }
 test "get_url of a message in a topic" {
     for c in TOPIC_URLS {
         let chat = Chat { id: -1001234567890, username: c.0.clone(), r#type: "supergroup", is_forum: .Some(true) }
         let m = Message { message_id: 10, chat: move chat, is_topic_message: .Some(true), message_thread_id: c.3, ..plain() }
-        assert m.get_url(c.1, c.2) == .Some(c.4.clone())
+        assert m.get_url(force_private: c.1, include_thread_id: c.2) == .Some(c.4.clone())
     }
 }
 test "a message without an id has no url" {
     let m = Message { message_id: 0, chat: Chat { id: -1001234567890, username: .Some("username"), r#type: "channel" }, ..plain() }
-    assert m.get_url() is .None && m.get_url(true, true) is .None
+    assert m.get_url() is .None && m.get_url(force_private: true, include_thread_id: true) is .None
 }
 test "html_text and md_text take the text or the caption" {
     let m = with_fields(r#""text":"test","entities":[{"type":"bold","offset":0,"length":4}]"#)?

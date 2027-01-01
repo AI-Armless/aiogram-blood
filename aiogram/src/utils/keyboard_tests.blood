@@ -51,7 +51,7 @@ test "add fills the last row" {
     }
 }
 test "a builder without limits puts each add on its own row" {
-    let b: KeyboardBuilder<aiogram.types.KeyboardButton> = KeyboardBuilder {}
+    let b = KeyboardBuilder.new<aiogram.types.KeyboardButton>()
     for one in many(42) { b.add([one.clone()]) }
     assert b.buttons().len() == 42 && b.rows().len() == 42
 }
