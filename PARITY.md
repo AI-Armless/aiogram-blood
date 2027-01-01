@@ -1,6 +1,8 @@
 # Parity with aiogram 3.34.0
 
-One section per module: what maps to what, and every difference. Filled in by whoever ports the module.
+One section per module: what maps to what, and every difference that is known.
+
+The reference is the released package 3.34.0. Changes made in the Python repository after the tag `v3.34.0` aren't here.
 
 ## types, methods, enums, client.bot (generated)
 - All 428 types, 194 methods, 38 unions, 38 enums and 189 shortcuts are generated from the live Python models.
