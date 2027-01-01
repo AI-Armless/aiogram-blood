@@ -33,6 +33,12 @@ pub fn Context.chat(c: Context) -> view types.Chat from { c } fails { Error } {
     c.message()?.chat
 }
 
+/// The command that [[filters.Command]] found (`MessageHandlerCommandMixin.command`): `ctx.command()?.args`.
+/// Fails with `.Misuse` in a handler without that filter.
+pub fn Context.command(c: Context) -> filters.CommandObject fails { Error } {
+    c.get<filters.CommandObject>("command") ?? fail .Misuse { message: "no filter for commands has passed" }
+}
+
 /// Data of the button (`CallbackQueryHandler.callback_data`). [[filters.CallbackQueryFilter]] has
 /// put it into `ctx.data` under the same name when it was packed by a callback data factory.
 pub fn Context.callback_data(c: Context) -> Option<view str> from { c } fails { Error } { c.callback_query()?.data.view_of() }

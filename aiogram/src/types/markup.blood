@@ -1,0 +1,12 @@
+/// A short way to fill in `reply_markup`.
+namespace aiogram.types
+
+/// What can be the `reply_markup` of a message you send.
+pub trait Markup { fn to_union(move x: Self) -> ReplyMarkupUnion }
+impl Markup for InlineKeyboardMarkup { fn to_union(move x: Self) -> ReplyMarkupUnion { .InlineKeyboardMarkup(move x) } }
+impl Markup for ReplyKeyboardMarkup { fn to_union(move x: Self) -> ReplyMarkupUnion { .ReplyKeyboardMarkup(move x) } }
+impl Markup for ReplyKeyboardRemove { fn to_union(move x: Self) -> ReplyMarkupUnion { .ReplyKeyboardRemove(move x) } }
+impl Markup for ForceReply { fn to_union(move x: Self) -> ReplyMarkupUnion { .ForceReply(move x) } }
+
+/// Value for the field `reply_markup`: `reply.reply_markup = aiogram.types.markup(aiogram.types.ReplyKeyboardRemove {})`.
+pub fn markup<M: Markup>(move x: M) -> Option<Ref<ReplyMarkupUnion>> { .Some(Ref.new(Markup.to_union(move x))) }

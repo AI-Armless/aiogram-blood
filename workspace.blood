@@ -1,6 +1,7 @@
 Workspace {
     members: [
-        "aiogram", "diffhost", "diff_dispatch", "diff_filters", "diff_fsm", "diff_modeling", "diff_text", "diff_world", "examples/*",
+        "aiogram", "diffhost", "diff_dispatch", "diff_filters", "diff_fsm", "diff_modeling", "diff_text", "diff_world",
+        "examples/*",
     ]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

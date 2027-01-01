@@ -1,0 +1,22 @@
+/// multi_file_bot/bot.py: handlers in files of their own.
+namespace bots.multi_file_bot
+
+layer App.Bot: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
+    /// The dispatcher is the root router. Every file in `handlers` makes one to attach to it.
+    fn routes(mut dp: aiogram.Router) {
+        dp.include_router(handlers.start.router())
+        dp.include_router(handlers.echo.router())
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        match name {
+            "start" => handlers.start.start(ctx)?,
+            "echo" => handlers.echo.echo(ctx)?,
+            _ => return .Unhandled,
+        }
+        .Done
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live, App.Bot } { bots.poll() }
+}

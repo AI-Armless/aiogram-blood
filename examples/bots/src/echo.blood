@@ -1,6 +1,7 @@
-/// echo_bot.py
+/// echo_bot.py: greets you and repeats what you send.
 namespace bots.echo
 
+/// The handlers of the bot. They are registered by name, and `handle` runs the one of a name.
 layer App.Echo: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
     fn routes(mut dp: aiogram.Router) {
         dp.message.register("start", [aiogram.filters.command_start()])
@@ -16,18 +17,21 @@ layer App.Echo: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
     }
 }
 
+/// Receives messages with the `/start` command.
 fn start(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     let user = ctx.from_user() ?? return
+    // Most event objects have shortcuts for the methods that make sense for them. `message.answer(..)` fills in the
+    // chat; the long way is `ctx.bot.send_message(chat_id: .., text: ..)`.
     let name = aiogram.HTML.bold(user.full_name())
     let _ = ctx.message()?.answer("Hello, $name!").emit(ctx.bot)?
 }
 
-/// Sends a copy of any message back.
+/// Sends a copy of any message back: text, photos, stickers and so on.
 fn echo(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     let message = ctx.message()?
     match (try message.send_copy(.Id(message.chat.id))) {
         .Ok(copy) => { let _ = copy.clone().emit(ctx.bot)? },
-        // Not every type of message can be copied.
+        // But not every type of message can be copied.
         .Err(_) => { let _ = message.answer("Nice try!").emit(ctx.bot)? },
     }
 }

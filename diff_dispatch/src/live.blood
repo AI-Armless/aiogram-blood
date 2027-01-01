@@ -57,7 +57,7 @@ layer Log.Lines: std.Log needs { std.sys.Stdio } {
 priv layer Parts = { std.tasks.PoolTasks, Log.Lines, aiogram.fsm.EventIsolation.Disabled, Storage.Nothing, Session.Quiet, App.Slow }
 
 /// Arguments: `polling` or `webhook`, and the shutdown timeout in seconds, `-1` for none.
-pub fn main() fails { aiogram.Error, std.sys.IoError, http.RouteConflict } {
+pub fn main() fails { aiogram.Error } {
     provide { std.sys.Host, Parts } {
         let args = std.os.args()
         let seconds = std.num.parse_i64(args[1]) ?? -1

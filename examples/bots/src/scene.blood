@@ -1,0 +1,175 @@
+/// scene.py: the form of `form.blood` made of scenes.
+///
+/// A scene is a state with handlers of its own and actions for entering and leaving it. It is a value here: names of
+/// events, handlers and filters, and what to do `after` a handler. The handlers themselves are in `App.Form`, like any others.
+namespace bots.scene
+
+const CANCEL: str = "❌ Cancel"
+const BACK: str = "🔙 Back"
+
+fn text_is(word: str) -> aiogram.Filter { .Magic(aiogram.magic.F.path("text").casefold().eq(aiogram.magic.casefold(word))) }
+
+/// Handles the cancel and back buttons: a base for scenes that have them.
+fn cancellable() -> aiogram.fsm.Scene {
+    // Handlers of the base go first. By default they are the last, and a scene that takes any text would take
+    // "Cancel", too: that is why the buttons of the original don't work.
+    let s = aiogram.fsm.Scene.new("CancellableScene", attrs_resolver: .Some(.ReversedMroUnique))
+    s.on("message", "cancel", [text_is(CANCEL)], after: .Some(.Exit))
+    s.on("message", "back", [text_is(BACK)], after: .Some(.Back))
+    move s
+}
+
+/// Asks the user's name.
+fn name_scene() -> aiogram.fsm.Scene {
+    let s = aiogram.fsm.Scene.new("NameScene", state: .Some("name"), bases: [cancellable()])
+    // Runs when a user enters the scene. Different types of updates that start the scene are supported.
+    s.on_enter("message", "name.enter")
+    s.on_enter("callback_query", "name.enter_callback")
+    // Runs when a user leaves the scene for another one.
+    s.on_leave("message", "name.leave")
+    s.on("message", "name.input", [], after: .Some(.Goto("like_bots")))
+    move s
+}
+
+/// Asks whether the user likes to write bots.
+fn like_bots_scene() -> aiogram.fsm.Scene {
+    let s = aiogram.fsm.Scene.new("LikeBotsScene", state: .Some("like_bots"), bases: [cancellable()])
+    s.on_enter("message", "like_bots.enter")
+    s.on("message", "like_bots.yes", [text_is("yes")], after: .Some(.Goto("language")))
+    s.on("message", "like_bots.no", [text_is("no")], after: .Some(.Exit))
+    s.on("message", "like_bots.unknown")
+    move s
+}
+
+/// Asks what language the user prefers.
+fn language_scene() -> aiogram.fsm.Scene {
+    let s = aiogram.fsm.Scene.new("LanguageScene", state: .Some("language"), bases: [cancellable()])
+    s.on_enter("message", "language.enter")
+    s.on("message", "language.python", [text_is("python")], after: .Some(.Exit))
+    s.on("message", "language.input", [], after: .Some(.Exit))
+    move s
+}
+
+/// Handles all messages that are not handled by other scenes: it has no state, so it is for users who have none.
+fn default_scene() -> aiogram.fsm.Scene {
+    let s = aiogram.fsm.Scene.new(
+        "DefaultScene",
+        reset_data_on_enter: .Some(true),
+        reset_history_on_enter: .Some(true),
+        // Handle callback queries even if the user is in any scene.
+        callback_query_without_state: .Some(true),
+    )
+    s.after("message", [text_is("demo")], .Goto("name"))
+    s.on("message", "default.demo", [aiogram.filters.command("demo")])
+    s.on("callback_query", "default.start", [.Magic(aiogram.magic.F.path("data").eq("start"))], after: .Some(.Goto("name")))
+    // The same handler answers messages and runs when a user enters the scene.
+    s.on_enter("message", "default.hello")
+    s.on("message", "default.hello")
+    move s
+}
+
+layer App.Form: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage, std.sys.Clock } {
+    // No routes here: `App.Scenes` in `main` adds those of the scenes.
+    fn routes(mut _dp: aiogram.Router) {}
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        match name {
+            "default.start" => start_form(ctx)?,
+            "name.enter_callback" => {
+                let _ = ctx.callback_query()?.answer().emit(ctx.bot)?
+                ask_name(ctx, button_message(ctx)?)?
+            },
+            _ => return handle_message(name, ctx, ctx.message()?)?,
+        }
+        .Done
+    }
+}
+
+fn handle_message(name: str, ctx: aiogram.Context, message: aiogram.types.Message) -> aiogram.Outcome
+    needs { aiogram.client.Session, aiogram.fsm.Storage, std.sys.Clock } fails { aiogram.Error }
+{
+    // The state and the data of the user: what Python reaches through `self.wizard`.
+    let state = ctx.fsm()?
+    let text = message.text.clone() ?? ""
+    match name {
+        "cancel" => say(ctx, message, "Cancelled.", no_keyboard())?,
+        "back" => say(ctx, message, "Back.")?,
+
+        "default.demo" => {
+            let button = aiogram.types.InlineKeyboardButton { text: "Go to form", callback_data: .Some("start") }
+            say(ctx, message, "Demo started", aiogram.types.markup(aiogram.types.InlineKeyboardMarkup { inline_keyboard: [[move button]] }))?
+        },
+        "default.hello" => say(ctx, message, "Start demo?\nYou can also start demo via command /demo", keyboard([["Demo"]]))?,
+
+        "name.enter" => ask_name(ctx, message)?,
+        "name.leave" => {
+            let user = state.get_value<str>("name")? ?? "Anonymous"
+            say(ctx, message, "Nice to meet you, ${aiogram.HTML.quote(user)}!")?
+        },
+        "name.input" => state.put("name", message.text)?,
+
+        "like_bots.enter" => say(ctx, message, "Did you like to write bots?", keyboard([["Yes", "No"], [BACK, CANCEL]]))?,
+        "like_bots.yes" => { let _ = message.reply("Cool! I'm too!").emit(ctx.bot)? },
+        "like_bots.no" => say(ctx, message, "Not bad not terrible.\nSee you soon.", no_keyboard())?,
+        "like_bots.unknown" => say(ctx, message, "I don't understand you :(")?,
+
+        "language.enter" => say(ctx, message, "What language do you prefer?", keyboard([[BACK, CANCEL]]))?,
+        "language.python" => {
+            say(ctx, message, "Python, you say? That's the language that makes my circuits light up! 😉")?
+            show_results(ctx, message, text)?
+        },
+        "language.input" => show_results(ctx, message, text)?,
+        _ => return .Unhandled,
+    }
+    .Done
+}
+
+/// The message with the button that was pressed.
+fn button_message(ctx: aiogram.Context) -> aiogram.types.Message fails { aiogram.Error } {
+    match ctx.callback_message()? {
+        .Some(.Message(m)) => m.clone(),
+        // Telegram doesn't show bots messages that are too old.
+        _ => fail .Misuse { message: "The message isn't accessible" },
+    }
+}
+
+fn start_form(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let answer = ctx.callback_query()?.answer()
+    answer.cache_time = .Some(0)
+    let _ = answer.emit(ctx.bot)?
+    let _ = button_message(ctx)?.delete_reply_markup().emit(ctx.bot)?
+}
+
+fn ask_name(ctx: aiogram.Context, message: aiogram.types.Message) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    say(ctx, message, "Hi there! What's your name?", keyboard([[CANCEL]]))?
+}
+
+fn show_results(ctx: aiogram.Context, message: aiogram.types.Message, language: str)
+    needs { aiogram.client.Session, aiogram.fsm.Storage, std.sys.Clock } fails { aiogram.Error }
+{
+    let name = ctx.fsm()?.get_value<str>("name")? ?? ""
+    let text = "I'll keep in mind that, ${aiogram.HTML.quote(name)}, you like to write bots with ${aiogram.HTML.quote(language)}."
+    say(ctx, message, text, no_keyboard())?
+}
+
+fn say(ctx: aiogram.Context, message: aiogram.types.Message, text: str, move markup: Option<aiogram.types.Ref<aiogram.types.ReplyMarkupUnion>> = .None)
+    needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error }
+{
+    let reply = message.answer(text.clone())
+    reply.reply_markup = move markup
+    let _ = reply.emit(ctx.bot)?
+}
+
+/// Rows of buttons under the field for messages.
+fn keyboard(rows: [Vec<str>]) -> Option<aiogram.types.Ref<aiogram.types.ReplyMarkupUnion>> {
+    let buttons: Vec<Vec<aiogram.types.KeyboardButton>> = [[aiogram.types.KeyboardButton { text: t.clone() } for t in row] for row in rows]
+    aiogram.types.markup(aiogram.types.ReplyKeyboardMarkup { keyboard: move buttons, resize_keyboard: .Some(true) })
+}
+fn no_keyboard() -> Option<aiogram.types.Ref<aiogram.types.ReplyMarkupUnion>> { aiogram.types.markup(aiogram.types.ReplyKeyboardRemove {}) }
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live } {
+        // There should be only one registry of scenes in a program.
+        let scenes = aiogram.fsm.SceneRegistry.new([default_scene(), name_scene(), like_bots_scene(), language_scene()]) catch { e => return bots.exit_code(.Err(e)) }
+        provide { App.Form, aiogram.App.Scenes(scenes) } { bots.poll(.None) }
+    }
+}

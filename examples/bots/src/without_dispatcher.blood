@@ -1,0 +1,26 @@
+/// without_dispatcher.py: sends one message and ends.
+///
+/// `blood run bots.without_dispatcher.main -- --token 42:TOKEN --chat-id 1 -m "Hi!"`
+namespace bots.without_dispatcher
+
+@derive(cli.Command)
+@cli.Command(name: "without_dispatcher")
+struct Args {
+    @cli.Command(help: "Telegram Bot API Token") token: Option<str>,
+    @cli.Command(help: "Target chat id") chat_id: Option<i64>,
+    @cli.Command(short: "m", help: "Message text to sent", default: "Hello, World!") message: str,
+}
+
+/// A bot needs no dispatcher to make requests, only a session.
+fn send(args: Args) needs { aiogram.client.Session, std.sys.Clock, std.sys.Env } fails { aiogram.Error } {
+    let bot = aiogram.Bot.new(args.token ?? "", bots.bot_options())?
+    let chat_id: Option<aiogram.types.ChatIdUnion> = args.chat_id.map() { move id => .Id(id) }
+    let _ = bot.send_message(chat_id: chat_id, text: args.message.clone())?
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { std.sys.Host, http.Client.Reactor(bots.client_config()), bots.Live } {
+        let args: Args = cli.parse_self<Args>() catch { u => return cli.report(u) }
+        bots.exit_code(try send(args))
+    }
+}

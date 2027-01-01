@@ -1,0 +1,21 @@
+/// own_filter.py: a filter of your own.
+namespace bots.own_filter
+
+/// Passes for messages with exactly this text.
+fn my_filter(ctx: aiogram.Context, my_text: str) -> bool fails { aiogram.Error } { ctx.message()?.text == .Some(my_text.clone()) }
+
+layer App.OwnFilter: aiogram.App {
+    fn routes(mut dp: aiogram.Router) { dp.message.register("my_handler", [.Custom("says hello")]) }
+    /// Filters are names, like handlers. Each name is one `MyFilter(..)` of Python, arguments included.
+    fn check(name: str, mut ctx: aiogram.Context) -> bool fails { aiogram.Error } {
+        match name {
+            "says hello" => my_filter(ctx, "hello")?,
+            _ => false,
+        }
+    }
+    fn handle(name: str, mut _ctx: aiogram.Context) -> aiogram.Outcome { if name == "my_handler" { .Done } else { .Unhandled } }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live, App.OwnFilter } { bots.poll() }
+}

@@ -14,3 +14,12 @@ pub fn is_not_member_type(m: aiogram.types.ChatMemberUnion) -> bool { m is .Left
 pub fn is_chat_member(m: aiogram.types.ChatMemberUnion) -> bool { match m { .Restricted(r) => r.is_member, _ => is_member_type(m) } }
 /// Reads a chat member from JSON by its `status` (`ChatMemberAdapter`).
 pub fn parse_chat_member(json: str) -> aiogram.types.ChatMemberUnion fails { std.json.Bad } { std.json.decode(json)? }
+
+/// `member.status` of any chat member: `creator`, `administrator`, `member`, `restricted`, `left` or `kicked`.
+pub fn aiogram.types.ChatMemberUnion.status(m: aiogram.types.ChatMemberUnion) -> view str from { m } {
+    match m { .Owner(x) => x.status, .Administrator(x) => x.status, .Member(x) => x.status, .Restricted(x) => x.status, .Left(x) => x.status, .Banned(x) => x.status }
+}
+/// `member.user` of any chat member.
+pub fn aiogram.types.ChatMemberUnion.user(m: aiogram.types.ChatMemberUnion) -> view aiogram.types.User from { m } {
+    match m { .Owner(x) => x.user, .Administrator(x) => x.user, .Member(x) => x.user, .Restricted(x) => x.user, .Left(x) => x.user, .Banned(x) => x.user }
+}

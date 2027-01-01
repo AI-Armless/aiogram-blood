@@ -427,3 +427,36 @@ test "on threads: a handler stops polling, many times over" {
         }
     }
 }
+
+/// Refuses to say twice who the bot is.
+layer Session.OneGetMe: aiogram.client.Session needs { aiogram.client.Session } {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn send(bot: aiogram.Bot, request: aiogram.client.Request, timeout: std.time.Duration) -> aiogram.client.RawResponse fails { aiogram.Error } {
+        if request.method == "getMe" && asked.fetch_add(1, .AcqRel) > 0 { fail .Misuse { message: "getMe again" } }
+        aiogram.client.Session.send(bot, request, timeout)?
+    }
+    ..
+}
+
+/// Says who the bot is.
+layer App.Names: aiogram.App needs { std.Log, aiogram.client.Session, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) { dp.message.register("names") }
+    fn handle(_name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        say("I am ${std.text.join(ctx.bot.usernames()?, ", ")}")
+        .Done
+    }
+}
+
+test "handlers know the bot from the getMe at the start" {
+    provide {
+        std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Sim, std.sys.Signals.Test, aiogram.fsm.EventIsolation.Disabled, Storage.Nothing,
+        Session.Scripted(["[${text_update(1, "a")},${text_update(2, "b")}]"], 0, ME),
+    } {
+        provide { Session.OneGetMe } {
+            provide { App.Names } {
+                let ran = drive(aiogram.PollingOptions {}, ["42:TEST"], 1000)?
+                assert ran.log.split("I am tbot").len() == 3 && !ran.log.contains("getMe again")
+            }
+        }
+    }
+}

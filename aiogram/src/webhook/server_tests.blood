@@ -151,6 +151,25 @@ test "the IP filter" {
     }
 }
 
+/// Answers with the number of the route and the body.
+layer Routes.Site: aiogram.webhook.Routes needs { std.Log } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Post, "/slow", 7, http.RoutePolicy { body_plan: .Worker {} })?
+    }
+    fn handle(mut req: http.Request) -> http.Response { .ok("page ${req.route_id()} ${std.text.from_utf8_lossy(req.body_bytes())}") }
+}
+
+test "pages of your own beside the webhook" {
+    provide { Around, Updates.Fixed("text"), aiogram.webhook.App.Webhook([waiting()?, waiting("/other")?]), Routes.Site } {
+        provide { aiogram.webhook.App.WithRoutes } {
+            assert shown(http.call(.Get, "/")).ends_with("\npage 0 ") && shown(http.call(.Post, "/slow", "", "x")).ends_with("\npage 7 x")
+            assert shown(http.call(.Post, "/other", "", "{}")).contains("name=\"method\"")
+            assert http.call(.Get, "/webhook").status == 405 && http.call(.Get, "/nowhere").status == 404
+        }
+    }
+}
+
 // The whole server on a real socket
 
 layer App.Echo: aiogram.App needs { std.Log, std.tasks.Tasks, std.sys.Clock } {
@@ -251,5 +270,48 @@ test "a server on a socket: answers, background work, secrets, callbacks and the
         // Two answers went with the response or nowhere, two were requested.
         assert log.split("call sendMessage").len() == 3
         assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+test "a server on a socket with pages, which need workers" {
+    provide { Machine, tls.Disabled, Routes.Site } {
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ports)
+        let handles: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move handles) { move h => h.release() }
+        let got = ""
+        let bots = [aiogram.webhook.RequestHandler.simple("/go", bot()?)]
+        scope {
+            let client = fork {
+                let port = ports.recv() ?? 0
+                let all = "${post(port, "/slow", "hi")}\n${post(port, "/go", "later")}"
+                if (try handles.recv()).ok() is .Some(h) {
+                    h.shutdown()
+                    h.release()
+                }
+                move all
+            }
+            let options = aiogram.webhook.ServeOptions { port: 0, addr: http.LOOPBACK, tasks_shutdown_timeout: .Some(std.time.seconds(5)) }
+            let served = try aiogram.webhook.serve_over(aiogram.Dispatcher.new(), bots, options, .None, { h =>
+                let _ = ports.try_send(h.port())
+                match move handles.try_send(h.share()) {
+                    .Ok(_) => {},
+                    .Err(.Full { item }) | .Err(.Closed { item }) => item.release(),
+                }
+            })
+            got = std.tasks.Task.join_ok(move client)
+            assert served is .Ok(_)
+        }
+        assert got.contains("page 7 {\"update_id\":1") && got.ends_with("\r\n\r\n{}") && said().contains("handled later")
+    }
+}
+
+test "a bad certificate is reported before anything starts" {
+    provide { Machine, tls.Disabled, aiogram.webhook.Routes.None } {
+        let broken = aiogram.webhook.Certificate { chain: b"no".to_vec(), private_key: [] }
+        let result = try aiogram.webhook.serve_app(aiogram.Dispatcher.new(), [], aiogram.webhook.ServeOptions { port: 0 }, .Some(move broken))
+        assert result is .Err(.Raised { class, .. }) && class == "SSLError"
+        assert said() == ""
+        assert (try aiogram.webhook.Certificate.load("/nowhere/cert.pem", "/nowhere/key.pem")) is .Err(.File { path, .. }) && path == "/nowhere/cert.pem"
     }
 }

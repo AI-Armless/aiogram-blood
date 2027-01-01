@@ -149,19 +149,31 @@ pub fn extract_command(text: str) -> Option<CommandObject> {
     })
 }
 
-pub fn Command.check(c: Command, mut ctx: aiogram.Context) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Command.check(c: Command, mut ctx: aiogram.Context) -> bool needs { aiogram.App, aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     let text: str = match ctx.message() catch { _ => return false } {
         m => if m.text is .Some(t) && t != "" { t.clone() } else { m.caption.clone() ?? "" },
     }
     if text.is_empty() { return false }
-    let .Some((found, extra)) = c.parse(text, { => ctx.bot.usernames()? })? else { return false }
+    let .Some((found, extra)) = c.parse_with(text, { => own_names(mut ctx.bot)? }, { name, value => aiogram.magic.call_app(name, value) })? else { return false }
     ctx.put("command", found)
     if extra is .Dict { .. } { aiogram.magic.merge_into(extra, mut ctx.data) }
     true
 }
+/// The bot remembers the answer of `getMe` for the rest of the update, and polling and webhooks for the next ones.
+priv fn own_names(mut bot: aiogram.Bot) -> Vec<str> needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    bot = bot.clone().connected()?
+    bot.usernames()?
+}
 /// Reads the command in `text` and checks it (`Command.parse_command`). `usernames` is asked only when
-/// the command mentions a bot. Gives the command and the value of the magic filter.
+/// the command mentions a bot. Gives the command and the value of the magic filter, which can't use functions of
+/// [[aiogram.App.magic]] here.
 pub fn Command.parse(c: Command, text: str, usernames: () -> Vec<str> fails E) -> Option<(CommandObject, aiogram.magic.Py)> fails { aiogram.Error, E } {
+    c.parse_with(text, { => usernames()? }, { name, _ => .Err(.Misuse { message: "the magic function `$name` can only run in a filter of a handler" }) })?
+}
+/// [[Command.parse]] with functions for the magic filter.
+pub fn Command.parse_with(
+    c: Command, text: str, usernames: () -> Vec<str> fails E, named: (str, std.json.Value) -> Result<std.json.Value, aiogram.Error>,
+) -> Option<(CommandObject, aiogram.magic.Py)> fails { aiogram.Error, E } {
     if c.broken is .Some(why) { fail aiogram.Error.Raised { class: "ValueError", message: why.clone() } }
     let .Some(found) = extract_command(text) else { return .None }
     if !c.prefix.contains(found.prefix) { return .None }
@@ -173,7 +185,7 @@ pub fn Command.parse(c: Command, text: str, usernames: () -> Vec<str> fails E) -
     if !c.accepts(mut found)? { return .None }
     if c.start is .Some(link) && !follow_link(link, mut found) { return .None }
     let .Some(magic) = c.magic else { return .Some((move found, .None)) }
-    let result = magic.resolve_value(found.to_py())?
+    let result = magic.resolve_with(found.to_py(), named)?
     if !result.is_truthy() { return .None }
     found.magic_result = .Some(result.to_json())
     .Some((move found, move result))
