@@ -91,3 +91,16 @@ test "a handler's commands are in its flags" {
     let .Some(infos) = all else { assert false; return }
     assert infos.len() == 2 && infos[0].commands == ["start"] && infos[1].prefix == "!"
 }
+
+/// Has a function for magic filters.
+layer App.EvenOnly: aiogram.App {
+    fn routes(mut _dp: aiogram.Router) {}
+    fn handle(_name: str, mut _ctx: aiogram.Context) -> aiogram.Outcome { .Unhandled }
+    fn magic(_name: str, value: std.json.Value) -> std.json.Value { .Bool((std.num.parse_u64(value.as_str() ?? "") ?? 1) % 2 == 0) }
+}
+test "the magic filter of a command calls functions of the program" {
+    provide { std.sys.Clock.Fixed, aiogram.client.Session.Offline, App.EvenOnly } {
+        let even = aiogram.filters.command("n", magic: .Some(aiogram.magic.F.path("args").func("is_even")))
+        assert passes(even, "/n 42")? && !passes(even, "/n 41")? && !passes(even, "/n")?
+    }
+}

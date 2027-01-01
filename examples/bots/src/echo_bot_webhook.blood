@@ -1,0 +1,57 @@
+/// echo_bot_webhook.py: takes updates from Telegram by HTTP, behind a reverse proxy (nginx, traefik, ingress etc.).
+namespace bots.echo_bot_webhook
+
+/// Bind localhost only to prevent any external access.
+const WEB_SERVER_HOST: u32 = http.LOOPBACK
+/// Port for incoming requests from the reverse proxy. Should be any available port.
+const WEB_SERVER_PORT: u16 = 8080
+
+/// Path on which Telegram will send requests.
+const WEBHOOK_PATH: str = "/webhook"
+/// Secret key to validate requests from Telegram (optional).
+const WEBHOOK_SECRET: str = "my-secret"
+/// Where Telegram finds the proxy: a public DNS name with HTTPS support.
+const BASE_WEBHOOK_URL: str = "https://aiogram.dev"
+
+layer App.EchoWebhook: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) {
+        // Runs once, when the server starts.
+        dp.startup.push("set_webhook")
+        dp.message.register("start", [aiogram.filters.command_start()])
+        dp.message.register("echo")
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        match name {
+            "start" => start(ctx)?,
+            // The same handler as in `echo.blood`: it doesn't matter to it how the updates arrive.
+            "echo" => bots.echo.echo(ctx)?,
+            _ => return .Unhandled,
+        }
+        .Done
+    }
+    fn on_startup(name: str, mut ctx: aiogram.LifecycleContext) fails { aiogram.Error } {
+        if name == "set_webhook" {
+            // If you have a self-signed SSL certificate, you need to send it to Telegram: see `echo_bot_webhook_ssl.blood`.
+            let _ = ctx.bot.set_webhook(url: "$BASE_WEBHOOK_URL$WEBHOOK_PATH", secret_token: .Some(WEBHOOK_SECRET))?
+        }
+    }
+}
+
+/// Receives messages with the `/start` command.
+fn start(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let user = ctx.from_user() ?? return
+    let _ = ctx.message()?.answer("Hello, ${aiogram.utils.markdown.hbold([user.full_name()])}!").emit(ctx.bot)?
+}
+
+fn serve() needs {
+    aiogram.App, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, std.Log, std.tasks.Tasks,
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals,
+} fails { aiogram.Error } {
+    // `RequestHandler.simple` is for one bot, `RequestHandler.token_based` for many (see `multibot.blood`).
+    let handler = aiogram.webhook.RequestHandler.simple(WEBHOOK_PATH, bots.bot()?, .Some(WEBHOOK_SECRET))
+    aiogram.webhook.serve(aiogram.Dispatcher.new(), [handler], addr: WEB_SERVER_HOST, port: WEB_SERVER_PORT)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live, App.EchoWebhook } { bots.exit_code(try serve()) }
+}

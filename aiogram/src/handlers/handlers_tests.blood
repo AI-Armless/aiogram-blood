@@ -58,3 +58,18 @@ test "error" {
     c.error = .Some(aiogram.types.Ref.new(aiogram.Error.Api(aiogram.ApiError { kind: .BadRequest, method: "sendMessage", message: "no" })))
     assert c.exception_name()? == "TelegramBadRequest" && c.exception_message()? == "Telegram server says - no"
 }
+test "command" {
+    let c = event("message", r#"{"message_id":42,"date":1,"chat":{"id":43,"type":"private"},"text":"/age 42"}"#)?
+    assert (try c.command()) is .Err(.Misuse { .. })
+    c.put("command", aiogram.filters.extract_command("/age 42") ?? aiogram.filters.CommandObject {})
+    assert c.command()?.command == "age" && c.command()?.args == .Some("42")
+}
+test "data of a lifecycle callback" {
+    let bot = aiogram.Bot.new("42:TEST")?
+    let c = aiogram.LifecycleContext { bot: bot.clone(), bots: [bot.clone()], data: aiogram.data("port", 8080i64) }
+    assert c.get<i64>("port") == .Some(8080) && c.get<str>("port") is .None && c.get<i64>("host") is .None
+}
+test "a short reply_markup" {
+    let remove = aiogram.types.ReplyKeyboardRemove {}
+    assert aiogram.types.markup(remove.clone()) == .Some(aiogram.types.Ref.new(.ReplyKeyboardRemove(remove)))
+}

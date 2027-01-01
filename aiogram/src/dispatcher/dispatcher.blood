@@ -106,7 +106,7 @@ pub fn Dispatcher.feed_update(
     dp: Dispatcher, bot: Bot, move update: types.Update, data: Map<str, std.json.Value> = Map.new(),
 ) -> Outcome needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log } {
     let raw = std.json.Value.parse(std.json.encode(update)) ?? .Null
-    let (outcome, _) = run_update(dp, bot, move update, move raw, data, .NotPolling)
+    let (outcome, _, _) = run_update(dp, bot, move update, move raw, data, .NotPolling)
     move outcome
 }
 
@@ -117,20 +117,27 @@ pub fn Dispatcher.feed_update(
 pub fn Dispatcher.feed_raw_update(
     dp: Dispatcher, bot: Bot, text: str, data: Map<str, std.json.Value> = Map.new(),
 ) -> Outcome needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log } {
+    let (outcome, _) = dp.feed_and_learn(bot, text, data)
+    move outcome
+}
+/// [[Dispatcher.feed_raw_update]] that also gives the bot as the update left it: it may have met its `getMe`.
+fn Dispatcher.feed_and_learn(
+    dp: Dispatcher, bot: Bot, text: str, data: Map<str, std.json.Value>,
+) -> (Outcome, Bot) needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log } {
     match validate_update(dp, bot, text, data) {
         .Some((update, raw)) => {
             let id = update.update_id
-            let (outcome, _) = run_update(dp, bot, move update, move raw, data, .NotPolling)
+            let (outcome, _, after) = run_update(dp, bot, move update, move raw, data, .NotPolling)
             log_failure(outcome, id, bot)
-            move outcome
+            (move outcome, move after)
         },
-        .None => .Unhandled,
+        .None => (.Unhandled, bot.clone()),
     }
 }
 
 priv fn run_update(
     dp: Dispatcher, bot: Bot, move update: types.Update, move raw: std.json.Value, data: Map<str, std.json.Value>, polling: PollingStop,
-) -> (Outcome, PollingStop) needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log } {
+) -> (Outcome, PollingStop, Bot) needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log } {
     let timer = std.time.Timer.start()
     let id = update.update_id
     let ctx = Context {
@@ -139,7 +146,7 @@ priv fn run_update(
     let outcome = dp.through_errors(mut ctx)
     let word = if outcome is .Unhandled | .Failed(_) | .Skip | .Cancel { "not handled" } else { "handled" }
     std.Log.log(.Info, loggers.EVENT, "Update id=$id is $word. Duration ${timer.elapsed_ms()} ms by bot id=${bot.id()}")
-    (move outcome, ctx.polling)
+    (move outcome, ctx.polling, ctx.bot.clone())
 }
 
 /// The update and its JSON, or `.None` after reporting one that can't be read.

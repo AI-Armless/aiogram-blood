@@ -1,0 +1,156 @@
+/// quiz_scene.py: a quiz in one scene, which the user enters again for every question.
+namespace bots.quiz_scene
+
+/// A question with answers to choose from.
+struct Question {
+    text: str,
+    answers: Vec<str>,
+    correct_answer: str,
+}
+
+/// Fake data, in real application you should use a database or something else.
+fn questions() -> Vec<Question> {
+    [
+        Question { text: "What is the capital of France?", answers: ["Paris", "London", "Berlin", "Madrid"], correct_answer: "Paris" },
+        Question { text: "What is the capital of Spain?", answers: ["Paris", "London", "Berlin", "Madrid"], correct_answer: "Madrid" },
+        Question { text: "What is the capital of Germany?", answers: ["Paris", "London", "Berlin", "Madrid"], correct_answer: "Berlin" },
+        Question { text: "What is the capital of England?", answers: ["Paris", "London", "Berlin", "Madrid"], correct_answer: "London" },
+        Question { text: "What is the capital of Italy?", answers: ["Paris", "London", "Berlin", "Rome"], correct_answer: "Rome" },
+    ]
+}
+
+/// Users in the quiz have the state `quiz`. Handlers are tried in this order.
+fn quiz_scene() -> aiogram.fsm.Scene {
+    let text = aiogram.magic.F.path("text")
+    let s = aiogram.fsm.Scene.new("QuizScene", state: .Some("quiz"))
+    s.on_enter("message", "quiz.enter")
+    s.on_exit("message", "quiz.exit")
+    s.on("message", "quiz.back", [.Magic(text.clone().eq("🔙 Back"))])
+    s.on("message", "quiz.leave", [.Magic(text.clone().eq("🚫 Exit"))])
+    s.on("message", "quiz.answer", [.Magic(text)])
+    s.on("message", "quiz.unknown")
+    move s
+}
+
+layer App.Quiz: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage, std.sys.Clock, std.Log } {
+    fn routes(mut dp: aiogram.Router) {
+        let quiz_router = aiogram.Router.new("quiz_router")
+        // The handler that starts the quiz is made by the scene.
+        quiz_router.message.register(quiz_scene().as_handler(), [aiogram.filters.command("quiz")])
+        quiz_router.message.register("start", [aiogram.filters.command("start")])
+        dp.include_router(move quiz_router)
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        // Moving between scenes runs their handlers, which are in this layer: that is why it provides itself.
+        provide { App.Quiz } { play(name, mut ctx)? }
+    }
+}
+
+fn play(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome
+    needs { aiogram.App, aiogram.client.Session, aiogram.fsm.Storage, std.sys.Clock, std.Log } fails { aiogram.Error }
+{
+    match name {
+        "start" => {
+            aiogram.fsm.scenes.close(mut ctx)?
+            let reply = ctx.message()?.answer("Hi! This is a quiz bot. To start the quiz, use the /quiz command.")
+            reply.reply_markup = aiogram.types.markup(aiogram.types.ReplyKeyboardRemove {})
+            let _ = reply.emit(ctx.bot)?
+        },
+        "quiz.enter" => ask(mut ctx)?,
+        "quiz.exit" => summarize(ctx)?,
+        "quiz.back" => back(mut ctx)?,
+        "quiz.leave" => aiogram.fsm.wizard.exit(mut ctx)?,
+        "quiz.answer" => answer(mut ctx)?,
+        "quiz.unknown" => { let _ = ctx.message()?.answer("Please select an answer.").emit(ctx.bot)? },
+        _ => return .Unhandled,
+    }
+    .Done
+}
+
+/// Runs when the user enters the scene: shows the current question and its answers.
+fn ask(mut ctx: aiogram.Context) needs { aiogram.App, aiogram.client.Session, aiogram.fsm.Storage, std.sys.Clock, std.Log } fails { aiogram.Error } {
+    // An argument of the scene: who enters it can pass it, see `answer`.
+    let step = ctx.get<u64>("step") ?? 0
+    // This is the first step, so we should greet the user.
+    if step == 0 { let _ = ctx.message()?.answer("Welcome to the quiz!").emit(ctx.bot)? }
+
+    let all = questions()
+    // The questions are over.
+    if step >= all.len() { return aiogram.fsm.wizard.exit(mut ctx)? }
+
+    let keyboard = aiogram.utils.keyboard.ReplyKeyboardBuilder.new()
+    for a in all[step].answers { keyboard.button(text: a.clone()) }
+    if step > 0 { keyboard.button(text: "🔙 Back") }
+    keyboard.button(text: "🚫 Exit")
+    keyboard.adjust([2])?
+
+    ctx.fsm()?.put("step", step)?
+    let question = ctx.message()?.answer(all[step].text.clone())
+    question.reply_markup = aiogram.types.markup(keyboard.as_markup(resize_keyboard: .Some(true)))
+    let _ = question.emit(ctx.bot)?
+}
+
+/// Remembers the answer and goes on to the next question.
+fn answer(mut ctx: aiogram.Context) needs { aiogram.App, aiogram.fsm.Storage, std.Log } fails { aiogram.Error } {
+    let state = ctx.fsm()?
+    let step = state.get_value<u64>("step")? ?? 0
+    let answers = state.get_value<Map<str, str>>("answers")? ?? Map.new()
+    answers.insert("$step", ctx.message()?.text.clone() ?? "")
+    state.put("answers", answers)?
+
+    aiogram.fsm.wizard.retake(mut ctx, aiogram.data("step", step + 1))?
+}
+
+/// Returns to the previous question.
+fn back(mut ctx: aiogram.Context) needs { aiogram.App, aiogram.fsm.Storage, std.Log } fails { aiogram.Error } {
+    let step = ctx.fsm()?.get_value<u64>("step")? ?? 0
+    // Before the first question there is nothing, so we just exit the quiz.
+    if step == 0 { return aiogram.fsm.wizard.exit(mut ctx)? }
+    aiogram.fsm.wizard.back(mut ctx, aiogram.data("step", step - 1))?
+}
+
+/// Runs when the user exits the scene: counts the answers, shows the summary and forgets the answers.
+fn summarize(ctx: aiogram.Context) needs { aiogram.client.Session, aiogram.fsm.Storage, std.sys.Clock } fails { aiogram.Error } {
+    let answers = ctx.fsm()?.get_value<Map<str, str>>("answers")? ?? Map.new()
+    let correct: u64 = 0
+    let lines: Vec<str> = []
+    let all = questions()
+    for step in 0..all.len() {
+        let given = answers.get_cloned("$step")
+        let is_correct = given == .Some(all[step].correct_answer.clone())
+        if is_correct { correct += 1 }
+        lines.push("${all[step].text} (${if is_correct { "✅" } else { "❌" }} ${aiogram.HTML.quote(given ?? "no answer")})")
+    }
+
+    let summary = aiogram.utils.formatting.as_list((
+        aiogram.utils.formatting.as_section(
+            aiogram.utils.formatting.bold("Your answers:"),
+            aiogram.utils.formatting.as_numbered_list(move lines)?,
+        ),
+        "",
+        aiogram.utils.formatting.as_section(
+            aiogram.utils.formatting.bold("Summary:"),
+            aiogram.utils.formatting.as_list((
+                aiogram.utils.formatting.as_key_value("Correct", correct),
+                aiogram.utils.formatting.as_key_value("Incorrect", all.len() - correct),
+            ))?,
+        ),
+    ))?
+    let content = summary.as_kwargs()
+    let reply = ctx.message()?.answer(content.text.clone())
+    reply.entities = .Some(content.entities.clone())
+    reply.parse_mode = content.parse_mode.clone()
+    reply.reply_markup = aiogram.types.markup(aiogram.types.ReplyKeyboardRemove {})
+    let _ = reply.emit(ctx.bot)?
+
+    ctx.fsm()?.set_data(Map.new())?
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live } {
+        // There should be only one registry of scenes in a program.
+        let scenes = aiogram.fsm.SceneRegistry.new([quiz_scene()]) catch { e => return bots.exit_code(.Err(e)) }
+        // `EventIsolation.Simple` handles the messages of a user one after another: fast answers don't get mixed up.
+        provide { aiogram.fsm.EventIsolation.Simple, App.Quiz, aiogram.App.Scenes(scenes) } { bots.poll(.None) }
+    }
+}

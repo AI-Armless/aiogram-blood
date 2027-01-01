@@ -77,7 +77,8 @@ impl std.Json for Polled {
     fn absent() -> Self fails { std.json.Bad } { fail types.json_missing("Update") }
 }
 
-priv struct Job { bot: u64, text: str }
+/// `bot` is its place among the bots, and `connected` the bot itself with what `getMe` said of it.
+priv struct Job { bot: u64, connected: Bot, text: str }
 /// How the polling of one bot ended.
 priv struct Ended { failure: Option<Error> }
 
@@ -151,7 +152,7 @@ priv fn Dispatcher.run_until_stopped(dp: Dispatcher, bots: [Bot], options: Polli
     needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log, std.sys.Signals, std.tasks.Tasks }
 {
     scope {
-        let handlers = fork { dp.handle_jobs(bots, options, run) }
+        let handlers = fork { dp.handle_jobs(options, run) }
         let failure = dp.poll_bots(bots, options, run, signals)
         // What the bots have handed over is handled, because Telegram takes it for received.
         std.sync.Channel.close(run.tickets)
@@ -220,6 +221,8 @@ priv fn Dispatcher.poll_bot(dp: Dispatcher, bot: Bot, index: u64, options: Polli
 priv fn Dispatcher.listen(dp: Dispatcher, bot: Bot, index: u64, options: PollingOptions, allowed: Option<Vec<str>>, run: Run)
     needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log, std.tasks.Tasks } fails { Error }
 {
+    // Remembers the answer for the handlers, or every `/start@my_bot` would ask again.
+    let bot = bot.clone().connected()?
     let me = bot.me()?
     let who = "@${me.username ?? "None"} id=${bot.id()} - ${utils.quoted(me.first_name)}"
     std.Log.log(.Info, loggers.DISPATCHER, "Run polling for bot $who")
@@ -276,12 +279,12 @@ priv fn Dispatcher.take(dp: Dispatcher, bot: Bot, index: u64, move text: str, op
             if told_to_end() { return false }
         }
     }
-    run.inbox.try_send(Job { bot: index, text: move text }).is_ok() && run.tickets.try_send(index).is_ok()
+    run.inbox.try_send(Job { bot: index, connected: bot.clone(), text: move text }).is_ok() && run.tickets.try_send(index).is_ok()
 }
 
 // Handling them
 
-priv fn Dispatcher.handle_jobs(dp: Dispatcher, bots: [Bot], options: PollingOptions, run: Run)
+priv fn Dispatcher.handle_jobs(dp: Dispatcher, options: PollingOptions, run: Run)
     needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log, std.tasks.Tasks }
 {
     scope {
@@ -289,7 +292,7 @@ priv fn Dispatcher.handle_jobs(dp: Dispatcher, bots: [Bot], options: PollingOpti
         let sweep_at: u64 = 64
         while (try run.tickets.recv()).ok() is .Some(_) {
             let _ = run.active.fetch_add(1, .AcqRel)
-            tasks.push_linear(fork { dp.handle_job(bots, options, run) })
+            tasks.push_linear(fork { dp.handle_job(options, run) })
             if tasks.len() >= sweep_at {
                 forget_finished(mut tasks)
                 sweep_at = tasks.len() * 2 + 64
@@ -313,12 +316,12 @@ priv fn forget_finished(mut tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) n
     }
 }
 
-priv fn Dispatcher.handle_job(dp: Dispatcher, bots: [Bot], options: PollingOptions, run: Run)
+priv fn Dispatcher.handle_job(dp: Dispatcher, options: PollingOptions, run: Run)
     needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log }
 {
     let .Ok(job) = run.inbox.try_recv() else { return }
     let bot = job.bot
-    dp.process(bots[bot], job.text, options.data)
+    dp.process(job.connected, job.text, options.data)
     if options.tasks_concurrency_limit is .Some(_) { run.permits[bot].release(1) }
     let _ = run.active.fetch_sub(1, .AcqRel)
 }
@@ -329,7 +332,7 @@ priv fn Dispatcher.process(dp: Dispatcher, bot: Bot, text: str, data: Map<str, s
 {
     let .Some((update, raw)) = validate_update(dp, bot, text, data) else { return }
     let id = update.update_id
-    let (outcome, asked) = run_update(dp, bot, move update, move raw, data, .Running)
+    let (outcome, asked, _) = run_update(dp, bot, move update, move raw, data, .Running)
     log_failure(outcome, id, bot)
     if outcome is .Reply(request) {
         silent_call_request(bot, request) catch { e => log_failure(.Failed(e), id, bot) }

@@ -1,0 +1,19 @@
+/// multi_file_bot/handlers/echo.py
+namespace bots.multi_file_bot.handlers.echo
+
+/// For each file with handlers we can create a separate router.
+pub fn router() -> aiogram.Router {
+    let r = aiogram.Router.new("echo_router")
+    r.message.register("echo")
+    move r
+}
+
+/// Sends a copy of any message back: text, photos, stickers and so on.
+pub fn echo(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let message = ctx.message()?
+    match (try message.send_copy(.Id(message.chat.id))) {
+        .Ok(copy) => { let _ = copy.clone().emit(ctx.bot)? },
+        // Not every type of message can be copied.
+        .Err(_) => { let _ = message.answer("Nice try!").emit(ctx.bot)? },
+    }
+}

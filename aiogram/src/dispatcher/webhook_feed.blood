@@ -31,12 +31,14 @@ pub struct WebhookQueue {
     priv active: std.sync.Atomic<u64>,
     priv warned_slow: std.sync.Atomic<bool>,
     priv closing: std.sync.WaitFlag,
+    /// What `getMe` said of the bots, by token: a bot comes anew with each request and can't remember it.
+    priv known: std.sync.Mutex<Map<str, types.BotFullInfo>>,
 }
 
 pub fn WebhookQueue.new() -> WebhookQueue {
     WebhookQueue {
         jobs: std.sync.Channel.new(0), tickets: std.sync.Channel.new(0), active: std.sync.Atomic.new(0), warned_slow: std.sync.Atomic.new(false),
-        closing: std.sync.WaitFlag.new(),
+        closing: std.sync.WaitFlag.new(), known: std.sync.Mutex.new(Map.new()),
     }
 }
 /// Takes no more updates; those taken before are still handled.
@@ -47,7 +49,8 @@ pub fn WebhookQueue.finish(q: WebhookQueue) {
     q.closing.notify_all()
 }
 pub fn WebhookQueue.release(move q: WebhookQueue) {
-    let WebhookQueue { jobs, tickets, .. } = move q
+    let WebhookQueue { jobs, tickets, known, .. } = move q
+    let _ = std.sync.Mutex.into_inner(move known)
     std.sync.Channel.close_drain(move jobs) { move job => drop_job(move job) }
     std.sync.Channel.release(move tickets)
 }
@@ -128,7 +131,11 @@ priv fn Dispatcher.handle_webhook_job(dp: Dispatcher, q: WebhookQueue)
 {
     let .Ok(job) = q.jobs.try_recv() else { return }
     let WebhookJob { bot, text, data, reply } = move job
-    let outcome = dp.feed_raw_update(bot, text, data)
+    let me: Option<types.BotFullInfo> = q.known.with { mut all => all.get_cloned(bot.token()) }
+    let first = me is .None
+    if move me is .Some(found) { bot = bot.with_me(move found) }
+    let (outcome, after) = dp.feed_and_learn(bot, text, data)
+    if first && types.peek(after.me) is .Some(found) { q.known.with { mut all => all.insert(after.token().to_owned(), found.to_owned()) } }
     let answer: WebhookAnswer = match move outcome {
         .Reply(request) => .Ready(.Some(request)),
         .Failed(e) => .Broken(e),

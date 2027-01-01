@@ -18,7 +18,8 @@ pub fn F.check_data(f: F, mut ctx: aiogram.Context) -> bool needs { aiogram.App 
     let result = f.resolve_with(data_of(ctx), { name, value => call_app(name, value) })?
     take_result(result, mut ctx)
 }
-priv fn call_app(name: str, value: std.json.Value) -> Result<std.json.Value, aiogram.Error> needs { aiogram.App } { try aiogram.App.magic(name, value) }
+/// Runs a function of the program.
+fn call_app(name: str, value: std.json.Value) -> Result<std.json.Value, aiogram.Error> needs { aiogram.App } { try aiogram.App.magic(name, value) }
 
 priv fn take_result(result: Py, mut ctx: aiogram.Context) -> bool {
     if !result.is_truthy() { return false }

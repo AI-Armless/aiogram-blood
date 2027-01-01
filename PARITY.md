@@ -22,7 +22,8 @@ One section per module: what maps to what, and every difference. Filled in by wh
 - `BaseSession(json_loads, json_dumps)` has no counterpart: the JSON codec is fixed. `limit` is `ClientReactorConfig.max_conns_per_host`.
 - `TelegramNetworkError.original` is the text of the error, without the token. Error class names of aiohttp appear only in `ClientResponseError`.
 - Proxy credentials are sent as UTF-8 (Python: Latin-1), which differs only for non-ASCII logins.
-- `Bot.me()` can't cache by itself because a `Bot` is an immutable value: `Bot.connected` makes the one `getMe` and keeps it; the dispatcher does this.
+- `Bot.me()` can't cache by itself because a `Bot` is an immutable value: `Bot.connected` makes the one `getMe` and keeps it. Polling does this at the start, a
+  webhook at the first command that mentions the bot. A handler that calls `ctx.bot.me()` itself asks each time under a webhook, unless it passes `bot.connected()?` to `RequestHandler`.
 - `async with Bot(...)`, `Bot.context()`, `auto_close`: connections belong to the layer and are closed when its `provide` block ends.
 
 ## Hand-written methods of the types (`types/extras.blood`)
@@ -321,5 +322,30 @@ Differences:
 - The state filter of a scene is a `.Custom` filter that `App.Scenes` answers, not `filters.StateFilter`.
 - `on.message.enter(filters)` (deprecated, the filters are ignored) doesn't take filters. `ObserverDecorator.leave/enter/exit/back`, which make an
   `ActionContainer` nothing uses, aren't ported.
-- `MessageHandlerCommandMixin.command` is `ctx.get<filters.CommandObject>("command")`.
+- `MessageHandlerCommandMixin.command` is `ctx.command()?`, or `ctx.get<filters.CommandObject>("command")`.
 - Python quirks that are kept: `on.message.back()` actions never run (`wizard.back()` runs `leave`); with MongoDB `update_data({"a.b": 1})` writes a nested `{"a": {"b": 1}}`.
+
+## examples
+All of `examples/` is in the package `examples/bots`, one file or directory each; `finite_state_machine.py` is `form.blood`, `echo_bot.py` is `echo.blood`.
+`tools/e2e_bots.py` runs each original and its port against one local Bot API server with the same conversation and compares requests, uploaded files, responses, the
+updates that count as handled, log lines of the example and the exit. A talk fails if Python did less than it says, left an update unfinished or didn't run a line
+of its example. `BREAK=1` spoils every recorded value in turn.
+
+| Python | Blood |
+|---|---|
+| `web.run_app(app, ssl_context=..)` | `webhook.serve_app(dp, handlers, options, .Some(Certificate.load(cert, key)?))` with a layer of `tls.Tls` |
+| `app.router.add_get(..)` beside the webhook | a layer of the service `webhook.Routes`, served by `webhook.serve_app` |
+| two dispatchers in one `web.Application` | one dispatcher: an `App` layer over another one, with a router for each group of bots (`multibot.blood`) |
+| `wizard.retake(step=1)` | `wizard.retake(mut ctx, aiogram.data("step", 1u64))?` |
+
+Repaired, because the originals don't do what they say; the comparison repairs the originals in the same way (`REPAIRS`):
+- `multibot.py` passes `parse_mode` to `Bot` and ends with a `TypeError`.
+- `scene.py`: "Cancel" and "Back" never work, because scenes try their own handlers before those of their base. The port asks for the other order.
+- `web_app/handlers.py`: `~F.message.via_bot` lets everything through, because a message has no `message`; the port has `via_bot`.
+
+Differences
+- HTTPS is TLS 1.3 only, and the `tls` package refuses a self-signed certificate that is its own authority, which is what `openssl req -x509` makes
+  by default: add `-addext basicConstraints=critical,CA:FALSE`. Not tried with Telegram itself.
+- Messages without a text where the example expects one: Python fails on `None` in `html.quote` or `casefold`, the ports take it for an empty text or no match.
+- `/age` takes ASCII digits up to 64 bits. A form of the Web App without `_auth` gets 401 instead of 500. `without_dispatcher` ends with 1 or 2 as the original does, but prints no traceback.
+- `stars_invoice`: "out of stock" can't be reached in either, because the filter lets only `demo` in; so this answer wasn't compared.
