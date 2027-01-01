@@ -95,7 +95,7 @@ pub fn chat_action_middleware(mut ctx: aiogram.Context, next: (mut aiogram.Conte
 
 /// What the middleware shows for this message; `.None` for other events.
 pub fn sender_for(ctx: aiogram.Context) -> Option<ChatActionSender> {
-    let message = ctx.message() catch { _ => return .None }
+    let .Ok(message) = (try ctx.message()) else { return .None }
     let s = ChatActionSender {
         chat_id: .Id(message.chat.id),
         message_thread_id: if message.is_topic_message == .Some(true) { message.message_thread_id } else { .None },

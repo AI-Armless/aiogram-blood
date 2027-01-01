@@ -30,6 +30,7 @@ layer Session.Scripted(batches: Vec<str>, refusals: u64, me: str): aiogram.clien
 }
 priv fn answer(result: str) -> aiogram.client.RawResponse { aiogram.client.RawResponse { status: 200, body: "{\"ok\":true,\"result\":$result}" } }
 priv fn shown(v: Option<view std.json.Value>) -> str { match v { .Some(x) => std.json.encode(x), .None => "none" } }
+priv fn pause(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
 priv fn say(line: str) needs { std.Log } { std.Log.log(.Info, "test", line) }
 
 priv fn text_update(id: u64, text: str) -> str {
@@ -86,7 +87,7 @@ priv fn drive(options: aiogram.PollingOptions, tokens: [str] = ["42:TEST"], stop
     scope {
         let polling = fork { dp.start_polling(bots, options)? }
         if stop_after > 0 {
-            std.time.sleep(std.time.millis(stop_after))
+            pause(stop_after)
             try { dp.stop_polling()?; say("stop_polling returned") } catch { e => say("stop_polling failed: $e") }
         }
         if std.tasks.Task.join(move polling) is .Err(e) { error = e.to_text() }
@@ -173,9 +174,9 @@ test "a second start waits for the first one to end" {
         scope {
             let one = fork { dp.start_polling([bot.clone()])? }
             let two = fork { dp.start_polling([bot.clone()])? }
-            std.time.sleep(std.time.seconds(1))
+            pause(1000)
             say("first stop ${(try dp.stop_polling()).is_ok()}")
-            std.time.sleep(std.time.seconds(1))
+            pause(1000)
             say("second stop ${(try dp.stop_polling()).is_ok()}")
             assert std.tasks.Task.join(move one) is .Ok(())
             assert std.tasks.Task.join(move two) is .Ok(())
@@ -196,7 +197,7 @@ test "a signal stops polling" {
         let bot = aiogram.Bot.new("42:TEST")?
         scope {
             let polling = fork { dp.start_polling([bot.clone()], aiogram.PollingOptions { tasks_shutdown_timeout: .Some(std.time.seconds(5)) })? }
-            std.time.sleep(std.time.seconds(1))
+            pause(1000)
             assert std.sys.Signals.Test.is_watching(.Term) && std.sys.Signals.Test.is_watching(.Int)
             std.sys.Signals.Test.inject(.Term)
             assert std.tasks.Task.join(move polling) is .Ok(())
@@ -219,7 +220,7 @@ test "signals are left alone when told so" {
         let bot = aiogram.Bot.new("42:TEST")?
         scope {
             let polling = fork { dp.start_polling([bot.clone()], aiogram.PollingOptions { handle_signals: false })? }
-            std.time.sleep(std.time.seconds(1))
+            pause(1000)
             assert !std.sys.Signals.Test.is_watching(.Term)
             let stopped = (try dp.stop_polling()).is_ok()
             assert std.tasks.Task.join(move polling) is .Ok(()) && stopped
