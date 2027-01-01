@@ -66,7 +66,7 @@ test "links that don't start the bot are named as what they are" {
             ("https://t.me/test_bot/shop/cart", "extra path segments"), ("https://t.me/+AbCdEfGhIj", "a chat invite link"), ("https://t.me/joinchat/AbCdEfGhIj", "chat invite link"),
             // Not a link into Telegram at all.
             ("https://example.com/promo", "not a Telegram deep-link url"), ("https://t.me/", "not a Telegram deep-link url"), ("tg://resolve?domain=", "not a Telegram deep-link url"),
-            ("tg://resolve?phone=", "not a Telegram deep-link url"), ("ftp://t.me/test_bot", "not a Telegram deep-link url"),
+            ("tg://resolve?phone=", "not a Telegram deep-link url"), ("ftp://t.me/test_bot", "not a Telegram deep-link url"), ("http://[", "not a Telegram deep-link url"),
             // Each format of core.telegram.org/api/links.
             ("https://t.me/test_bot/shop", "opens one of the bot's Mini Apps directly"), ("tg://resolve?domain=test_bot&appname=shop&startapp=ref", "opens one of the bot's Mini Apps directly"),
             ("https://t.me/test_bot/42", "a message link"), ("https://t.me/test_bot/9/42", "a message link"), ("https://t.me/c/1234567/42", "a message link"),

@@ -100,7 +100,7 @@ How it maps
 
 Differences
 - Messages carry no bot, so `World.bind`, `bound_bot` and `ChatRegistry` have no counterpart; values can't be shared between
-  two worlds (`mounting.py`: see the next section). Python refreshes `bot.me()` when `bot_group_privacy` changes; whoever owns the `Bot` has to do it from `world.bot_me()`.
+  two worlds (`mounting.py`: see the next section). Python refreshes `bot.me()` when `bot_group_privacy` changes; `env.bot()` and every update fed through an environment take it from the world.
 - `World` has no `==`; the states have, and it minds the order of their lists.
 - A request doesn't say whether a field was `None` or left out, so `decode_call` gives `.Default` for an unsent field with a bot default.
   Empty texts aren't sent, in Python too, but Python's fake sees them: their names are in `Request.empty`. Uploads read back as `attach://fileN`,
@@ -114,8 +114,7 @@ Differences
 - `rejection_of` reads the text back and sees through `perturb`; Python remembers the exception object instead.
 - The synthesizer also builds dates and unions inside an `Optional` or a list, where Python raises `SynthesisError` (31 to 35 fields hit in a run
   of `diff_world.py synth`; no method's result is among them). `RichTextUnion` is refused as in Python.
-- `newest_match` has no "the predicate raised" report: a predicate returns a `bool`. Waiting itself (`wait_for_message`) needs waiting.py;
-  `chat.wait_timeout(..)` already builds its message.
+- `newest_match` has no "the predicate raised" report: a predicate returns a `bool`.
 - A number of more than 4300 digits in a `tg://user?id=` link is no number; Python crashes with `ValueError` there. The same for a bot token that
   starts with a digit like `²`.
 - `resolve_defaults` has no counterpart: `Bot.build_request` resolves defaults before the session sees the call.
@@ -125,7 +124,7 @@ Checked against Python with `tools/diff_world.py PART CASES SEED` (host: workspa
 markup, commands (bot command entities), modes (parse modes over whole calls), synth, passed (files), rich, world (random declarations and up to
 149 steps, all answers and the whole state), rules (overrides), floods, named (rejections read back), tables.
 
-Python tests not ported here are listed by name at the end of the next section.
+Python tests that are not ported are listed at the end of the section on actors and the environment.
 
 ## testing: modeled methods, the fake session and the call path (`aiogram/test/{modeling,session,mounting}.py`, `handle_call` of `environment.py`)
 Files: `environment` (`Environment`, `handle_call`, flood control, `advance_to`), `session` (`Env`, `Conditions`, `Session.Fake`, `Clock.OfWorld`),
@@ -163,29 +162,69 @@ each method succeeded and was refused, `BREAK=1` spoils an answer. Left out: `ed
 pydantic refuses (`not built` in the output), `where` conditions and `returns` (they are in `diff_world.py rules`), downloads, and ending a delay between
 two seconds. `MESSAGE_NOT_FOUND` can't be caused by a call and never fired.
 
-Python tests not ported, by file of `tests/test_testing/`. Most act through a user (`env.user(..)`) or a handler and belong to actors, environment and waiting:
-- `test_fake_api_alignment.py`: `test_a_customers_message_takes_the_accounts_next_id`
-- `test_chat_administration.py`: `test_the_service_message_reaches_a_handler`, `test_a_restricted_member_can_still_send`; of `test_a_silenced_chat_refuses_a_member_bot_but_not_an_actor` the bot's half is ported
-- `test_modeling.py`: `test_a_button_on_any_sent_message_is_clickable`, `test_the_actor_path_still_opens_a_private_chat`
-- `test_forum_rules.py`: `test_an_actor_message_in_a_topic_replies_to_its_root`, `test_an_actor_reply_in_a_topic_keeps_its_target`, `test_an_actor_message_in_general_replies_to_nothing`, `test_a_handler_reads_the_topic_name_from_the_root`, `test_the_owner_turns_topics_off`, `test_no_update_is_delivered`, `test_an_actor_bound_to_a_topic_posts_untagged`, `test_only_the_owner_can_turn_topics_off`, `test_topics_exist_in_supergroups_only`, `TestADeletedTopicsActor` (2), `test_an_actor_in_one_replies_to_nothing`
-- `test_topics.py`: `test_an_actor_in_an_unknown_topic_is_a_setup_gap`, `TestTopicAddressing` (6)
-- `test_topic_creators.py`: `TestAUsersExemptions` (2); of `test_an_actor_or_an_id_names_the_creator_too` the actor's half
-- `test_stars_and_gifts.py`: `test_a_payment_credits_the_balance`, `test_a_non_star_payment_does_not_credit_stars`, `test_the_handler_can_refund_the_id_it_was_given`, `test_a_subscription_payment_is_marked_recurring`
-- `test_polls_and_reactions.py`: `TestVoting` (6), `TestReactionTriggers` (7)
-- `test_business.py`: `TestTriggers` (7)
-- `test_invite_links.py`: `test_a_member_limit_does_not_gate_joining`
-- `test_communities.py`: `TestServiceMessages` (4)
-- `test_ephemeral_messages.py`: `TestEphemeralClicks` (11), `TestEphemeralCommands` (11), `test_the_reply_shortcut_answers_ephemerally`, `test_answer_sends_an_ordinary_message`, `TestWaitingForEphemeralMessages` (4)
-- `test_restricted_membership.py`: `test_joining_again_keeps_a_subscriptions_expiry`, `test_a_banned_user_cannot_lift_their_own_ban`, `TestDemotingOnlyAdministrators` (2), `test_joining_does_not_demote_an_administrator`
-- `test_time.py`: `test_an_advance_that_feeds_nothing_keeps_the_last_route`, `test_an_event_scheduled_during_an_advance_fires_within_it`, `test_a_raising_event_stops_the_clock_at_its_moment`, `test_an_advance_cannot_overlap_itself`, `test_voting_works_before_and_is_refused_after`, `test_a_stale_close_keeps_the_last_route`; naive datetimes don't exist in the port
-- `test_session.py`: `test_a_handler_receives_the_world_s_own_message`, `test_session_tracks_open_state`, `TestDisposal` (5)
-- `test_errors.py`: `TestErrorPipeline` (3), `TestThePublicSurface` (3)
-- `test_rejections.py`: `test_only_this_package_builds_a_rejection_from_a_literal`, `test_the_documentation_dates_the_sources`, `test_a_fallback_for_an_unknown_text_can_be_tested`
-- `test_rich_messages.py`: `TestRichButtonsAreClickable` (7)
-- `test_overrides.py`: `test_a_wait_timeout_names_them_too`, `test_a_broadcast_timeout_names_them_as_well`, `test_a_timeout_inside_a_block_has_a_clean_footer`, `test_assert_overrides_consumed_passes_inside_a_block_that_fired`, `test_a_block_accepts_a_declaration_rather_than_an_id`
-- `test_bot_command_entities.py`: `TestWhatAnActorSends` except `test_the_bots_own_messages_are_untouched`, `TestEdits`
-- No counterpart: all of `test_mounting.py`, `TestChatRegistryRecipe`, and every test of binding or object identity (`test_session.py`, `test_modeling.py`, `test_message_methods.py`, `test_topics.py`, `test_overrides.py`)
-- Not looked at here, as they belong to actors, environment, routes, waiting and plugin: `test_actor_alignment`, `test_all_routes`, `test_deep_links`, `test_environment`, `test_fsm_keys`, `test_integration`, `test_looptime_recipe`, `test_membership_triggers`, `test_other_actors`, `test_plugin`, `test_raises_validation`, `test_reply_sugar_and_click_hints`, `test_route_diagnostics`, `test_runtime_additions`, `test_sleep_scaling_recipe`, `test_task_pruning`, `test_triggers`, `test_user_topic_actions`, `test_wait_for_background_tasks`, `test_waiting`, `test_withheld_updates`
+Python tests of these methods that act through a user or a handler are in `aiogram.testing.toolkit_tests`. Tests that are not ported are listed at the end
+of the next section.
+
+## testing: actors, environment, routes, waiting (`aiogram/test/{actors,environment,waiting,routing,plugin}.py`)
+Files: `toolkit` (the guide, `BotTestEnvironment`, `FakeTelegram`, `build_environment`), `feeding` (`feed`, `trigger`, routes and assertions, `advance_time`), `additions` (adding to
+a running world, declared answers, states), `routes` (`RouteRecord`, `App.Recorded`), `bench` (`UnderTest`), `waiting`, `background`, `deep_links`, `actors` and `actors_{messages,chats,events}`.
+
+| Python | Blood |
+|---|---|
+| fixtures `bot_env`, `bot_blueprint`, `bot_env_*`, `bot_dispatcher` | layer `FakeTelegram` and `build_environment(mut blueprint, ..)` with one option for each fixture |
+| fixtures `bot_user`, `bot_chat` | `env.bot_user()`, `env.bot_chat()?` |
+| `env.chat(x)` is the live state | `env.chat(id)?` is a copy, as are `env.member`, `topic`, `last_message`; `env.world { w => }` changes things |
+| specs, states, actors or ids name a user, chat, topic | ids |
+| `await actor.send("hi")` is the handler's result, or `Withheld` | `Delivery { outcome, withheld }` with `update()?`, `is_handled()` |
+| `send(.., fields={..}, **data)` | `send_with(.Some("hi"), data: ..) { m => m.photo = .. }`; the same for `edit_with`, `guest_message_with`, `inline_query_with` |
+| `promote(can_pin_messages=True)` | `promote(["can_pin_messages"])` |
+| `env.on(SendMessage, chat_id=1).raises(..)`, `with env.blocked(chat)` | `env.declare(on<SendMessage>().field("chat_id", 1)?.raises(..))`, `env.while_blocked(chat) { }` |
+| `chat.wait_for_message(..)`, `topic...`, `receiver=` | `env.wait_for_message(.Chat(id) / .Topic {..} / .Ephemeral {..}, "what") { m => }` |
+| `env.last_route`, `all_routes`, `assert_handled_by` returns the record | `env.last_route()`, `all_routes()`; the record is `handled_by(name)?`, the assertions return nothing |
+| looptime | `FakeTelegram.Simulated`: tasks and sleeps in simulated time |
+| `WorldLookupError`, `WaitTimeoutError`, `AssertionError`, `ValueError`, ... | `aiogram.Error.Raised` with that class name; also written to stderr, as `blood test` shows only the type of an error that leaves a test |
+
+Differences
+- One environment for each `provide`. `build_environment` replaces the one before, with its states; a handle of the old one then acts in the new one. Two at once need two `provide`s.
+- `in_` can't fail: a wrong binding is told by the first method used.
+- Handlers can't reach the environment, so there are no updates fed from inside a handler. `env.schedule(moment, function)` is missing: what falls due is data, polls above all.
+- A trigger belongs to the handle its closure gets; Python follows the context variable, tasks included.
+- `RouteRecord.handler` is the name the handler is registered by, without a module. On the way to the handler the key `aiogram_testing_route` of `ctx.data` is visible to filters
+  and outer middlewares. An outer middleware of the dispatcher that the program registered runs before the recorder, as in Python.
+- A predicate returns a `bool`, so nothing reports that it raised; an error of `wait_for`'s closure leaves the wait as in Python. Every wait has a description or a default one; names of
+  functions can't be shown. A predicate can't be a coroutine, so none can block.
+- Background tasks: a `scope` owns its tasks in Blood, so a handler can't leave one behind. A test puts those it forks into `BackgroundTasks`, which `wait_for_background_tasks` and `drain`
+  take. Cancelling gives nothing back: `drain` can't tell what a task failed with while it was being cancelled, and has no timeout, as the scope waits for it.
+- `Withheld.reason` and the hints spell the port's functions (`deliver: false`, `rights: .Some(..)`).
+- An entity list set to `.Some([])` keeps a command unmarked; `None` in Python's `fields` can't be told from not setting the field.
+- `follow_deep_link`: a URL that Python's `urlsplit` raises `ValueError` for (`http://[`) isn't a Telegram link here.
+- Nothing like `pytest_assertrepr_compare`: `assert a == b` shows both sides, and `chat.describe_messages()` lists a chat.
+
+Checked against Python with `tools/diff_actors.py LIVES SEED ACTS` (host: `diff_modeling.actors.main`): the same small bot on both sides, whose handlers do what a script in `data` says (calls, states,
+failures, skipping, cancelling), random blueprints and options, then random acts of all 46 methods of an actor mixed with calls of the bot, changes of the world, fed updates, triggers, waits, blocks and time.
+After each step it compares the updates the bot got (whole JSON), what the act gave or its exact refusal, the route records and the whole world. `TABLE=1` counts each method, `BREAK=1` spoils one value,
+`KINDS=file` lists the refusals met. @@RUN@@
+All refusals of `actors.py` were met but one, a business connection with an ephemeral command, which a test covers. Not compared: waits that succeed by another task, background tasks, and
+`advance_time` with failing handlers; tests cover them.
+
+Python tests without a counterpart, by file of `tests/test_testing/` (everything else in that directory is ported, often several tests in one):
+- pytest: `test_plugin.py` (`TestAssertionReporting`, `TestImportGraph`, `TestPluginDiscovery`, `test_environment_is_disposed_after_the_test`, `.._when_the_test_fails`), `test_all_routes.py` (`TestPluginCheck`),
+  `test_sleep_scaling_recipe.py` (the clock is a service, so there is nothing to patch)
+- The identity and binding of objects, and disposal: all of `test_mounting.py`; `test_triggers.py` (`test_an_edit_still_copies_a_value_from_another_environment`, `test_a_value_bound_to_another_environment_is_still_copied`,
+  both `.._naming_.._keep_sharing_it`); `test_environment.py` (`test_a_fed_update_arrives_mounted_and_uncopied`, `test_an_actor_built_update_is_fed_without_a_copy`, `test_env_chat_resolves_the_same_chat_twice`);
+  `test_session.py` (`test_a_handler_receives_the_world_s_own_message`, `test_session_tracks_open_state`, `TestDisposal`); `test_fake_api_alignment.py` (`TestChatRegistryRecipe`); `test_route_diagnostics.py` (`TestInstrumentationIsUndone`);
+  tests of binding in `test_modeling.py`, `test_message_methods.py`, `test_topics.py`, `test_overrides.py`
+- Updates fed from a handler: `test_route_diagnostics.py` (`test_a_nested_feed_still_shadows_and_restores`, `test_a_nested_error_handler_does_not_rewrite_the_outer_record`, `test_a_second_environment_fed_from_a_handler_opens_its_own_scope`)
+- Functions scheduled by a test: `test_time.py` (`test_an_event_scheduled_during_an_advance_fires_within_it`); naive datetimes don't exist here
+- Predicates that raise, are coroutines or have no description: `test_waiting.py` (`TestAPredicateThatRaises`, `TestBroadcastTimeoutReportsARaisingPredicate`, `test_async_predicate_is_awaited`,
+  `test_a_blocking_async_predicate_is_bound_by_the_timeout`, `test_timeout_without_a_description_identifies_the_predicate`, `test_a_predicate_without_a_name_falls_back_to_its_repr`, `test_a_raising_predicate_is_reported_for_a_topic_too`,
+  `test_the_lambda_advice_survives_a_watch`, `test_without_a_description_it_names_the_predicate`, `test_a_predicate_that_raises_counts_as_no_match`), `test_ephemeral_messages.py` (`test_a_timeout_names_each_message_the_predicate_raised_on`)
+- Specs and states accepted beside ids: `test_waiting.py` (`TestTheWaitFamilySpeaksOneVocabulary` except for two views and a topic, `TestThePlayersListIsTheVocabularyToo` except for the example), `test_overrides.py`
+  (`test_a_block_accepts_a_declaration_rather_than_an_id`), `test_topics.py` (`test_topic_accepts_spec_state_and_id`), `test_runtime_additions.py` (`TestOneDeclaration`, `test_a_spec_names_the_user_too`),
+  `test_topic_creators.py` (the actor's half of `test_an_actor_or_an_id_names_the_creator_too`)
+- Tasks found in the event loop: `test_task_pruning.py`; `test_environment.py` (`TestDrain`: the tests of protected tasks, task factories, the caller, disposal, and slow or failing cancellation);
+  `test_wait_for_background_tasks.py` (`TestWhichTasksAreTheBots`, the tests of outsiders, child tasks, retrieved failures and tasks spawned while waiting); `test_actor_alignment.py` (`TestDrain`, first two)
+- Python itself: `test_raises_validation.py` (an error's kind carries its fields), `test_errors.py` (`TestThePublicSurface`), `test_rejections.py` (`test_only_this_package_builds_a_rejection_from_a_literal`, `test_the_documentation_dates_the_sources`)
 
 ## filters, magic_filter, flags, payload, deep_linking, chat_member
 Files: `filters/*`, `magic/*`, `dispatcher/flags.blood`, `utils/{payload,deep_linking,chat_member}.blood`. Checked against Python by
