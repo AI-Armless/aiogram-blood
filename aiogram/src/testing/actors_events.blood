@@ -29,10 +29,16 @@ priv fn inline_update(mut e: Environment, a: UserActor, query: str, offset: str,
     fill(mut event)
     new_update(mut e.world) { u => u.inline_query = kept(event.clone()) }
 }
+pub struct ChosenOptions {
+    /// What the user had typed.
+    pub query: str = "",
+    pub deliver: bool = true,
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
 /// Picks an inline result, which the bot learns only with inline feedback on.
-pub fn UserActor.chosen_inline_result(a: UserActor, result_id: str, query: str = "", options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
-    let update = updating() { e => try chosen_update(mut e, a, result_id, query) }?
-    deliver(a, update, options)?
+pub fn UserActor.chosen_inline_result(a: UserActor, result_id: str, options: ChosenOptions = ChosenOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try chosen_update(mut e, a, result_id, options.query) }?
+    deliver(a, update, TriggerOptions { deliver: options.deliver, data: options.data.clone() })?
 }
 priv fn chosen_update(mut e: Environment, a: UserActor, result_id: str, query: str) -> aiogram.types.Update fails { aiogram.Error } {
     check_actor(mut e, a)?
@@ -136,11 +142,16 @@ priv fn purchase_update(mut e: Environment, a: UserActor, payload: str) -> aiogr
     event.paid_media_payload = payload.clone()
     new_update(mut e.world) { u => u.purchased_paid_media = kept(event.clone()) }
 }
-/// The user's subscription to the bot changes: `canceled` by the user, `active` again after that, or
-/// `failed` when a payment fails.
-pub fn UserActor.update_subscription(a: UserActor, invoice_payload: str = "payload", state: str = "active", options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
-    let update = updating() { e => try subscription_update(mut e, a, invoice_payload, state) }?
-    deliver(a, update, options)?
+pub struct SubscriptionOptions {
+    /// `canceled` by the user, `active` again after that, or `failed` when a payment fails.
+    pub state: str = "active",
+    pub deliver: bool = true,
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
+/// The user's subscription to the bot changes its `state`.
+pub fn UserActor.update_subscription(a: UserActor, invoice_payload: str = "payload", options: SubscriptionOptions = SubscriptionOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try subscription_update(mut e, a, invoice_payload, options.state) }?
+    deliver(a, update, TriggerOptions { deliver: options.deliver, data: options.data.clone() })?
 }
 priv fn subscription_update(mut e: Environment, a: UserActor, payload: str, state: str) -> aiogram.types.Update fails { aiogram.Error } {
     check_actor(mut e, a)?
@@ -171,10 +182,15 @@ priv fn widget_update(mut e: Environment, a: UserActor, query_data: str) -> aiog
     event.chat = kept(e.world.chats[c].as_chat())
     new_update(mut e.world) { u => u.widget_query = kept(event.clone()) }
 }
+pub struct SharedWidgetOptions {
+    pub query_data: str = "data",
+    pub deliver: bool = true,
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
 /// Sends a query from a shared widget in a forwarded message.
-pub fn UserActor.shared_widget_query(a: UserActor, widget_id: str = "widget", query_data: str = "data", options: TriggerOptions = TriggerOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
-    let update = updating() { e => try shared_widget_update(mut e, a, widget_id, query_data) }?
-    deliver(a, update, options)?
+pub fn UserActor.shared_widget_query(a: UserActor, widget_id: str = "widget", options: SharedWidgetOptions = SharedWidgetOptions {}) -> Delivery needs { Env, UnderTest } fails { aiogram.Error } {
+    let update = updating() { e => try shared_widget_update(mut e, a, widget_id, options.query_data) }?
+    deliver(a, update, TriggerOptions { deliver: options.deliver, data: options.data.clone() })?
 }
 priv fn shared_widget_update(mut e: Environment, a: UserActor, widget_id: str, query_data: str) -> aiogram.types.Update fails { aiogram.Error } {
     check_actor(mut e, a)?

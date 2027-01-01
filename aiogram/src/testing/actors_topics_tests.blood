@@ -1,0 +1,246 @@
+/// Forums: who works with topics, and what is said in them.
+namespace aiogram.testing.toolkit_tests
+
+struct Forum { env: aiogram.testing.BotTestEnvironment, chat: i64, thread: i64, owner: i64, manager: i64, limited: i64, member: i64 }
+/// Only administrators with the right may work with topics here. The topic Game is the bot's own.
+fn forum(move options: aiogram.testing.BuildOptions = aiogram.testing.BuildOptions {}) -> Forum
+    needs { aiogram.testing.Env, aiogram.testing.UnderTest, aiogram.App, std.sys.Clock } fails { aiogram.Error, aiogram.testing.DeclarationError, aiogram.testing.WorldLookupError }
+{
+    let b = aiogram.testing.Blueprint.new()
+    let owner = b.add_user("Owner")?
+    let manager = b.add_user("Manager")?
+    let limited = b.add_user("Limited")?
+    let member = b.add_user("Member")?
+    let chat = b.add_supergroup("Team",
+        members: [(owner, "creator"), (manager, "administrator"), (limited, "administrator"), (member, "member")], is_forum: true, bot_status: .Some("administrator"),
+        permissions: .Some(aiogram.types.ChatPermissions { can_manage_topics: .Some(false), ..aiogram.testing.default_chat_permissions() }),
+    )?
+    b.set_member(chat, limited, rights: .Some(rights() { r => r.can_manage_topics = .Some(false) }))?
+    let topic = b.add_topic(chat, "Game", creator: .Some(b.bot.id))
+    let env = aiogram.testing.build_environment(mut b, move options)?
+    Forum { env: move env, chat, thread: b.topics[topic].message_thread_id ?? 0, owner, manager, limited, member }
+}
+/// The names of a topic's messages: their text or the kind of service message.
+fn said(env: aiogram.testing.BotTestEnvironment, chat: i64, thread: i64) -> str needs { aiogram.testing.Env } fails { aiogram.Error } {
+    std.text.join([m.text.clone() ?? m.content_type() for m in env.chat(chat)?.messages_in(.Topic(.Some(thread)))], ", ")
+}
+
+test "opening a topic" {
+    provide { Bench, App.Listener } {
+        let f = forum()?
+        let owner = f.env.user(f.owner).in_(f.chat)
+        let bugs = owner.create_topic("Bugs", icon_color: .Some(16478047), icon_custom_emoji_id: .Some("5312241539987020022"), data: told("label", "x"))?
+        let root = f.env.last_message(f.chat)?
+        assert root.message_id == bugs && saw("message", "message_id") == "$bugs" && saw("message", "forum_topic_created.name") == "Bugs" && saw("message", "from.id") == "${f.owner}"
+        assert match aiogram.types.peek(root.forum_topic_created) { .Some(c) => c.icon_color == 16478047 && c.icon_custom_emoji_id == .Some("5312241539987020022"), .None => false }
+        assert f.env.topic(f.chat, .Some(bugs))?.name == "Bugs" && f.env.topic(f.chat, .Some(bugs))?.icon_color == 16478047
+        // It is what the bot's method makes.
+        let by_bot = f.env.bot().create_forum_topic(chat_id: .Id(f.chat), name: "A")?
+        let bots = f.env.last_message(f.chat)?
+        let plain = owner.create_topic("B")?
+        let users = f.env.last_message(f.chat)?
+        assert by_bot.message_thread_id == bots.message_id && users.message_id == plain && bots.is_topic_message == .Some(true) && users.is_topic_message == .Some(true)
+        assert match (aiogram.types.peek(bots.forum_topic_created), aiogram.types.peek(users.forum_topic_created)) { (.Some(x), .Some(y)) => x.icon_color == y.icon_color, _ => false }
+        assert f.env.topic(f.chat, .Some(f.env.user(f.manager).in_(f.chat).create_topic("Ideas")?))?.name == "Ideas"
+    }
+}
+
+test "closing, reopening and deleting a topic" {
+    provide { Bench, App.Listener } {
+        let f = forum()?
+        let owner = f.env.user(f.owner).in_(f.chat)
+        owner.close_topic(.Some(f.thread), data: told("flag", "x"))?
+        let closed = f.env.last_message(f.chat)?
+        assert f.env.topic(f.chat, .Some(f.thread))?.is_closed && closed.forum_topic_closed is .Some(_) && closed.message_thread_id == .Some(f.thread) && closed.is_topic_message == .Some(true)
+        assert saw("message", "from.id") == "${f.owner}" && (match aiogram.types.peek(closed.reply_to_message) { .Some(root) => root.message_id == f.thread, .None => false })
+        // A member's message into it is refused to the bot, once it is a member itself.
+        amend(f.env, f.chat, f.env.bot().id()) { m => m.set_status("member") }
+        f.env.world() { w => { if w.find_chat(f.chat) is .Some(c) { for t in mut w.chats[c].topics { t.creator_id = .None } } } }
+        assert rejected(try f.env.bot().send_message(chat_id: .Some(.Id(f.chat)), text: "x", message_thread_id: .Some(f.thread))) == "TOPIC_CLOSED"
+        // An actor in a topic means that one.
+        let bound = owner.in_(f.chat, topic: .Some(f.thread))
+        bound.reopen_topic()?
+        assert !f.env.topic(f.chat, .Some(f.thread))?.is_closed && f.env.last_message(f.chat)?.forum_topic_reopened is .Some(_)
+        bound.close_topic()?
+        assert f.env.topic(f.chat, .Some(f.thread))?.is_closed
+
+        assert wrong(try owner.close_topic()).contains("No topic to act on") && wrong(try owner.close_topic(.Some(999))).contains("Topic 999 does not exist")
+        let general = owner.in_(f.chat, general_topic: true)
+        assert lacks(wrong(try general.close_topic()), "`close_general_topic()`") == "" && lacks(wrong(try general.reopen_topic()), "`reopen_general_topic()`") == "" && wrong(try general.delete_topic()).contains("General topic")
+
+        f.env.user(f.member).in_(f.chat, topic: .Some(f.thread)).send("hello")?
+        let others = [m.message_id for m in f.env.chat(f.chat)?.messages if m.message_thread_id != .Some(f.thread)]
+        let before = notes()
+        owner.delete_topic(.Some(f.thread))?
+        assert [m.message_id for m in f.env.chat(f.chat)?.messages] == others && notes() == before
+        assert rejected(try f.env.bot().send_message(chat_id: .Some(.Id(f.chat)), text: "x", message_thread_id: .Some(f.thread))) == "MESSAGE_THREAD_NOT_FOUND"
+        // Whoever was in it can't go on there.
+        for told in [wrong(try bound.close_topic()), wrong(try bound.send("hello")), wrong(try owner.close_topic(.Some(f.thread)))] { assert lacks(told, "Topic ${f.thread} was deleted") == "" }
+    }
+}
+
+test "the general topic" {
+    provide { Bench, App.Listener } {
+        let f = forum()?
+        let owner = f.env.user(f.owner).in_(f.chat)
+        owner.hide_general_topic()?
+        assert f.env.topic(f.chat, .None)?.is_hidden && f.env.topic(f.chat, .None)?.is_closed
+        owner.unhide_general_topic()?
+        assert !f.env.topic(f.chat, .None)?.is_hidden && f.env.topic(f.chat, .None)?.is_closed
+        owner.reopen_general_topic()?
+        owner.close_general_topic()?
+        owner.hide_general_topic()?
+        owner.reopen_general_topic()?
+        assert !f.env.topic(f.chat, .None)?.is_closed && !f.env.topic(f.chat, .None)?.is_hidden
+        let kinds = [m.content_type() for m in f.env.chat(f.chat)?.messages if m.message_id != f.thread]
+        assert std.text.join(kinds, ", ") == "general_forum_topic_hidden, general_forum_topic_unhidden, forum_topic_reopened, forum_topic_closed, general_forum_topic_hidden, forum_topic_reopened"
+        assert notes() == 6 && saw("message", "message_thread_id") == "-, -, -, -, -, -" && saw("message", "from.id") == std.text.join(["${f.owner}" for _ in 0..6], ", ")
+        // As the bot's method does it.
+        f.env.bot().hide_general_forum_topic(chat_id: .Id(f.chat))?
+        assert f.env.last_message(f.chat)?.general_forum_topic_hidden is .Some(_) && f.env.last_message(f.chat)?.message_thread_id is .None
+    }
+}
+
+/// Everything a user can do to topics, each answered with what went wrong.
+fn attempts(a: aiogram.testing.UserActor, thread: i64) -> Vec<str> needs { aiogram.testing.Env, aiogram.testing.UnderTest } {
+    [
+        wrong(try a.create_topic("New")), wrong(try a.close_topic(.Some(thread))), wrong(try a.reopen_topic(.Some(thread))), wrong(try a.delete_topic(.Some(thread))),
+        wrong(try a.hide_general_topic()), wrong(try a.unhide_general_topic()), wrong(try a.close_general_topic()), wrong(try a.reopen_general_topic()),
+    ]
+}
+
+test "who may work with topics" {
+    provide { Bench, App.Listener } {
+        // The setting of the environment is about the bot, and these rules are about people.
+        for enforce in [true, false] {
+            let f = forum(enforce_bot_rights: enforce)?
+            let before = f.env.chat(f.chat)?
+            for who in [f.limited, f.member] {
+                for told in attempts(f.env.user(who).in_(f.chat), f.thread) { assert lacks(told, "can_manage_topics") == "" && lacks(told, "administrator_rights") == "" }
+            }
+            let after = f.env.chat(f.chat)?
+            assert before.messages == after.messages && before.topics == after.topics && notes() == 0
+            assert wrong(try f.env.user(f.member).in_(f.chat).create_topic("New")).contains("their status is member")
+        }
+
+        // The permission of the chat lets everybody open topics, and work with their own.
+        let f = forum()?
+        f.env.world() { w => { if w.find_chat(f.chat) is .Some(c) { w.chats[c].permissions = .Some(aiogram.types.ChatPermissions { can_send_messages: .Some(true), can_manage_topics: .Some(true) }) } } }
+        let member = f.env.user(f.member).in_(f.chat)
+        for who in [f.member, f.limited] { assert f.env.topic(f.chat, .Some(f.env.user(who).in_(f.chat).create_topic("Ideas")?))?.creator_id == .Some(who) }
+        assert wrong(try member.close_topic(.Some(f.thread))).contains("can_manage_topics")
+        let own = member.create_topic("Mine")?
+        member.close_topic(.Some(own))?
+        member.reopen_topic(.Some(own))?
+        member.delete_topic(.Some(own))?
+        assert f.env.chat(f.chat)?.find_topic(.Some(own)) is .None
+        amend(f.env, f.chat, f.member) { m =>
+            m.set_status("restricted")
+            m.permissions = .Some(aiogram.types.ChatPermissions { can_send_messages: .Some(true) })
+        }
+        assert lacks(wrong(try member.create_topic("Ideas")), "grant it on the chat's `permissions`") == ""
+    }
+}
+
+test "a topic's creator needs no right" {
+    provide { Bench, App.Listener } {
+        for who in ["bot", "alice", "no one"] {
+            let b = aiogram.testing.Blueprint.new()
+            let alice = b.add_user("Alice")?
+            let chat = b.add_supergroup("Forum", members: [(alice, "member")])?
+            let topic = b.add_topic(chat, "Game", creator: match who { "bot" => .Some(b.bot.id), "alice" => .Some(alice), _ => .None })
+            let env = aiogram.testing.build_environment(mut b)?
+            let thread = b.topics[topic].message_thread_id
+            let actor = env.user(alice).in_(chat)
+            if who == "alice" {
+                actor.close_topic(thread)?
+                actor.reopen_topic(thread)?
+                actor.delete_topic(thread)?
+                assert env.chat(chat)?.find_topic(thread) is .None
+            } else { assert wrong(try actor.close_topic(thread)).contains("can_manage_topics") }
+        }
+    }
+}
+
+test "the owner turns topics on and off" {
+    provide { Bench, App.Listener } {
+        let f = forum()?
+        let owner = f.env.user(f.owner).in_(f.chat)
+        let in_topic = f.env.user(f.member).in_(f.chat, topic: .Some(f.thread))
+        assert wrong(try f.env.user(f.manager).in_(f.chat).set_topics(false)).contains("Only the owner of chat") && f.env.chat(f.chat)?.is_forum
+        let before = f.env.chat(f.chat)?.messages.len()
+        owner.set_topics(false)?
+        assert !f.env.chat(f.chat)?.is_forum && f.env.chat(f.chat)?.as_chat().is_forum is .None && f.env.topic(f.chat, .Some(f.thread))?.name == "Game"
+        assert notes() == 0 && f.env.chat(f.chat)?.messages.len() == before
+        let refused = wrong(try owner.create_topic("New"))
+        assert refused.contains("not a forum") && refused.contains("set_topics(true)")
+        in_topic.send("hello")?
+        assert f.env.last_message(f.chat)?.message_thread_id is .None && f.env.last_message(f.chat)?.reply_to_message is .None
+        owner.set_topics(true)?
+        in_topic.send("back")?
+        assert f.env.last_message(f.chat)?.message_thread_id == .Some(f.thread)
+        assert wrong(try f.env.user(f.owner).set_topics(true)).contains("supergroups only")
+    }
+}
+
+test "messages in a topic" {
+    provide { Bench, App.Listener } {
+        let b = aiogram.testing.Blueprint.new()
+        let alice = b.add_user("Alice")?
+        let chat = b.add_supergroup("Team", bot_status: .Some("administrator"))?
+        b.add_topic(chat, "Support")
+        b.add_topic(chat, "Random")
+        b.add_private_chat(alice)?
+        b.add_topic(alice, "Ideas")
+        let env = aiogram.testing.build_environment(mut b)?
+        let threads = [t.message_thread_id ?? 0 for t in b.topics]
+        let user = env.user(alice)
+        let support = user.in_(chat, topic: .Some(threads[0]))
+        support.send("one", data: told("answer", "first"))?
+        user.in_(chat, topic: .Some(threads[1])).send("two", data: told("answer", "second"))?
+        assert saw("message", "message_thread_id") == "${threads[0]}, ${threads[1]}" && saw("message", "is_topic_message") == "true, true"
+        assert saw("message", "reply_to_message.forum_topic_created.name") == "Support, Random"
+        assert support.topic == .Some(.Some(threads[0])) && user.topic is .None && user.chat_id is .None
+
+        // A plain message replies to the topic's first one, a reply to its own target.
+        support.send("question")?
+        let question = env.last_message(chat)?
+        assert match aiogram.types.peek(question.reply_to_message) { .Some(m) => m.message_id == threads[0], .None => false }
+        support.reply(question, "answer")?
+        let answer = env.last_message(chat)?
+        assert match aiogram.types.peek(answer.reply_to_message) { .Some(m) => m.message_id == question.message_id && m.reply_to_message is .None, .None => false }
+        user.in_(chat, general_topic: true).send("in general")?
+        assert env.last_message(chat)?.reply_to_message is .None && env.last_message(chat)?.message_thread_id is .None
+        assert wrong(try user.in_(chat, topic: .Some(999)).send("x")).contains("Topic 999 does not exist")
+
+        // Topics of a private chat have no first message to reply to.
+        let ideas = user.in_(alice, topic: .Some(threads[2]))
+        ideas.send("hi")?
+        assert env.last_message(alice)?.message_thread_id == .Some(threads[2]) && env.last_message(alice)?.reply_to_message is .None
+        ideas.stop_message_generation()?
+        assert saw("stopped_message_generation", "message_thread_id") == "${threads[2]}" && saw("stopped_message_generation", "chat.id") == "$alice"
+    }
+}
+
+/// Answers every message where it came from.
+layer App.Echo: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) { dp.message.register("echo") }
+    fn handle(_name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        let message = ctx.message()?
+        let topic = match aiogram.types.peek(message.reply_to_message) { .Some(root) => match aiogram.types.peek(root.forum_topic_created) { .Some(t) => t.name.clone(), .None => "" }, .None => "" }
+        let _ = message.answer("echo ${message.text.clone() ?? ""} in $topic").emit(ctx.bot)?
+        .Done
+    }
+}
+test "answers stay in the topic" {
+    provide { Bench, App.Echo } {
+        let b = aiogram.testing.Blueprint.new()
+        let alice = b.add_user("Alice")?
+        let chat = b.add_supergroup("Team")?
+        b.add_topic(chat, "Support")
+        b.add_topic(chat, "Random")
+        let env = aiogram.testing.build_environment(mut b)?
+        for (i, text) in [(0u64, "one"), (1, "two")] { env.user(alice).in_(chat, topic: b.topics[i].message_thread_id).send(text)? }
+        assert said(env, chat, b.topics[0].message_thread_id ?? 0)?.ends_with("one, echo one in Support") && said(env, chat, b.topics[1].message_thread_id ?? 0)?.ends_with("two, echo two in Random")
+    }
+}

@@ -1,0 +1,377 @@
+/// Coming, going and ranks, other bots, anonymous administrators, and updates that never arrive.
+namespace aiogram.testing.toolkit_tests
+
+test "promoting and demoting" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let admin = s.env.user(s.alice).in_(s.team)
+        let bot = s.env.bot().id()
+        // The bot unless somebody is named, with the named rights and no others.
+        admin.promote(["can_delete_messages"])?
+        let rights_of_bot = s.env.member(s.team, bot)?
+        assert rights_of_bot.status == "administrator"
+        assert match rights_of_bot.rights { .Some(r) => r.can_delete_messages && r.can_pin_messages != .Some(true) && !r.can_invite_users, .None => false }
+        assert saw("my_chat_member", "old_chat_member.status") == "member" && saw("my_chat_member", "new_chat_member.status") == "administrator" && saw("my_chat_member", "new_chat_member.can_delete_messages") == "true"
+        // A second promotion replaces the first.
+        admin.promote(["can_invite_users"])?
+        assert match s.env.member(s.team, bot)?.rights { .Some(r) => r.can_invite_users && !r.can_delete_messages, .None => false }
+        admin.promote()?
+        assert s.env.member(s.team, bot)?.status == "administrator" && (match s.env.member(s.team, bot)?.rights { .Some(r) => !r.can_invite_users, .None => false })
+        assert saw("chat_member", "chat.id") == ""
+        admin.promote(["can_pin_messages"], subject: .Some(s.alice))?
+        assert saw("chat_member", "new_chat_member.can_pin_messages") == "true" && s.env.member(s.team, s.alice)?.status == "administrator"
+
+        // A title goes with the rank, a tag stays.
+        amend(s.env, s.team, bot) { m =>
+            m.custom_title = .Some("Boss")
+            m.tag = .Some("veteran")
+        }
+        admin.demote(data: told("ledger", "x"))?
+        let demoted = s.env.member(s.team, bot)?
+        assert demoted.status == "member" && demoted.rights is .None && demoted.custom_title is .None && demoted.tag == .Some("veteran")
+        assert saw("my_chat_member", "new_chat_member.status").ends_with(", member")
+        admin.promote(["can_pin_messages"])?
+        assert s.env.member(s.team, bot)?.custom_title is .None
+        admin.demote(subject: .Some(s.alice))?
+        assert s.env.member(s.team, s.alice)?.status == "member"
+
+        // A right that doesn't exist is refused before anything changes.
+        let fresh = stage()?
+        let typo = wrong(try fresh.env.user(fresh.alice).in_(fresh.team).promote(["can_pin_message"]))
+        assert typo.starts_with("TypeError") && typo.contains("can_pin_message") && typo.contains("can_pin_messages") && typo.contains("known rights:")
+        assert wrong(try fresh.env.user(fresh.alice).in_(fresh.team).promote(["can_pin", "can_delete"])).contains("can_delete, can_pin")
+        assert fresh.env.member(fresh.team, bot)?.status == "member"
+    }
+}
+
+test "the owner stays the owner" {
+    provide { Bench, App.Listener } {
+        let b = aiogram.testing.Blueprint.new()
+        let owner = b.add_user("Owner")?
+        let admin = b.add_user("Admin")?
+        let team = b.add_supergroup("Team", members: [(owner, "creator"), (admin, "administrator")])?
+        let env = aiogram.testing.build_environment(mut b)?
+        assert wrong(try env.user(admin).in_(team).promote(["can_delete_messages"], subject: .Some(owner))).contains("can't remove chat owner")
+        assert wrong(try env.user(admin).in_(team).demote(subject: .Some(owner))).contains("can't remove chat owner")
+        assert env.member(team, owner)?.status == "creator"
+        env.user(owner).in_(team).promote(["can_delete_messages"], subject: .Some(admin))?
+        assert env.member(team, admin)?.status == "administrator"
+    }
+}
+
+test "joining posts a service message after the membership update" {
+    provide { Bench, App.Listener } {
+        let s = stage()?
+        let alice = s.env.user(s.alice).in_(s.team)
+        let bot = s.env.bot().id()
+        let d = alice.add_bot(data: told("ledger", "x"))?
+        assert d.update()?.my_chat_member is .Some(_)
+        assert std.text.join([n.handler.clone() for n in Notes.all()], ", ") == "my_chat_member, message" && saw("message", "new_chat_members.0.id") == "$bot"
+        assert match s.env.last_message(s.team)?.new_chat_members { .Some(users) => users.len() == 1 && users[0].id == bot, .None => false }
+        alice.join()?
+        assert saw("message", "new_chat_members.0.id") == "$bot, ${s.alice}"
+        let before = s.env.chat(s.team)?.messages.len()
+        alice.join(service_message: false)?
+        alice.add_bot(service_message: false)?
+        alice.remove_bot()?
+        alice.leave()?
+        assert s.env.chat(s.team)?.messages.len() == before
+        s.env.user(s.alice).add_bot()?
+        assert s.env.chat(s.alice)?.messages.is_empty()
+    }
+}
+
+test "restrictions and bans outlive joining" {
+    provide { Bench, App.Listener } {
+        let (b, alice, team, _) = declared()?
+        let bob = b.add_user("Bob")?
+        b.set_member(team, alice, status: .Some("member"))?
+        b.set_member(team, b.bot.id, rights: .Some(rights() { r => r.can_promote_members = true }))?
+        let env = aiogram.testing.build_environment(mut b)?
+        let bot = env.bot()
+        let actor = env.user(alice).in_(team)
+
+        let later = aiogram.testing.date_of(std.time.Timestamp { ns: env.now().ns + 86_400_000_000_000 })
+        amend(env, team, alice) { m => m.until_date = .Some(later) }
+        actor.join(service_message: false)?
+        assert env.member(team, alice)?.status == "member" && env.member(team, alice)?.until_date == .Some(later)
+        // A member limit of a link doesn't keep anybody out.
+        bot.create_chat_invite_link(chat_id: .Id(team), member_limit: .Some(0))?
+        actor.join()?
+
+        assert wrong(try actor.demote(subject: .Some(bob))).contains("nothing to demote") && env.member(team, bob)?.status == "left"
+        bot.restrict_chat_member(chat_id: .Id(team), user_id: alice, permissions: aiogram.types.ChatPermissions { can_send_messages: .Some(false) })?
+        assert wrong(try actor.demote(subject: .Some(alice))).contains("nothing to demote") && env.member(team, alice)?.status == "restricted"
+        // Permissions bind the bot; a test makes its people do what it says.
+        actor.send("still sent")?
+        assert env.last_text(team)? == "still sent"
+
+        bot.promote_chat_member(chat_id: .Id(team), user_id: alice, can_pin_messages: .Some(true))?
+        actor.join()?
+        assert env.member(team, alice)?.status == "administrator" && (match env.member(team, alice)?.rights { .Some(r) => r.can_pin_messages == .Some(true), .None => false })
+
+        actor.demote(subject: .Some(alice))?
+        bot.ban_chat_member(chat_id: .Id(team), user_id: alice)?
+        for told in [wrong(try actor.join()), wrong(try actor.leave()), wrong(try actor.request_join())] { assert lacks(told, "is banned") == "" }
+        assert env.member(team, alice)?.status == "kicked" && env.chat(team)?.join_requests.is_empty()
+    }
+}
+
+/// A forum with Alice, another bot, an anonymous administrator and an owner.
+struct Crowd { env: aiogram.testing.BotTestEnvironment, chat: i64, thread: i64, channel: i64, alice: i64, other: i64, admin: i64, owner: i64 }
+struct CrowdOptions { ours: bool = false, theirs: bool = false, privacy: bool = true, status: str = "member", service: bool = true }
+fn crowd(options: CrowdOptions = CrowdOptions {}) -> Crowd
+    needs { aiogram.testing.Env, aiogram.testing.UnderTest, aiogram.App, std.sys.Clock } fails { aiogram.Error, aiogram.testing.DeclarationError, aiogram.testing.WorldLookupError }
+{
+    let b = aiogram.testing.Blueprint.new(bot_to_bot_mode: options.ours, bot_group_privacy: options.privacy)
+    let alice = b.add_user("Alice")?
+    let other = b.add_user("Other", username: .Some("other_bot"), is_bot: true, bot_to_bot_mode: options.theirs)?
+    let admin = b.add_user("Admin")?
+    let owner = b.add_user("Owner")?
+    let chat = b.add_supergroup("Forum", members: [(alice, "member"), (owner, "creator")], bot_status: .Some(options.status.clone()), is_forum: true)?
+    b.set_member(chat, other, rights: .Some(aiogram.testing.administrator_rights()))?
+    b.set_member(chat, admin, rights: .Some(rights() { r => r.is_anonymous = true }), custom_title: .Some("Host"))?
+    let topic = b.add_topic(chat, "Game")
+    let channel = b.add_channel("News", members: [(other, "administrator")])?
+    let env = aiogram.testing.build_environment(mut b, deliver_service_messages_from_bots: options.service)?
+    Crowd { env: move env, chat, thread: b.topics[topic].message_thread_id ?? 0, channel, alice, other, admin, owner }
+}
+/// Why an update was withheld, `-` when it wasn't.
+fn withheld(d: aiogram.testing.Delivery) -> str { d.withheld.clone() ?? "-" }
+
+test "another bot's messages reach the bot as bot-to-bot mode says" {
+    provide { Bench, App.Listener } {
+        let c = crowd()?
+        let other = c.env.user(c.other).in_(c.chat)
+        let kept = other.send("hello")?
+        assert kept.withheld is .Some(_) && lacks(withheld(kept), "Bot-to-Bot") == "" && !kept.is_handled()
+        let stored = c.env.last_message(c.chat)?
+        assert stored.text == .Some("hello") && (match aiogram.types.peek(stored.from_user) { .Some(u) => u.is_bot && u.id == c.other, .None => false })
+        assert notes() == 0 && c.env.routes().is_empty() && c.env.last_route() is .None
+        let edited = other.edit(stored, "v2")?
+        assert edited.withheld is .Some(_) && edited.update()?.edited_message is .Some(_) && c.env.last_text(c.chat)? == "v2"
+        // A person is never held back, nor is what the channel posts.
+        assert c.env.user(c.alice).in_(c.chat).send("plain")?.is_handled()
+        c.env.user(c.other).in_(c.channel).send("news")?
+        assert saw("channel_post", "text") == "news" && saw("channel_post", "from") == "-"
+
+        // With the mode of either, a command that names the bot and a reply to it.
+        for options in [CrowdOptions { ours: true }, CrowdOptions { theirs: true }] {
+            let d = crowd(options)?
+            let they = d.env.user(d.other).in_(d.chat)
+            assert they.send("/start@Test_Bot now")?.is_handled()
+            assert they.send_with(.None) { m => m.caption = .Some("/start@test_bot") }?.is_handled()
+            let question = d.env.bot().send_message(chat_id: .Some(.Id(d.chat)), text: "question")?
+            assert they.reply(question, "answer")?.is_handled()
+            assert they.send("/start@someone_bot")?.withheld is .Some(_) && they.send("plain")?.withheld is .Some(_)
+            d.env.user(d.alice).in_(d.chat).send("hi")?
+            let hers = d.env.last_message(d.chat)?
+            assert they.reply(hers, "hi Alice")?.withheld is .Some(_)
+            // Everything in a topic replies to its root, which is the bot's.
+            assert they.in_(d.chat, topic: .Some(d.thread)).send("in the game")?.withheld is .Some(_)
+            assert d.env.last_message(d.chat)?.reply_to_message is .Some(_)
+        }
+        let neither = crowd(status: "administrator")?
+        assert neither.env.user(neither.other).in_(neither.chat).send("/start@test_bot")?.withheld is .Some(_)
+
+        // With the bot's own mode it reads everything as an administrator or without Group Privacy.
+        let cases = [
+            (CrowdOptions { ours: true, status: "administrator" }, true), (CrowdOptions { ours: true, privacy: false }, true),
+            (CrowdOptions { ours: true }, false), (CrowdOptions { theirs: true, status: "administrator" }, false),
+        ]
+        for i in 0..cases.len() {
+            let d = crowd(cases[i].0)?
+            assert d.env.user(d.other).in_(d.chat).send("plain")?.is_handled() == cases[i].1
+        }
+    }
+}
+
+test "another bot in private and in a business chat" {
+    provide { Bench, App.Listener } {
+        let one_sided = crowd(ours: true)?
+        assert wrong(try one_sided.env.user(one_sided.other).send("hi")).contains("both turn on Bot-to-Bot")
+        let both = crowd(ours: true, theirs: true)?
+        both.env.user(both.other).send("hi")?
+        assert saw("message", "text") == "hi" && saw("message", "from.is_bot") == "true"
+
+        for mode in [true, false] {
+            let b = aiogram.testing.Blueprint.new()
+            let owner = b.add_user("Owner")?
+            let other = b.add_user("Other", is_bot: true, bot_to_bot_mode: mode)?
+            b.add_private_chat(other)?
+            let connection = b.add_business_connection(owner)
+            let env = aiogram.testing.build_environment(mut b)?
+            let result = wrong(try env.user(other).in_(other, business: .Some(connection)).send("hi"))
+            assert if mode { result == "-" } else { result.contains("business chat") }
+        }
+        assert saw("business_message", "from.is_bot") == "true"
+    }
+}
+
+test "another bot's service messages" {
+    provide { Bench, App.Listener } {
+        let c = crowd()?
+        let other = c.env.user(c.other).in_(c.chat)
+        assert other.close_topic(.Some(c.thread))?.is_handled()
+        assert c.env.topic(c.chat, .Some(c.thread))?.is_closed && saw("message", "from.id") == "${c.other}" && saw("message", "forum_topic_closed") == "{}"
+        assert other.send_with(.None) { m => m.new_chat_title = .Some("Renamed") }?.is_handled()
+
+        let quiet = crowd(theirs: true, service: false)?
+        let they = quiet.env.user(quiet.other).in_(quiet.chat)
+        let before = notes()
+        let closed = they.close_topic(.Some(quiet.thread))?
+        assert quiet.env.topic(quiet.chat, .Some(quiet.thread))?.is_closed && quiet.env.last_message(quiet.chat)?.forum_topic_closed is .Some(_)
+        assert lacks(withheld(closed), "deliver_service_messages_from_bots: false") == ""
+        let bots = they.create_topic("Bots")?
+        assert quiet.env.topic(quiet.chat, .Some(bots))?.creator_id == .Some(quiet.other)
+        assert lacks(withheld(they.send_with(.None) { m => m.new_chat_title = .Some("Renamed") }?), "deliver_service_messages_from_bots: false") == ""
+        assert notes() == before
+        // What it writes still follows the mode, and its rights count as a person's do.
+        assert they.send("/start@test_bot")?.is_handled()
+        amend(quiet.env, quiet.chat, quiet.other) { m => m.rights = .Some(rights() { r => r.can_manage_topics = .Some(false) }) }
+        assert wrong(try they.in_(quiet.chat).close_general_topic()).contains("can_manage_topics")
+    }
+}
+
+test "what only a person does" {
+    provide { Bench, App.Listener } {
+        let c = crowd()?
+        let bot = c.env.user(c.other).in_(c.chat)
+        for (told, action) in [
+            (wrong(try bot.click("go")), "press buttons"), (wrong(try bot.inline_query("q")), "use inline mode"), (wrong(try bot.chosen_inline_result("r1")), "use inline mode"),
+            (wrong(try bot.vote("p1", [0])), "vote in polls"), (wrong(try bot.pay()), "pay"), (wrong(try bot.pre_checkout_query()), "confirm a checkout"),
+            (wrong(try bot.shipping_query()), "ask for shipping"), (wrong(try bot.purchase_paid_media()), "buy paid media"), (wrong(try bot.update_subscription()), "subscribe to the bot"),
+            (wrong(try bot.boost()), "boost a chat"), (wrong(try bot.remove_boost()), "withdraw a boost"), (wrong(try bot.follow_deep_link()), "follow deep links"),
+        ] { assert lacks(told, "cannot $action: only a person") == "" }
+        assert notes() == 0
+    }
+}
+
+test "an anonymous administrator posts as the group" {
+    provide { Bench, App.Listener } {
+        let c = crowd()?
+        let admin = c.env.user(c.admin).in_(c.chat, anonymous: true)
+        admin.send("Night falls", data: told("state", "playing"))?
+        assert saw("message", "from.id") == "1087968824" && saw("message", "from.username") == "GroupAnonymousBot" && saw("message", "from.first_name") == "Group" && saw("message", "from.is_bot") == "true"
+        assert saw("message", "sender_chat.id") == "${c.chat}" && saw("message", "author_signature") == "Host"
+        // The state is the anonymous bot's, shared by all of them.
+        assert admin.state()?.get_state()? == .Some("playing") && c.env.state(c.admin, chat: .Some(c.chat))?.get_state()? is .None
+        admin.edit(c.env.last_message(c.chat)?, "Day breaks")?
+        assert c.env.last_text(c.chat)? == "Day breaks"
+        admin.send_with(.Some("hi")) { m => m.author_signature = .Some("Narrator") }?
+        assert c.env.last_message(c.chat)?.author_signature == .Some("Narrator")
+        c.env.user(c.alice).in_(c.chat).send("mine")?
+        assert wrong(try admin.edit(c.env.last_message(c.chat)?, "theirs")).contains("can edit only their own")
+        amend(c.env, c.chat, c.admin) { m => m.custom_title = .None }
+        admin.send("untitled")?
+        assert c.env.last_message(c.chat)?.author_signature is .None
+
+        // Service messages have the sender and no signature.
+        let d = crowd()?
+        let host = d.env.user(d.admin).in_(d.chat, anonymous: true)
+        let guild: i64 = 5000
+        d.env.world() { w => w.communities.push(aiogram.testing.CommunityState { id: guild, name: "Club" }) }
+        let from = notes()
+        host.close_topic(.Some(d.thread))?
+        host.hide_general_topic()?
+        host.promote(["can_pin_messages"], subject: .Some(d.alice))?
+        host.add_chat_to_community(guild)?
+        let thread = host.create_topic("Mafia")?
+        let count: u64 = 0
+        for note in Notes.all()[from..] {
+            assert field(note.event, "from.username") == "GroupAnonymousBot" && field(note.event, "author_signature") == "-"
+            if note.handler == "message" {
+                assert field(note.event, "sender_chat.id") == "${d.chat}"
+                count += 1
+            }
+        }
+        assert count == 4
+        // The topic belongs to the person behind it.
+        assert d.env.topic(d.chat, .Some(thread))?.creator_id == .Some(d.admin)
+        for told in [wrong(try host.join()), wrong(try host.leave()), wrong(try host.request_join())] { assert lacks(told, "anonymous administrator cannot") == "" }
+    }
+}
+
+test "the rights behind anonymity are the person's" {
+    provide { Bench, App.Listener } {
+        let c = crowd()?
+        for who in [c.admin, c.owner] {
+            amend(c.env, c.chat, who) { m =>
+                m.status = "administrator"
+                m.rights = .Some(rights() { r =>
+                    r.is_anonymous = true
+                    r.can_manage_topics = .Some(false)
+                })
+            }
+        }
+        let admin = c.env.user(c.admin).in_(c.chat, anonymous: true)
+        let owner = c.env.user(c.owner).in_(c.chat, anonymous: true)
+        assert wrong(try admin.close_topic(.Some(c.thread))).contains("can_manage_topics")
+        let own = admin.create_topic("Mafia")?
+        admin.close_topic(.Some(own))?
+        c.env.user(c.admin).in_(c.chat).reopen_topic(.Some(own))?
+        assert !c.env.topic(c.chat, .Some(own))?.is_closed && wrong(try owner.close_topic(.Some(own))).contains("can_manage_topics")
+        owner.send("hi")?
+        assert saw("message", "sender_chat.id").ends_with("${c.chat}")
+
+        // Only an anonymous administrator of a supergroup binds, and only while being one.
+        amend(c.env, c.chat, c.admin) { m => m.rights = .Some(aiogram.testing.administrator_rights()) }
+        assert wrong(try admin.send("hi")).contains("not an anonymous administrator")
+        for who in [c.alice, c.admin] { assert wrong(try c.env.user(who).in_(c.chat, anonymous: true).send("hi")).contains("is_anonymous: true") }
+        let b = aiogram.testing.Blueprint.new()
+        let boss = b.add_user("Admin")?
+        let group = b.add_group("Group", members: [(boss, "administrator")])?
+        let basic = aiogram.testing.build_environment(mut b)?
+        assert wrong(try basic.user(boss).in_(group, anonymous: true).send("hi")).contains("Only a supergroup")
+    }
+}
+
+test "the bot's settings reach getMe and the bot" {
+    provide { Bench, App.Listener } {
+        for privacy in [true, false] {
+            let b = aiogram.testing.Blueprint.new(bot_group_privacy: privacy)
+            let env = aiogram.testing.build_environment(mut b)?
+            assert env.bot().get_me(aiogram.methods.GetMe {})?.can_read_all_group_messages == !privacy && env.bot().me()?.can_read_all_group_messages == !privacy
+            env.world() { w => w.bot_group_privacy = !privacy }
+            assert env.bot().get_me(aiogram.methods.GetMe {})?.can_read_all_group_messages == privacy && env.bot().me()?.can_read_all_group_messages == privacy
+            assert env.calls().count<aiogram.methods.GetMe>() == 2
+        }
+    }
+}
+
+test "an update that never arrives" {
+    provide { Bench, App.Listener } {
+        let c = crowd()?
+        let host = c.env.user(c.admin).in_(c.chat)
+        let player = c.env.user(c.alice).in_(c.chat, topic: .Some(c.thread))
+        player.send("handled")?
+        let routes = c.env.all_routes().len()
+        let before = notes()
+        let closed = host.close_topic(.Some(c.thread), deliver: false)?
+        assert c.env.topic(c.chat, .Some(c.thread))?.is_closed && c.env.last_message(c.chat)?.forum_topic_closed is .Some(_)
+        assert withheld(closed) == "withheld by the test with deliver: false" && closed.update()?.message is .Some(_) && closed.outcome is .None
+        // It is the last thing the test did, and it went nowhere.
+        assert c.env.routes().is_empty() && c.env.last_route() is .None && c.env.all_routes().len() == routes
+        c.env.assert_updates_handled()?
+        player.send("hello", deliver: false)?
+        assert c.env.last_text(c.chat)? == "hello"
+        player.reply(c.env.last_message(c.chat)?, "second", deliver: false)?
+        assert replied_to(c.env.last_message(c.chat)?) == "hello"
+        let newcomer = c.env.add_user("Newcomer")?
+        let joined = c.env.user(newcomer).in_(c.chat).join(deliver: false)?
+        assert c.env.member(c.chat, newcomer)?.status == "member" && joined.update()?.chat_member is .Some(_) && c.env.last_message(c.chat)?.new_chat_members is .Some(_)
+        assert host.promote(["can_pin_messages"], subject: .Some(c.alice), deliver: false)?.withheld is .Some(_) && c.env.member(c.chat, c.alice)?.status == "administrator"
+        assert c.env.topic(c.chat, .Some(host.create_topic("Round 2", deliver: false)?))?.name == "Round 2"
+        let hidden = c.env.user(c.admin).in_(c.chat, anonymous: true).reopen_topic(.Some(c.thread), deliver: false)?
+        assert hidden.withheld is .Some(_) && c.env.last_message(c.chat)?.sender_chat is .Some(_)
+
+        let alone = c.env.user(c.alice)
+        for told in [
+            withheld(alone.inline_query("q", deliver: false)?), withheld(alone.boost(deliver: false)?), withheld(alone.remove_boost(deliver: false)?), withheld(alone.chosen_inline_result("r1", deliver: false)?),
+            withheld(alone.shipping_query("p", deliver: false)?), withheld(alone.pre_checkout_query("p", deliver: false)?), withheld(alone.pay("p", deliver: false)?), withheld(alone.purchase_paid_media("p", deliver: false)?),
+            withheld(alone.update_subscription("p", deliver: false)?), withheld(alone.manage_bot(deliver: false)?), withheld(alone.guest_message("x", deliver: false)?), withheld(alone.stop_message_generation(1, deliver: false)?),
+            withheld(alone.widget_query("p", deliver: false)?), withheld(alone.shared_widget_query("p", deliver: false)?), withheld(alone.request_join(deliver: false)?), withheld(alone.add_bot(deliver: false)?),
+        ] { assert told == "withheld by the test with deliver: false" }
+        assert notes() == before
+    }
+}

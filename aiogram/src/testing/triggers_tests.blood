@@ -175,7 +175,7 @@ test "what the rarer updates carry" {
     provide { Bench, App.Listener } {
         let s = stage()?
         let alice = s.env.user(s.alice)
-        alice.chosen_inline_result("result-1", "search")?
+        alice.chosen_inline_result("result-1", query: "search")?
         assert saw("chosen_inline_result", "result_id") == "result-1" && saw("chosen_inline_result", "query") == "search"
         alice.purchase_paid_media("media-1")?
         assert saw("purchased_paid_media", "paid_media_payload") == "media-1"

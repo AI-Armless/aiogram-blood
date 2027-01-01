@@ -149,3 +149,18 @@ fn offer(env: aiogram.testing.BotTestEnvironment, chat: i64, text: str, data: st
 }
 /// The text when it lacks a part, so that a failing `assert lacks(text, part) == ""` shows it.
 fn lacks(text: str, part: str) -> str { if text.contains(part) { "" } else { "`$text` lacks `$part`" } }
+/// Changes someone's membership behind the bot's back.
+fn amend(env: aiogram.testing.BotTestEnvironment, chat: i64, user: i64, change: (mut aiogram.testing.MemberState) -> ()) needs { aiogram.testing.Env } {
+    env.world() { w => { if w.find_chat(chat) is .Some(c) {
+        let m = w.member_at(c, user)
+        change(mut w.chats[c].members[m])
+    } } }
+}
+/// Administrator rights with some of them changed.
+fn rights(change: (mut aiogram.types.ChatAdministratorRights) -> ()) -> aiogram.types.ChatAdministratorRights {
+    let r = aiogram.testing.administrator_rights()
+    change(mut r)
+    move r
+}
+/// How many updates the handlers saw.
+fn notes() -> u64 needs { Notes } { Notes.all().len() }
