@@ -1,0 +1,44 @@
+namespace aiogram.utils.i18n
+
+/// The [[I18n]] of the code that runs now: Python's `with i18n.context():` and the global functions
+/// that look into it.
+///
+/// ```blood
+/// fn greeting() -> str needs { aiogram.utils.i18n.Current } { aiogram.utils.i18n.gettext("Hello!") }
+///
+/// fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+///     provide { aiogram.utils.i18n.Current.In(i18n, aiogram.utils.i18n.current_locale(ctx)?) } {
+///         ctx.message()?.answer(greeting()).emit(ctx.bot)?
+///     }
+///     .Done
+/// }
+/// ```
+/// Contexts nest as in Python. Where Python raises `LookupError("I18n context is not set")`, a program
+/// that provides none doesn't compile. In place of a subclass of `I18n`, write a layer of your own.
+pub service Current {
+    /// `I18n.get_current()`.
+    fn i18n() -> I18n
+    /// What [[gettext]] returns.
+    fn translate(singular: str, options: TextOptions) -> str
+}
+/// `i18n` as it is: `with i18n.context():`.
+pub layer Current.Of(i18n: I18n): Current {
+    fn i18n() -> I18n { i18n.clone() }
+    fn translate(singular: str, options: TextOptions) -> str { i18n.gettext(singular, options) }
+}
+/// `i18n` with another current locale, such as the one of the update.
+pub layer Current.In(i18n: I18n, locale: str): Current {
+    fn i18n() -> I18n {
+        let now = i18n.clone()
+        now.current_locale = locale.clone()
+        move now
+    }
+    fn translate(singular: str, options: TextOptions) -> str {
+        translated(i18n, singular, options, match options.locale { .Some(l) => l, .None => locale })
+    }
+}
+
+/// The [[I18n]] in use.
+pub fn get_i18n() -> I18n needs { Current } { Current.i18n() }
+/// The translation by the [[I18n]] in use: `gettext("test", plural: .Some("tests"), n: 5)`.
+pub fn gettext(singular: str, options: TextOptions = TextOptions {}) -> str needs { Current } { Current.translate(singular, options) }

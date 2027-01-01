@@ -467,13 +467,13 @@ pub fn Message.send_copy(m: Message, move chat_id: ChatIdUnion, move options: Co
     }
     if peek(m.checklist) is .Some(list) {
         if !filled(o.business_connection_id) {
-            fail .Misuse { message: "Checklist messages can't be copied without business_connection_id: checklists can be sent only on behalf of a connected business account." }
+            fail .Raised { class: "TypeError", message: "Checklist messages can't be copied without business_connection_id: checklists can be sent only on behalf of a connected business account." }
         }
         let keyboard: Option<Ref<InlineKeyboardMarkup>> = .None
         if peek(o.reply_markup) is .Some(markup) {
             match markup {
                 .InlineKeyboardMarkup(k) => { keyboard = .Some(Ref.new(k.clone())) },
-                _ => fail .Misuse { message: "reply_markup of a checklist can only be an InlineKeyboardMarkup" },
+                _ => fail .Raised { class: "ValidationError", message: "reply_markup of a checklist can only be an InlineKeyboardMarkup" },
             }
         }
         let tasks: Vec<InputChecklistTask> = []
@@ -497,7 +497,7 @@ pub fn Message.send_copy(m: Message, move chat_id: ChatIdUnion, move options: Co
             suggested_post_parameters: move o.suggested_post_parameters, message_effect_id: move o.message_effect_id,
         })
     }
-    fail .Misuse { message: "This type of message can't be copied." }
+    fail .Raised { class: "TypeError", message: "This type of message can't be copied." }
 }
 priv fn largest(sizes: Option<Vec<PhotoSize>>) -> Option<str> {
     match sizes { .Some(all) => if all.len() > 0 { .Some(all[all.len() - 1].file_id.clone()) } else { .None }, .None => .None }
@@ -507,10 +507,8 @@ priv fn largest(sizes: Option<Vec<PhotoSize>>) -> Option<str> {
 pub fn to_input_rich_message(rich: RichMessage) -> InputRichMessage fails { aiogram.Error } {
     let received = std.json.encode(rich)
     try { std.json.decode<InputRichMessage>(std.json.encode(to_input(std.json.Value.parse(received)?)?))? } catch {
-        aiogram.Error.Misuse { message } => fail .Misuse { message: message.clone() },
-        aiogram.Error.Decode { message, original, data } => fail .Decode { message: message.clone(), original: original.clone(), data: data.clone() },
-        std.json.Bad { at, field, expected, found } => fail .Decode {
-            message: "Failed to convert the rich message", original: "bad at $at ${field ?? ""}: expected $expected, found $found", data: move received,
+        std.json.Bad { at, field, expected, found } => fail .Raised {
+            class: "ValidationError", message: "1 validation error for InputRichMessage\n${field ?? "byte $at"}\n  expected $expected, found $found",
         },
         _ => ?,
     }
@@ -541,11 +539,11 @@ priv fn to_input(v: std.json.Value) -> std.json.Value fails { aiogram.Error } {
 }
 priv fn media_reference(payload: std.json.Value, has_spoiler: Option<view std.json.Value>) -> std.json.Value fails { aiogram.Error } {
     let file = match payload {
-        .List(sizes) => if sizes.len() > 0 { sizes[sizes.len() - 1].get_view("file_id") } else { fail .Misuse { message: "list index out of range" } },
+        .List(sizes) => if sizes.len() > 0 { sizes[sizes.len() - 1].get_view("file_id") } else { fail .Raised { class: "IndexError", message: "list index out of range" } },
         _ => payload.get_view("file_id"),
     }
     let out = std.json.object()
-    match file { .Some(id) => out.push("media", id), .None => fail .Misuse { message: "'file_id'" } }
+    match file { .Some(id) => out.push("media", id), .None => fail .Raised { class: "KeyError", message: "'file_id'" } }
     if has_spoiler is .Some(s) && !s.is_null() { out.push("has_spoiler", s) }
     std.json.ObjectBuilder.finish(move out)
 }

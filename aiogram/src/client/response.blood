@@ -45,14 +45,7 @@ priv fn prune(v: std.json.Value) -> std.json.Value {
 
 /// Python's `BaseSession.check_response`: the result, or the error for the status code.
 pub fn check_response<R: std.Json>(request: Request, raw: RawResponse) -> R fails { aiogram.Error } {
-    let response = std.json.decode<Response<R>>(raw.body) catch {
-        e => {
-            // JSON that doesn't parse at all and JSON of the wrong shape are told apart.
-            let shaped = (try std.json.Value.parse(raw.body)) is .Ok(_)
-            let message = if shaped { "Failed to deserialize object" } else { "Failed to decode object" }
-            fail .Decode { message: message.clone(), original: e.format_in(raw.body), data: raw.body.clone() }
-        }
-    }
+    let response = std.json.decode<Response<R>>(raw.body) catch { _ => converted<R>(request.method, raw.body)? }
     let Response { ok, result, description, parameters, .. } = move response
     if ok && raw.status >= 200 && raw.status <= 226 {
         match move result {
@@ -63,20 +56,30 @@ pub fn check_response<R: std.Json>(request: Request, raw: RawResponse) -> R fail
     fail .Api(api_error(request, raw.status, description ?? "None", parameters))
 }
 
+/// A response that the strict decoder refuses, as pydantic reads it.
+priv fn converted<R: std.Json>(method: str, body: str) -> Response<R> fails { aiogram.Error } {
+    let value = std.json.Value.parse(body) catch { e => fail .Decode { message: "Failed to decode object", original: e.format_in(body), data: body.clone() } }
+    let checked = aiogram.types.validate_response(method, value) catch { e => fail undecoded(e.to_text(), body) }
+    std.json.decode<Response<R>>(std.json.encode(checked)) catch { e => fail undecoded(e.format(), body) }
+}
+priv fn undecoded(why: str, body: str) -> aiogram.Error {
+    .Decode { message: "Failed to deserialize object", original: "pydantic_core._pydantic_core.ValidationError: $why", data: body.clone() }
+}
+
 priv fn api_error(request: Request, status: u16, description: str, parameters: Option<aiogram.types.Ref<aiogram.types.ResponseParameters>>) -> aiogram.ApiError {
     if parameters is .Some(boxed) {
         let p = aiogram.types.Ref.view(boxed)
         if p.retry_after is .Some(n) && n != 0 {
             let place = chat_suffix(request, "in chat")
             return aiogram.ApiError {
-                kind: .RetryAfter { retry_after: n }, method: request.method.clone(),
+                kind: .RetryAfter { retry_after: n }, method: request.method.clone(), fields: request.fields.clone(),
                 message: "Flood control exceeded on method '${class_name(request.method)}'$place. Retry in $n seconds.\nOriginal description: $description",
             }
         }
         if p.migrate_to_chat_id is .Some(id) && id != 0 {
             let place = chat_suffix(request, "from")
             return aiogram.ApiError {
-                kind: .MigrateToChat { migrate_to_chat_id: id }, method: request.method.clone(),
+                kind: .MigrateToChat { migrate_to_chat_id: id }, method: request.method.clone(), fields: request.fields.clone(),
                 message: "The group has been migrated to a supergroup with id $id$place\nOriginal description: $description",
             }
         }
@@ -90,7 +93,7 @@ priv fn api_error(request: Request, status: u16, description: str, parameters: O
         413 => .EntityTooLarge,
         _ => if status >= 500 { if description.contains("restart") { .Restarting } else { .Server } } else { .Other },
     }
-    aiogram.ApiError { kind: move kind, method: request.method.clone(), message: description.clone() }
+    aiogram.ApiError { kind: move kind, method: request.method.clone(), message: description.clone(), fields: request.fields.clone() }
 }
 
 priv fn chat_suffix(request: Request, word: str) -> str {

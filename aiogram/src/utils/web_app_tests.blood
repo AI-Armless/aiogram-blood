@@ -38,12 +38,12 @@ test "numbers and flags may be written as strings, and new fields are kept" {
 }
 test "data that doesn't fit is refused" {
     for bad in ["hash=x", "auth_date=1", "hash=x&auth_date=soon", "hash=x&auth_date=1&user=%5B1%5D", "hash=x&auth_date=1&user=%7B%22id%22%3A1%7D", "hash=x&auth_date=1&query_id=%5Bx%5D"] {
-        assert (try parse_webapp_init_data(bad)) is .Err(.Decode { .. })
+        assert (try parse_webapp_init_data(bad)) is .Err(.Raised { class, .. }) && class is "JSONDecodeError" | "ValidationError"
     }
 }
 test "safe_parse_webapp_init_data checks before it reads" {
     provide { crypto.Unaudited } {
         assert safe_parse_webapp_init_data("42:TEST", INIT_DATA)?.query_id == .Some("test")
-        assert (try safe_parse_webapp_init_data("42:TOKEN", "${INIT_DATA[..INIT_DATA.len() - 64]}test")) is .Err(.Misuse { message }) && message == "Invalid init data signature"
+        assert (try safe_parse_webapp_init_data("42:TOKEN", "${INIT_DATA[..INIT_DATA.len() - 64]}test")) is .Err(.Raised { class: "ValueError", message, .. }) && message == "Invalid init data signature"
     }
 }

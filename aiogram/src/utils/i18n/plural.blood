@@ -12,7 +12,7 @@ priv enum PluralNode {
     Choice { condition: u64, yes: u64, no: u64 },
 }
 
-priv fn bad_plural(message: str) -> aiogram.Error { .Misuse { message: message.clone() } }
+priv fn bad_plural(message: str) -> aiogram.Error { .Raised { class: "ValueError", message: message.clone() } }
 
 /// `n != 1`, which is used until a catalogue says otherwise.
 pub fn Plural.germanic() -> Plural { Plural { nodes: [.N, .Number(1), .Binary { op: "!=", left: 0, right: 1 }], root: 2 } }
@@ -64,7 +64,7 @@ priv fn arithmetic(op: str, a: i64, b: i64) -> i64 fails { aiogram.Error } {
         "-" => std.i64.checked_sub(a, b) ?? fail bad_plural(too_big),
         "*" => std.i64.checked_mul(a, b) ?? fail bad_plural(too_big),
         _ => {
-            if b == 0 { fail bad_plural("integer division or modulo by zero") }
+            if b == 0 { fail .Raised { class: "ZeroDivisionError", message: if op == "/" { "integer division or modulo by zero" } else { "integer modulo by zero" } } }
             if b == -1 { return if op == "/" { std.i64.checked_sub(0, a) ?? fail bad_plural(too_big) } else { 0 } }
             let rest = a % b
             let down = rest != 0 && (rest < 0) != (b < 0)

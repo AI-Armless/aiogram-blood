@@ -11,9 +11,10 @@ pub fn F.check(f: F, mut ctx: aiogram.Context) -> bool needs { aiogram.App } fai
     }
     take_result(result, mut ctx)
 }
-/// Python's `MagicData`: resolves the data of the handler. The names are `event`, `bot` (its `id`), the
+/// Python's `MagicData`: resolves the data of the handler. The names are `event`, `bot` and `bots` (their
+/// `id` and `token`), `dispatcher` (`name`, `workflow_data`), `state` (its `key`), `fsm_storage`, the other
 /// entries aiogram adds (`event_update`, `event_from_user`, `event_chat`, `event_thread_id`,
-/// `event_context`, `event_router`, `raw_state`, `handler`) and everything in `ctx.data`.
+/// `event_context`, `event_router`, `raw_state`, `handler` with its `flags`) and everything in `ctx.data`.
 pub fn F.check_data(f: F, mut ctx: aiogram.Context) -> bool needs { aiogram.App } fails { aiogram.Error } {
     let result = f.resolve_with(data_of(ctx), { name, value => call_app(name, value) })?
     take_result(result, mut ctx)
@@ -45,31 +46,132 @@ pub fn event_of(ctx: aiogram.Context) -> Py {
     }
     load(ctx.event_value(), event_kind(ctx.event_type))
 }
-/// An exception with the attributes Python's has.
-priv fn exception(e: aiogram.Error) -> Py {
+/// An object of Python with these attributes; `hidden` are more that only Python has.
+priv fn instance(class: str, move entries: Vec<(str, Py)>, fields: u64 = 0) -> Py { .Instance(Box.new(instance_of(class, move entries, fields))) }
+priv fn instance_of(class: str, move entries: Vec<(str, Py)>, fields: u64 = 0) -> Instance {
     let names: Vec<str> = []
     let values: Vec<Py> = []
-    if e is .Api(a) {
-        names.push("message")
-        values.push(.Str(a.message.clone()))
-        match a.kind {
-            .RetryAfter { retry_after } => { names.push("retry_after"); values.push(.Int(retry_after)) },
-            .MigrateToChat { migrate_to_chat_id } => { names.push("migrate_to_chat_id"); values.push(.Int(migrate_to_chat_id)) },
-            _ => {},
+    for e in move entries {
+        let (k, v) = move e
+        names.push(move k)
+        values.push(move v)
+    }
+    Instance { class: class.clone(), names: move names, values: move values, fields, hidden: members_of(class).clone() }
+}
+/// The attributes Python's class has.
+priv fn members_of(class: str) -> str {
+    for i in 0..CLASS_MEMBERS.len() { if CLASS_MEMBERS[i].0 == class { return CLASS_MEMBERS[i].1.clone() } }
+    ""
+}
+
+/// An exception with the attributes Python's has.
+priv fn exception(e: aiogram.Error) -> Py {
+    let all: Vec<(str, Py)> = []
+    match e {
+        .Api(a) => {
+            all.push(("message", .Str(a.message.clone())))
+            all.push(("label", .Str(a.label())))
+            all.push(("url", Constant.constant(a.kind.url())))
+            all.push(("method", request_method(a)))
+            match a.kind {
+                .RetryAfter { retry_after } => all.push(("retry_after", .Int(retry_after))),
+                .MigrateToChat { migrate_to_chat_id } => all.push(("migrate_to_chat_id", .Int(migrate_to_chat_id))),
+                _ => {},
+            }
+        },
+        .Decode { message, data, .. } => {
+            all.push(("message", .Str(message.clone())))
+            all.push(("data", .Str(data.clone())))
+        },
+        .File { path, message, .. } => {
+            let end = message.find("] ") ?? 0
+            let code: Option<i64> = if end > 7 && message.starts_with("[Errno ") { try std.num.parse_i64(message[7..end]) } else { .None }
+            if code is .Some(n) {
+                let reason: str = message[end + 2..].clone()
+                all.push(("errno", .Int(n)))
+                all.push(("strerror", .Str(reason[..reason.find(": ") ?? reason.len()].clone())))
+                all.push(("filename", .Str(path.clone())))
+            }
+        },
+        .Raised { data, .. } => data.for_each { k, v => all.push((k.clone(), load(v, DYNAMIC))) },
+        .Token { .. } | .Misuse { .. } => {},
+    }
+    let class = e.class_name()
+    let out = instance_of(class, move all)
+    for base in aiogram.filters.class_names(e) { if base != class { out.hidden.push(members_of(base)) } }
+    let text = e.to_text()
+    out.repr = match e {
+        .Api(_) => .Some("$class('$text')"),
+        // The text of a `KeyError` is the key as Python writes it.
+        .Raised { data, .. } => if data.len() > 0 { .None } else if class == "KeyError" || text.is_empty() { .Some("$class($text)") } else { .Some("$class(${quoted(text)})") },
+        .Token { .. } | .Misuse { .. } => .Some("$class(${quoted(text)})"),
+        .Decode { .. } | .File { .. } => .None,
+    }
+    out.text = .Some(move text)
+    .Instance(Box.new(move out))
+}
+/// `exception.method`: the request by the class of its method. Parameters that weren't sent are `None`.
+priv fn request_method(a: aiogram.ApiError) -> Py {
+    let all: Vec<(str, Py)> = [(f.0.clone(), load(f.1, DYNAMIC)) for f in a.fields]
+    let class = a.method.clone()
+    let row = "|${a.method} "
+    let at = METHOD_FIELDS.find(row) ?? METHOD_FIELDS.len()
+    if at < METHOD_FIELDS.len() {
+        let from = at + row.len()
+        let words = METHOD_FIELDS[from..METHOD_FIELDS.find_from("|", from) ?? METHOD_FIELDS.len()].split(" ")
+        class = words[0].clone()
+        for i in 1..words.len() {
+            let name = words[i].clone()
+            if a.fields.find_index({ f => f.0 == name }) is .None { all.push((move name, .None)) }
         }
     }
-    .Error { text: e.to_text(), names: move names, values: move values }
+    all.push(("__api_method__", .Str(a.method.clone())))
+    instance(class, move all)
 }
 priv fn object<T: std.Json>(type_name: str, value: T) -> Py {
     match std.json.Value.parse(std.json.encode(value)) catch { _ => .Null } { .Null => .None, v => Py.from_object(type_name, v) ?? .None }
 }
+priv fn bot_of(b: aiogram.Bot) -> Py { instance("Bot", [("id", .Int(b.id())), ("token", .Str(b.token().to_owned()))]) }
+/// A router or the dispatcher, which is the root router.
+priv fn router_of(name: str, dispatcher: Option<aiogram.DispatcherInfo>) -> Py {
+    let root = dispatcher is .Some(d) && d.name == name
+    let class = if root { "Dispatcher" } else { "Router" }
+    let all: Vec<(str, Py)> = [("name", .Str(name.clone()))]
+    if dispatcher is .Some(d) && root {
+        all.push(("workflow_data", dict_of(d.workflow_data)))
+        if !d.fsm.disabled { all.push(("storage", instance("BaseStorage", []))) }
+    }
+    let out = instance_of(class, move all)
+    out.text = .Some("$class ${quoted(name)}")
+    out.repr = .Some("<$class ${quoted(name)}>")
+    .Instance(Box.new(move out))
+}
+priv fn dict_of(m: Map<str, std.json.Value>) -> Py {
+    let keys: Vec<Py> = []
+    let values: Vec<Py> = []
+    for k in m.keys_view() { if m.get_view(k) is .Some(v) { keys.push(.Str(k.clone())); values.push(load(v, DYNAMIC)) } }
+    .Dict { keys: move keys, values: move values, attrs: false }
+}
+priv fn state_of(s: aiogram.fsm.FSMContext) -> Py {
+    let k = s.key
+    let key = instance("StorageKey", [
+        ("bot_id", .Int(k.bot_id)), ("chat_id", .Int(k.chat_id)), ("user_id", .Int(k.user_id)), ("thread_id", Constant.constant(k.thread_id)),
+        ("business_connection_id", Constant.constant(k.business_connection_id.clone())), ("destiny", .Str(k.destiny.clone())), ("is_guest", .Bool(k.is_guest)),
+    ], 7)
+    instance("FSMContext", [("key", move key), ("storage", instance("BaseStorage", []))])
+}
 priv fn data_of(ctx: aiogram.Context) -> Py {
     let all: Vec<(str, Py)> = [
         ("event", event_of(ctx)),
-        ("bot", Py.attr_dict([("id", .Int(ctx.bot.id()))])),
+        ("bot", bot_of(ctx.bot)),
         ("event_update", load(ctx.raw, event_kind("update"))),
-        ("event_router", Py.attr_dict([("name", .Str(ctx.router.clone()))])),
+        ("event_router", router_of(ctx.router, ctx.dispatcher)),
     ]
+    if ctx.dispatcher is .Some(d) {
+        all.push(("dispatcher", router_of(d.name, ctx.dispatcher)))
+        if !d.fsm.disabled { all.push(("fsm_storage", instance("BaseStorage", []))) }
+    }
+    if !ctx.bots.is_empty() { all.push(("bots", .Seq { kind: .Tuple, items: [bot_of(b) for b in ctx.bots] })) }
     let c = ctx.event_context
     let user: Py = match aiogram.types.peek(c.user) { .Some(u) => object("User", u), .None => .None }
     let chat: Py = match aiogram.types.peek(c.chat) { .Some(x) => object("Chat", x), .None => .None }
@@ -78,13 +180,14 @@ priv fn data_of(ctx: aiogram.Context) -> Py {
     if !(user is .None) { all.push(("event_from_user", user.clone())) }
     if !(chat is .None) { all.push(("event_chat", chat.clone())) }
     if !(thread is .None) { all.push(("event_thread_id", thread.clone())) }
-    all.push(("event_context", Py.attr_dict([
+    all.push(("event_context", instance("EventContext", [
         ("chat", move chat), ("user", move user), ("thread_id", move thread), ("business_connection_id", Constant.constant(c.business_connection_id.clone())),
         ("is_guest", .Bool(c.is_guest)), ("sender_chat", move sender),
         ("user_id", Constant.constant(c.user_id())), ("chat_id", Constant.constant(c.chat_id())),
-    ])))
+    ], 6)))
+    if ctx.state is .Some(s) { all.push(("state", state_of(s))) }
     if ctx.state is .Some(_) || ctx.raw_state is .Some(_) { all.push(("raw_state", Constant.constant(ctx.raw_state.clone()))) }
-    if ctx.handler is .Some(h) { all.push(("handler", Py.attr_dict([("flags", flags_value(h.flags))]))) }
+    if ctx.handler is .Some(h) { all.push(("handler", instance("HandlerObject", [("flags", dict_of(h.flags))]))) }
     for k in ctx.data.keys_view() {
         if ctx.data.get_view(k) is .Some(v) { all.push((k.clone(), load(v, DYNAMIC))) }
     }

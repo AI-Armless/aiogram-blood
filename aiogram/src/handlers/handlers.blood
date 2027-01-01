@@ -68,16 +68,7 @@ pub fn Context.options(c: Context) -> [types.PollOption] from { c } fails { Erro
 
 /// Class of the exception an error handler is called for (`ErrorHandler.exception_name`), with its
 /// name in Python; fails with `.Misuse` in other handlers.
-pub fn Context.exception_name(c: Context) -> str fails { Error } {
-    match failure_of(c)? {
-        .Api(a) => a.kind.class_name(),
-        .Decode { .. } => "ClientDecodeError",
-        .Token { .. } => "TokenValidationError",
-        .File { .. } => "OSError",
-        .Misuse { .. } => "AssertionError",
-        .Raised { class, .. } => class.clone(),
-    }
-}
+pub fn Context.exception_name(c: Context) -> str fails { Error } { failure_of(c)?.class_name() }
 /// Its text, `str(exception)` (`ErrorHandler.exception_message`).
 pub fn Context.exception_message(c: Context) -> str fails { Error } { failure_of(c)?.to_text() }
 priv fn failure_of(c: Context) -> view Error from { c } fails { Error } {

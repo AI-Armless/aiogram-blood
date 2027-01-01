@@ -80,14 +80,34 @@ def schema():
     computed = {"full_name", "url", "shifted_id", "content_type", "html_text", "md_text", "event_type", "event"}
     public = lambda c: {n for n in dir(c) if not n.startswith("_")}
     base = public(T.TelegramObject)
+    called = lambda c, m: callable(getattr(c, m))
     extra = [(16 + i, m) for i, n in enumerate(order) for m in sorted(public(getattr(T, n)) - base - set(getattr(T, n).model_fields) - computed)]
-    o += arr("MODEL_MEMBERS", "str", [q(n) for n in sorted(base)], "Methods and properties every model has in Python; the magic filter refuses them.")
+    other = [m for k, m in extra if not called(getattr(T, order[k - 16]), m)]
+    assert not other, other
+    o += arr("MODEL_MEMBERS", "str", [q(n) for n in sorted(base) if called(T.TelegramObject, n)], "Methods every model has in Python.")
+    o += "// What else every model has; the magic filter refuses these.\npriv const MODEL_PROPERTIES: str = " + q(" " + " ".join(sorted(n for n in base if not called(T.TelegramObject, n))) + " ") + "\n\n"
     o += arr("METHODS", "(u32, str)", [f"({k}, {q(m)})" for k, m in extra], "Methods of single types, by kind.")
     import datetime, re
     types_ = [("NoneType", type(None)), ("bool", bool), ("int", int), ("float", float), ("str", str), ("list", list), ("tuple", tuple), ("set", set), ("dict", dict),
               ("datetime.datetime", datetime.datetime), ("datetime.timedelta", datetime.timedelta), ("re.Match", re.Match), ("dict_keys", type({}.keys())), ("dict_items", type({}.items())), ("dict_values", type({}.values()))]
     methods = [(n, m) for n, c in types_ for m in sorted(public(c)) if callable(getattr(c, m)) and not isinstance(getattr(c, m), c)]
     o += arr("BUILTINS", "(str, str)", [f"({q(n)}, {q(m)})" for n, m in methods], "Methods of Python's own types.")
+    # Public attributes of the objects in the data of a handler and of exceptions; those the port knows are
+    # looked up first.
+    import aiogram, aiogram.exceptions as X, aiogram.dispatcher.event.handler as HO, aiogram.fsm.context as FC, aiogram.fsm.storage.base as SB, aiogram.fsm.storage.memory as SM
+    import aiogram.dispatcher.middlewares.user_context as UC, dataclasses, pydantic
+    own = [("Bot", aiogram.Bot), ("Dispatcher", aiogram.Dispatcher), ("Router", aiogram.Router), ("HandlerObject", HO.HandlerObject), ("FSMContext", FC.FSMContext), ("BaseStorage", SM.MemoryStorage),
+           ("StorageKey", SB.StorageKey), ("EventContext", UC.EventContext), ("Exception", Exception), ("OSError", OSError), ("UnicodeDecodeError", UnicodeDecodeError), ("JSONDecodeError", json.JSONDecodeError),
+           ("ValidationError", pydantic.ValidationError), ("TelegramNetworkError", X.TelegramNetworkError), ("ClientDecodeError", X.ClientDecodeError)]
+    live = {"Dispatcher": aiogram.Dispatcher(), "Router": aiogram.Router(), "Bot": aiogram.Bot("42:TEST"), "JSONDecodeError": json.JSONDecodeError("", "", 0), "ClientDecodeError": X.ClientDecodeError("", Exception(), ""),
+            "FSMContext": FC.FSMContext(SM.MemoryStorage(), SB.StorageKey(1, 1, 1)), "HandlerObject": HO.HandlerObject(print)}
+    shared = public(Exception)
+    def members(n, c):
+        found = public(c) | {k for k in vars(live[n]) if not k.startswith("_")} if n in live else public(c)
+        if dataclasses.is_dataclass(c): found |= {f.name for f in dataclasses.fields(c)}
+        return found - shared if issubclass(c, Exception) and n != "Exception" else found
+    o += arr("CLASS_MEMBERS", "(str, str)", [f"({q(n)}, {q(' ' + ' '.join(sorted(members(n, c))) + ' ')})" for n, c in own], "Attributes of Python's classes, each with a space on both sides.")
+    o += "// Methods of the Bot API: `|name Class field field ..`.\npriv const METHOD_FIELDS: str = " + q("".join(f"|{m['api']} {m['name']}" + "".join(" " + f["name"] for f in m["fields"]) for m in D["methods"]) + "|") + "\n"
     open(os.path.join(OUT, "schema.blood"), "w").write(o.rstrip() + "\n")
     print(len(types), "types,", len(fields), "fields,", len(table), "unions")
 
@@ -110,6 +130,8 @@ def unicode():
         # `istitle` of one character is true for upper and title case; a title case character isn't `isupper`.
         pred = (lambda ch: ch.istitle() and not ch.isupper()) if name == "TITLE" else fn
         o += table(name, ranges(pred), f"Ranges, both ends included, of `str.{fn.__name__}`" + (" without `isupper`." if name == "TITLE" else "."))
+    o += table("ID_START", ranges(str.isidentifier), "Characters an identifier can start with.")
+    o += table("ID_CONTINUE", ranges(lambda c: ("a" + c).isidentifier()), "Characters an identifier can go on with.")
     cs = [c for c in range(0x110000) if not 0xD800 <= c < 0xE000]
     def mapping(name, rows, doc):
         return (f"// {doc}\npriv const {name}_FROM: [u32; {len(rows)}] = [\n" + "".join("    " + ", ".join(str(c) for c, _ in rows[i:i + 16]) + ",\n" for i in range(0, len(rows), 16)) + "]\n"

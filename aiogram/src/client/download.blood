@@ -11,12 +11,12 @@ pub struct DownloadOptions {
 pub fn Bot.stream_file(bot: Bot, file_path: str, options: DownloadOptions, on_chunk: ([u8]) -> bool) needs { client.Session, std.sys.Fs } fails { Error } {
     if bot.server.is_local {
         let path = bot.server.wrap_local_file.to_local(file_path) catch { e => fail .File { path: file_path.clone(), message: "$e" } }
-        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { e => fail .File { path: move path, message: "$e" } }
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { e => fail os_error(e, path) }
         defer std.sys.Fs.close_quiet(move fd)
         let chunk = std.bytes.Bytes.new()
         while true {
             chunk.clear()
-            let n = std.sys.Fs.read_some_max(fd, mut chunk, options.chunk_size) catch { e => fail .File { path: move path, message: "$e" } }
+            let n = std.sys.Fs.read_some_max(fd, mut chunk, options.chunk_size) catch { e => fail os_error(e, path) }
             if n == 0 || !on_chunk(chunk) { return }
         }
         return
@@ -33,14 +33,14 @@ pub fn Bot.download_file(bot: Bot, file_path: str, options: DownloadOptions = Do
 
 /// Downloads the file at `file_path` to `destination` on disk.
 pub fn Bot.download_file_to(bot: Bot, file_path: str, destination: str, options: DownloadOptions = DownloadOptions {}) needs { client.Session, std.sys.Fs } fails { Error } {
-    let fd = std.sys.Fs.open(destination, std.sys.OpenHow.Truncate) catch { e => fail .File { path: destination.clone(), message: "$e" } }
+    let fd = std.sys.Fs.open(destination, std.sys.OpenHow.Truncate) catch { e => fail os_error(e, destination) }
     defer std.sys.Fs.close_quiet(move fd)
-    let failure: Option<str> = .None
+    let failure: Option<Error> = .None
     bot.stream_file(file_path, options, { chunk =>
         let written = try std.sys.Fs.write_all(fd, chunk)
-        match move written { .Ok(_) => true, .Err(e) => { failure = .Some("$e"); false } }
+        match move written { .Ok(_) => true, .Err(e) => { failure = .Some(os_error(e, destination)); false } }
     })?
-    if move failure is .Some(message) { fail .File { path: destination.clone(), message: move message } }
+    if move failure is .Some(e) { fail e }
 }
 
 /// Downloads a file by its `file_id`: `bot.download(photo.file_id)`.

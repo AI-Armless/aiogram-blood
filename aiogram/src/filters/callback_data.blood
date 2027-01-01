@@ -6,6 +6,7 @@
 /// pub struct Vote { pub post: i64, pub up: bool, pub note: Option<str> = .None }
 ///
 /// let data = aiogram.filters.pack(Vote { post: 7, up: true })?   // "vote:7:1:"
+/// kb.callback_button(Vote { post: 7, up: true }, text: "Up")?
 /// dp.callback_query.register("voted", [aiogram.filters.callback_data<Vote>()])
 /// // in the handler:
 /// let vote = aiogram.filters.unpacked<Vote>(ctx)?
@@ -107,6 +108,13 @@ pub fn pack<T: CallbackData>(x: T) -> str fails { aiogram.Error } {
     if data.len() > MAX_CALLBACK_LENGTH { fail value_error("Resulted callback data is too long! len(${quote_text(data)}.encode()) > $MAX_CALLBACK_LENGTH") }
     move data
 }
+/// A button that carries `data`; the rest of it is given like its fields:
+/// `callback_button(Vote { post: 7, up: true }, text: "Up", style: .Some("success"))?`.
+pub fn callback_button<T: CallbackData>(data: T, move button: aiogram.types.InlineKeyboardButton) -> aiogram.types.InlineKeyboardButton fails { aiogram.Error } {
+    button.callback_data = .Some(pack<T>(data)?)
+    move button
+}
+
 /// Reads what [[pack]] made.
 pub fn unpack<T: CallbackData>(data: str) -> T fails { aiogram.Error } {
     let all = T.spec().split(data)?

@@ -42,9 +42,12 @@ pub struct Router {
     pub startup: Vec<str> = [],
     pub shutdown: Vec<str> = [],
     pub sub_routers: Vec<Router> = [],
+    /// Events of your own by name, see [[Router.observe]].
+    pub custom: Map<str, Observer> = Map.new(),
 }
 
-/// The observer of one event type, such as `message` or `error`.
+/// The observer of one event type, such as `message`, `error` or one of your own
+/// (`router.observers.get(name)`).
 pub fn Router.observer(r: Router, event_type: str) -> Option<view Observer> from { r } {
     match event_type {
         "message" => .Some(r.message),
@@ -77,7 +80,49 @@ pub fn Router.observer(r: Router, event_type: str) -> Option<view Observer> from
         "widget_query" => .Some(r.widget_query),
         "shared_widget_query" => .Some(r.shared_widget_query),
         "error" => .Some(r.error),
-        _ => .None,
+        _ => r.custom.get_view(event_type),
+    }
+}
+/// Changes the observer of an event type: `r.observe("message") { mut o => o.register("start") }`. An
+/// unknown name makes an event of your own, which [[Router.propagate_custom_event]] offers to the handlers
+/// (`router.observers["custom-event"] = TelegramEventObserver(..)`).
+pub fn Router.observe(mut r: Router, event_type: str, change: (mut Observer) -> ()) {
+    match event_type {
+        "message" => change(mut r.message),
+        "edited_message" => change(mut r.edited_message),
+        "channel_post" => change(mut r.channel_post),
+        "edited_channel_post" => change(mut r.edited_channel_post),
+        "inline_query" => change(mut r.inline_query),
+        "chosen_inline_result" => change(mut r.chosen_inline_result),
+        "callback_query" => change(mut r.callback_query),
+        "shipping_query" => change(mut r.shipping_query),
+        "pre_checkout_query" => change(mut r.pre_checkout_query),
+        "poll" => change(mut r.poll),
+        "poll_answer" => change(mut r.poll_answer),
+        "my_chat_member" => change(mut r.my_chat_member),
+        "chat_member" => change(mut r.chat_member),
+        "chat_join_request" => change(mut r.chat_join_request),
+        "message_reaction" => change(mut r.message_reaction),
+        "message_reaction_count" => change(mut r.message_reaction_count),
+        "chat_boost" => change(mut r.chat_boost),
+        "removed_chat_boost" => change(mut r.removed_chat_boost),
+        "deleted_business_messages" => change(mut r.deleted_business_messages),
+        "business_connection" => change(mut r.business_connection),
+        "edited_business_message" => change(mut r.edited_business_message),
+        "business_message" => change(mut r.business_message),
+        "purchased_paid_media" => change(mut r.purchased_paid_media),
+        "guest_message" => change(mut r.guest_message),
+        "managed_bot" => change(mut r.managed_bot),
+        "subscription" => change(mut r.subscription),
+        "stopped_message_generation" => change(mut r.stopped_message_generation),
+        "widget_query" => change(mut r.widget_query),
+        "shared_widget_query" => change(mut r.shared_widget_query),
+        "error" => change(mut r.error),
+        _ => {
+            let o = r.custom.shift_remove(event_type) ?? Observer {}
+            change(mut o)
+            r.custom.insert(event_type.clone(), move o)
+        },
     }
 }
 

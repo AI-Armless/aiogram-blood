@@ -51,5 +51,6 @@ priv fn collect_used(r: Router, mut found: Set<str>) {
     for name in event_types() {
         if r.observer(name) is .Some(o) && !o.handlers.is_empty() { let _ = found.insert(name.clone()) }
     }
+    r.custom.for_each { name, o => { if !o.handlers.is_empty() { let _ = found.insert(name.clone()) } } }
     for child in r.sub_routers { collect_used(child, mut found) }
 }

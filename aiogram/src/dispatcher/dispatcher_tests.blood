@@ -167,9 +167,17 @@ test "an update that can't be read is skipped and reported" {
         let all = std.sim.Log.drain()
         assert all.len() == 3
         assert all[0].target == "aiogram.webhook" && all[0].level == .Error
-        assert all[0].msg == "Update id=42 is skipped because it can't be validated by bot id=42: 1 validation errors, first: missing at file_id"
+        assert all[0].msg == "Update id=42 is skipped because it can't be validated by bot id=42: 4 validation errors, first: missing at ('message', 'photo', 0, 'file_id')"
         assert all[1].msg == "Skipped update: $BROKEN"
         assert all[2].msg == "error.1(extra test) in root"
+    }
+}
+
+test "an update is read with the conversions of pydantic" {
+    provide { World, Storage.Same(.None), aiogram.engine_tests.App.Named(one_handler("text.1")) } {
+        let update = r#"{"update_id":"42","message":{"message_id":"1","date":1.0,"chat":{"id":42,"type":"private"},"text":"hi"}}"#
+        assert aiogram.Dispatcher.new().feed_raw_update(bot()?, update) is .Value(.Str(s)) && s == "hi"
+        assert records().starts_with("info aiogram.event: Update id=42 is handled")
     }
 }
 
@@ -278,6 +286,45 @@ test "handlers get the state, and no lock is taken without FSM" {
         let off = aiogram.Dispatcher.new(aiogram.DispatcherOptions { fsm: aiogram.FsmConfig { disabled: true } })
         assert off.feed_update(bot()?, move update) is .Value(.Str(v)) && v == "none"
         assert aiogram.engine_tests.said() == "state.1() in root"
+    }
+}
+
+test "skipping from a filter leaves the routers, and no error handler sees it" {
+    let r = one_handler("text.1")
+    r.message.filter(.Custom("skipping.1"))
+    r.error.register("error.1")
+    provide { World, Storage.Same(.None), aiogram.engine_tests.App.Named(move r) } {
+        let dp = aiogram.Dispatcher.new()
+        assert dp.feed_update(bot()?, aiogram.engine_tests.message_update("test")?) is .Unhandled
+        // A handler of the dispatcher itself is next.
+        dp.update.register("cancelling.1")
+        assert dp.feed_raw_update(bot()?, TEXT).is_cancel()
+        assert records().ends_with("error aiogram.event: Cause exception while process update id=42 by bot id=42\nCancelHandler: enough")
+    }
+}
+
+test "what handlers know of the dispatcher" {
+    provide { World, Storage.Same(.Some("Form:name")), App.Asking } {
+        let dp = aiogram.Dispatcher.new(aiogram.DispatcherOptions { name: "main", fsm: aiogram.FsmConfig { strategy: .GlobalUser } })
+        dp.put("limit", 5i64)
+        let data: Map<str, std.json.Value> = Map.new()
+        data.insert("limit", .Null)
+        // `fsm_of` follows the strategy: the chat is that of the user.
+        assert dp.feed_update(bot()?, aiogram.engine_tests.message_update("test")?, data) is .Value(.Str(s)) && s == "main 0 9:9"
+    }
+}
+layer App.Asking: aiogram.App {
+    fn routes(mut dp: aiogram.Router) {
+        let rules: Vec<aiogram.Filter> = [
+            .MagicData(aiogram.magic.F.path("dispatcher.name").eq("main")), .MagicData(aiogram.magic.F.path("dispatcher.workflow_data").key("limit").eq(5i64)), .MagicData(aiogram.magic.F.path("state.key.user_id").eq(42i64)),
+            .MagicData(aiogram.magic.F.path("event_router.name").eq("main")), .MagicData(aiogram.magic.F.path("fsm_storage")), .MagicData(aiogram.magic.F.path("state.key").cast(.Str).contains("chat_id=42, user_id=42, thread_id=None")),
+        ]
+        dp.message.register("bots", [.MagicData(aiogram.magic.F.path("bots").len().gt(0i64))])
+        dp.message.register("ask", move rules)
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome {
+        let key = match ctx.fsm_of(.Some(1), .Some(9)) { .Some(c) => "${c.key.chat_id}:${c.key.user_id}", .None => "none" }
+        .Value(.Str(match ctx.dispatcher { .Some(d) => "${d.name} ${ctx.bots.len()} $key", .None => name.clone() }))
     }
 }
 

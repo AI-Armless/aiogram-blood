@@ -30,12 +30,35 @@ priv fn timeouts(total: std.time.Duration) -> http.ClientTimeout {
     http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
 }
 
-priv fn network_error(method: str, e: http.ClientError) -> aiogram.Error {
+priv fn network_error(request: Request, e: http.ClientError) -> aiogram.Error {
     let text = match e {
         .Request { kind: .Timeout(_), .. } => "Request timeout error",
         _ => redact(e.describe()),
     }
-    .Api(aiogram.ApiError { kind: .Network, method: method.clone(), message: move text })
+    unsent(request, text)
+}
+priv fn unsent(request: Request, message: str) -> aiogram.Error {
+    .Api(aiogram.ApiError { kind: .Network, method: request.method.clone(), message: message.clone(), fields: request.fields.clone() })
+}
+/// What a download fails with: in Python an exception of aiohttp, not one of aiogram.
+priv fn stream_error(e: http.ClientError) -> aiogram.Error {
+    match e {
+        .Request { kind: .Timeout(_), .. } => aiogram.raised("TimeoutError"),
+        _ => aiogram.raised("ClientError", redact(e.describe())),
+    }
+}
+/// A file that can't be read fails the request it belongs to. What Python says doesn't name the file, so
+/// the reason follows.
+priv fn upload_error(request: Request, url: str, e: aiogram.Error) -> aiogram.Error {
+    let why = e.to_text()
+    let text = match e {
+        .File { message, .. } => {
+            let code = message.find("]") ?? 0
+            "ClientOSError: ${if code > 0 { message[..code + 2] } else { "" }}Can not write request body for $url: ${if code > 0 { message[code + 2..] } else { message }}"
+        },
+        _ => "ClientConnectionError: Failed to send bytes into the underlying connection: ${e.class_name()}: $why",
+    }
+    unsent(request, redact(text))
 }
 
 priv fn http_send(bot: aiogram.Bot, request: Request, timeout: std.time.Duration) -> RawResponse needs { http.Client, std.sys.Fs } fails { aiogram.Error } {
@@ -45,7 +68,7 @@ priv fn http_send(bot: aiogram.Bot, request: Request, timeout: std.time.Duration
     if request.files.is_empty() {
         let req = with_header(move base, request.method, "Content-Type", "application/x-www-form-urlencoded")?
         req.body = .Bytes(std.bytes.of_str(urlencoded(request)))
-        let answer = http.Client.execute(req) catch { e => fail network_error(request.method, e) }
+        let answer = http.Client.execute(req) catch { e => fail network_error(request, e) }
         return RawResponse { status: answer.status, body: std.text.from_utf8_lossy(answer.bytes()) }
     }
     let boundary = multipart_boundary(request)
@@ -98,19 +121,19 @@ priv fn upload(request: Request, move req: http.ClientRequest, boundary: str) ->
     for f in request.fields { form.push_str(field_part(boundary, f.0, form_value(f.1))) }
     for a in request.files {
         form.push_str(file_part_head(boundary, a.name, a.file.filename() ?? a.name.clone()))
-        read_file(a.file, mut form)?
+        read_file(a.file, mut form) catch { e => fail upload_error(request, req.url, e) }
         form.push_str("\r\n")
     }
     form.push_str("--$boundary--\r\n")
     req.body = .Bytes(form.into_vec())
-    let answer = http.Client.execute(req) catch { e => fail network_error(request.method, e) }
+    let answer = http.Client.execute(req) catch { e => fail network_error(request, e) }
     RawResponse { status: answer.status, body: std.text.from_utf8_lossy(answer.bytes()) }
 }
 
 priv fn read_file(file: aiogram.types.InputFile, mut out: std.bytes.Bytes) needs { http.Client, std.sys.Fs } fails { aiogram.Error } {
     match file {
         .Buffered(b) => out.push_bytes(b.data),
-        .Fs(f) => { let _ = std.sys.Fs.read_into(f.path, mut out) catch { e => fail file_error(f.path, e) } },
+        .Fs(f) => { let _ = std.sys.Fs.read_into(f.path, mut out) catch { e => fail aiogram.os_error(e, f.path) } },
         .Url(u) => http_stream(u.url, u.headers, std.time.seconds(u.timeout.to_i64()), chunk_or_default(u.chunk_size), { bytes =>
             out.push_bytes(bytes)
             true
@@ -118,22 +141,21 @@ priv fn read_file(file: aiogram.types.InputFile, mut out: std.bytes.Bytes) needs
     }
 }
 priv fn chunk_or_default(n: u64) -> u64 { if n == 0 { aiogram.types.DEFAULT_CHUNK_SIZE } else { n } }
-priv fn file_error(path: str, e: std.sys.IoError) -> aiogram.Error { .File { path: path.clone(), message: "$e" } }
 
 /// Downloads `url`, failing on any status but 2xx (`raise_for_status=True`).
 priv fn http_stream(url: str, headers: [(str, str)], timeout: std.time.Duration, chunk_size: u64, on_chunk: ([u8]) -> bool) needs { http.Client } fails { aiogram.Error } {
     let req = http.ClientRequest.get(url).with_timeout(timeouts(timeout)).with_max_response_bytes(std.u64.MAX)
     let req = with_header(move req, "GET", "User-Agent", USER_AGENT)?
     for h in headers { req = with_header(move req, "GET", h.0, h.1)? }
-    let opened = http.Client.open(req) catch { e => fail network_error("GET", e) }
+    let opened = http.Client.open(req) catch { e => fail stream_error(e) }
     let status = opened.status
     let (_, _, body) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move body)
     if status < 200 || status >= 300 {
-        fail .Api(aiogram.ApiError { kind: .Network, method: "GET", message: "ClientResponseError: $status, url='${redact(url)}'" })
+        fail aiogram.raised("ClientResponseError", "$status, message='${http.reason(status)}', url='${redact(url)}'", ["ClientError"])
     }
     while true {
-        let chunk = http.Client.read_body(mut body, chunk_or_default(chunk_size)) catch { e => fail network_error("GET", e) }
+        let chunk = http.Client.read_body(mut body, chunk_or_default(chunk_size)) catch { e => fail stream_error(e) }
         if !chunk.data.is_empty() && !on_chunk(chunk.data) { return }
         if chunk.done { return }
     }

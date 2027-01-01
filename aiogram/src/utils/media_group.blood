@@ -32,7 +32,7 @@ pub fn MediaGroupBuilder.new(move options: AlbumOptions = AlbumOptions {}) -> Me
 
 /// Adds any kind of media. Fails when there are ten already.
 pub fn MediaGroupBuilder.add(mut b: MediaGroupBuilder, move media: aiogram.types.MediaUnion) fails { aiogram.Error } {
-    if b.media.len() >= MAX_MEDIA_GROUP_SIZE { fail .Misuse { message: "Media group can't contain more than 10 elements" } }
+    if b.media.len() >= MAX_MEDIA_GROUP_SIZE { fail .Raised { class: "ValueError", message: "Media group can't contain more than 10 elements" } }
     b.media.push(move media)
 }
 pub fn MediaGroupBuilder.add_audio(mut b: MediaGroupBuilder, move media: aiogram.types.InputMediaAudio) fails { aiogram.Error } { b.add(.Audio(move media))? }

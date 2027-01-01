@@ -38,7 +38,19 @@ pub fn Bot.call<M: methods.TelegramMethod + std.Json, R: std.Json>(
     move method: M,
     request_timeout: Option<std.time.Duration> = .None,
 ) -> R needs { client.Session, std.sys.Clock } fails { Error } {
-    let request = Bot.build_request<M>(bot, move method)?
+    bot.send_request<R>(Bot.build_request<M>(bot, move method)?, request_timeout)?
+}
+
+/// Sends a prepared request. This is the way to a method or a field that the Bot API got after this
+/// version (Python's models take and send fields they don't know):
+///
+/// ```blood
+/// let request = bot.build_request(aiogram.methods.SendMessage { chat_id: .Some(.Id(1)), text: "hi" })?
+/// request.fields.push(("new_field", .Bool { value: true }))
+/// let message = bot.send_request<aiogram.types.Message>(request)?
+/// let answer = bot.send_request<std.json.Value>(aiogram.client.Request { method: "newMethod", fields: [("chat_id", std.json.Value.from_i64(1))] })?
+/// ```
+pub fn Bot.send_request<R: std.Json>(bot: Bot, request: client.Request, request_timeout: Option<std.time.Duration> = .None) -> R needs { client.Session } fails { Error } {
     let raw = client.Session.send(bot, request, request_timeout ?? bot.timeout)?
     client.check_response<R>(request, raw)?
 }

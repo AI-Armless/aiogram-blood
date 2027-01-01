@@ -32,6 +32,17 @@ test "defaults are resolved and empty fields dropped" {
     }
 }
 
+test "a prepared request takes fields and methods that are newer than this version" {
+    provide { std.sys.Clock.Fixed, Session.Canned(200, OK_MESSAGE) } {
+        let bot = aiogram.Bot.new("42:TEST")?
+        let request = bot.build_request(aiogram.methods.SendMessage { chat_id: .Some(.Id(42)), text: "hi" })?
+        request.fields.push(("new_field", .Bool { value: true }))
+        assert bot.send_request<aiogram.types.Message>(request)?.message_id == 7
+        let answer = bot.send_request<std.json.Value>(aiogram.client.Request { method: "newMethod", fields: [("chat_id", std.json.Value.from_i64(1))] })?
+        assert answer.get_view("unknown_field") is .Some(v) && std.json.encode(v) == "[1,2]"
+    }
+}
+
 test "api errors keep their Python class and text" {
     provide { std.sys.Clock.Fixed, Session.Canned(429, r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 3","parameters":{"retry_after":3}}"#) } {
         let bot = aiogram.Bot.new("42:TEST")?

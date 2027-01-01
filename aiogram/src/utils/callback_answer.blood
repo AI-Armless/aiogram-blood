@@ -39,7 +39,7 @@ pub fn CallbackAnswer.url(a: CallbackAnswer) -> Option<str> { a.url.clone() }
 pub fn CallbackAnswer.cache_time(a: CallbackAnswer) -> Option<i64> { a.cache_time }
 
 priv fn still_open(a: CallbackAnswer, what: str) fails { aiogram.Error } {
-    if a.answered { fail .Misuse { message: "Can't change $what after answer" } }
+    if a.answered { fail .Raised { class: "CallbackAnswerException", message: "Can't change $what after answer" } }
 }
 /// Don't answer.
 pub fn CallbackAnswer.disable(mut a: CallbackAnswer) fails { aiogram.Error } { a.set_disabled(true)? }

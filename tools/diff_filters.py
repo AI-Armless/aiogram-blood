@@ -5,13 +5,13 @@
 Areas: magic regex command member callback payload link state. BREAK=1 changes one answer of the port to
 prove that a difference is noticed; SHOW=n prints more differences.
 """
-import asyncio, datetime, decimal, json, math, os, random, re, subprocess, sys, uuid
+import asyncio, copy, datetime, decimal, json, math, os, random, re, subprocess, sys, uuid
 from enum import Enum, IntEnum
 import warnings; warnings.simplefilter("ignore")
 import aiogram.types as T
 from aiogram import F
 from aiogram.client.default import Default
-from aiogram.filters import Command, CommandStart, StateFilter
+from aiogram.filters import Command, CommandStart, ExceptionMessageFilter, StateFilter
 from aiogram.filters import chat_member_updated as CM
 from aiogram.filters.callback_data import CallbackData
 from aiogram.filters.command import CommandException
@@ -61,7 +61,7 @@ def enc(v):
     if isinstance(v, Enum): return enc(v.value)
     if isinstance(v, int): return {"i": str(int(v))}
     if isinstance(v, float): return {"f": repr(v)}
-    if isinstance(v, str): return str(v)
+    if isinstance(v, str): return v.replace("datetime.timezone.utc", "TzInfo(0)")  # the constants of this test
     if isinstance(v, uuid.UUID): return str(v)
     if isinstance(v, decimal.Decimal): return {"f": repr(float(v) + 0.0)}  # the port's Decimal has no negative zero
     if isinstance(v, tuple): return {"tuple": [enc(x) for x in v]}
@@ -72,10 +72,14 @@ def enc(v):
     if isinstance(v, dict): return {"dict": [[enc(k), enc(x)] for k, x in v.items()]}
     if isinstance(v, datetime.datetime): return {"dt": us(v - EPOCH)}
     if isinstance(v, datetime.timedelta): return {"td": us(v)}
+    if isinstance(v, datetime.date): return {"datetime.date": str(v)}
+    if isinstance(v, datetime.time): return {"datetime.time": str(v)}
+    if isinstance(v, bytes): return {"bytes": str(v)}
     if isinstance(v, re.Match): return match(v)
     if isinstance(v, Default): return {"default": v.name}
     if isinstance(v, T.TelegramObject): return {"obj": type(v).__name__, "json": None}
     if type(v).__name__ == "callable_iterator": return {"iter": [enc(x) for x in v]}
+    if callable(v): return {"instance": "method"}
     return {"?": type(v).__name__}
 def match(m):
     names = [""] * m.re.groups
@@ -93,6 +97,7 @@ def norm(v):
         if "obj" in v: return {"obj": v["obj"]}
         return {k: norm(x) for k, x in v.items()}
     if isinstance(v, list): return [norm(x) for x in v]
+    if isinstance(v, str) and "{" in v and "}" in v: return "text of a set: " + "".join(sorted(v))
     return v
 
 # Expressions -------------------------------------------------------------------------------------
@@ -180,9 +185,27 @@ def piece(s):
     if s and R.random() < .7:
         i = R.randrange(len(s)); return s[i:i + R.choice([1, 1, 2, 3])]
     return word()
+def shown(f):
+    """`str(filter)` without addresses and modules, which the port doesn't have."""
+    s = re.sub(r" at 0x[0-9a-f]+>", ">", str(f))
+    return re.sub(r"<class '(?:[\w<>]+\.)+(\w+)'>", r"<class '\1'>", s)
 def num(x): return None if x is None else {"i": str(x)}
 def bound(n): return R.choice([None, None, 0, 1, 2, -1, -2, n, n + 1, -n - 1, R.randrange(-5, 9)])
+TEMPLATES = ["{}", "{0!r}", "{:>8}", "{0:{1}}", "{0.year}", "{0[0]}", "{0[k]}", "{!s:^9}", "{{}}", "{", "}", "{0", "{x}", "{:,}", "{0:5}{0}", "{!a}", "{!x}", "{0.nope}", "{0[}", "{0[a]b}", "{:.3}", "{:*<12.4f}"]
+SPECS = ["", "5", "<5", ">7", "^9", "*^9", "=6", "+", " ", "-", "#x", "#b", "08", "08.2f", ".3", ".0f", ".1f", ".2e", ".3g", "g", "e", "E", "G", "%", ".1%", ",", "_", ",.2f", "_x", "x", "X", "o", "b", "c", "d", "n", "s", ".2s", "z.1f", "+.3", "#.3g", "#g", "010,", "é>6", "5.", ",_", "q", "3q5", ".20f", ".17g", "015,.2f", "%Y-%m-%d", "%H:%M", "#.0f", "#.0e", ".0", "#.1", "012_b"]
+PERCENTS = ["%s", "%r", "%5s", "%-7s|", "%.2s", "%d", "%05d", "%+d", "% d", "%x", "%#x", "%X", "%o", "%#o", "%e", "%.1e", "%f", "%.3f", "%g", "%08.2f", "%-8.1f|", "%c", "%%", "%", "%q", "%(k)s", "%(k)5s", "%*d", "%.*f", "%s %s", "a%sb", "%a", "%.5d", "%ld", "%i", "%(k", "%+.2e", "%#.3g", "%5%", "x"]
+def formatted(v, depth):
+    """Formatting of a value, and of texts with values. `rcall` is `template.format(value)`, always the last step."""
+    k = R.randrange(4) if depth == 0 else 0
+    spec = R.choice(SPECS)
+    if k == 0: return ["rbin", "mod", ["V", R.choice(PERCENTS)]]
+    if k == 1: return ["rcall", "{:" + spec + "}" if R.random() < .7 else R.choice(TEMPLATES)]
+    if k == 2: return ["cast", "str"]
+    return ["rcall", R.choice(TEMPLATES)]
 def str_call(s):
+    if R.random() < .18: return R.choice([["call", "format", [const() for _ in range(R.randrange(3))]], ["call", "format_map", [{"dict": [["k", const()], ["x", {"i": "3"}]]}]], ["bin", "mod", ["V", const()]], ["bin", "mod", ["V", {"tuple": [const(), const()]}]],
+        ["bin", "mod", ["V", {"dict": [["k", const()]]}]], ["call", "expandtabs", R.choice([[], [num(4)], [num(0)], [num(-1)]])], ["call", "isidentifier", []], ["call", "translate", [{"dict": [[{"i": str(ord(piece(s)[:1] or "a"))}, R.choice([None, "xy", {"i": "98"}])]]}]],
+        ["call", "maketrans", R.choice([["ab", "cd"], ["ab", "cd", "x"], ["a", "bc"], [{"dict": [["a", "b"], [{"i": "5"}, None]]}], [{"dict": [["ab", "b"]]}]])], ["call", "encode", R.choice([[], ["utf-8"], ["ascii"], ["latin-1", "replace"], ["ASCII", "ignore"]])]])
     n, shape = R.choice(STR_CALLS)
     a = {0: lambda: [], 1: lambda: R.choice([[], [None], ["abx "], [piece(s)]]), 2: lambda: R.choice([[], [None, num(R.randrange(-1, 3))], [piece(s) or ","], [piece(s) or ",", num(R.randrange(-1, 3))]]),
          3: lambda: R.choice([[piece(s)], [piece(s), num(bound(len(s)))], [piece(s), num(bound(len(s))), num(bound(len(s)))], [{"tuple": [piece(s), word()]}], [{"list": [piece(s)]}]]),
@@ -201,6 +224,7 @@ def step(v, start, depth): return tame(any_step(v, start, depth), v)
 def any_step(v, start, depth):
     """A step that suits the value, or any step."""
     wild = R.random() < .12
+    if R.random() < .06: return formatted(v, depth)
     if not wild:
         if isinstance(v, T.TelegramObject):
             fs = list(type(v).model_fields) + ["zz_new"] + [p for p in ("full_name", "url", "content_type", "shifted_id", "event_type", "event") if isinstance(getattr(type(v), p, None), property)]
@@ -208,11 +232,14 @@ def any_step(v, start, depth):
             if R.random() < .85: return ["attr", R.choice(present if present and R.random() < .8 else fs)]
         elif isinstance(v, str) and R.random() < .6: return R.choice([str_call(v), str_call(v), ["re", R.choice(PATTERNS), R.choice(["match", "search", "findall", "finditer", "fullmatch"]), R.choice(["", "", "i", "s", "m", "a"])],
                                                                      ["at", R.randrange(-4, 5)], ["slice", bound(3), bound(3), R.choice([None, None, 1, 2, -1, -2, 0])], ["cast", R.choice(["int", "float"])]])
-        elif isinstance(v, (list, tuple)) and R.random() < .7: return R.choice([["at", R.randrange(-3, 4)], ["any"], ["all"], ["slice", bound(3), bound(3), R.choice([None, 1, -1, 2])], ["extract", sub(v, depth)], ["call", "count", [const(v[0] if v else None)]], ["call", "index", [const(v[0] if v else None)]]])
-        elif isinstance(v, re.Match) and R.random() < .8: return R.choice([["call", "group", []], ["call", "group", [num(R.randrange(4))]], ["call", "group", [num(0), num(1)]], ["call", "groups", []], ["call", "groupdict", []], ["call", "start", []], ["call", "span", [num(1)]], ["at", R.randrange(3)], ["key", "first"], ["attr", R.choice(["string", "lastindex", "lastgroup", "pos", "endpos"])]])
-        elif isinstance(v, dict) and R.random() < .7: return R.choice([["key", R.choice([k for k in v if isinstance(k, str)] + ["k"])], ["call", "get", [R.choice([*map(str, v)] + ["k"])]], ["call", "get", ["nope", const()]], ["call", R.choice(["keys", "values", "items"]), []], ["attr", "k"], ["any"]])
-        elif isinstance(v, datetime.datetime) and R.random() < .7: return R.choice([["attr", R.choice(["year", "month", "day", "hour", "minute", "second", "microsecond"])], ["call", R.choice(["timestamp", "isoformat", "weekday", "isoweekday"]), []], ["bin", R.choice(["add", "sub"]), ["V", const(v)]]])
-        elif isinstance(v, datetime.timedelta) and R.random() < .7: return R.choice([["attr", R.choice(["days", "seconds", "microseconds"])], ["call", "total_seconds", []], ["bin", R.choice(["add", "sub"]), ["V", const(v)]], ["neg"]])
+        elif isinstance(v, (list, tuple)) and R.random() < .7: return R.choice([["at", R.randrange(-3, 4)], ["any"], ["all"], ["slice", bound(3), bound(3), R.choice([None, 1, -1, 2])], ["extract", sub(v, depth)], ["call", "count", [const(v[0] if v else None)]], ["call", "index", [const(v[0] if v else None)]], *([["call", R.choice(["pop", "clear", "reverse", "sort", "append", "extend", "remove", "insert", "copy"]), R.choice([[], [num(0)], [const(v[0] if v else None)], [num(1), const()]])]] * (type(v) is list))])
+        elif isinstance(v, re.Match) and R.random() < .8: return R.choice([["call", "group", []], ["call", "group", [num(R.randrange(4))]], ["call", "group", [num(0), num(1)]], ["call", "groups", []], ["call", "groupdict", []], ["call", "start", []], ["call", "span", [num(1)]], ["at", R.randrange(3)], ["key", "first"], ["call", "expand", [R.choice([r"<\\1>", r"\\g<0>!", r"\\g<first>", r"\\n\\t", "x", r"\\9", r"\\g<x>", r"\\q", "\\\\", r"\\07"])]], ["attr", R.choice(["string", "lastindex", "lastgroup", "pos", "endpos"])]])
+        elif isinstance(v, dict) and R.random() < .7: return R.choice([["key", R.choice([k for k in v if isinstance(k, str)] + ["k"])], ["call", "get", [R.choice([*map(str, v)] + ["k"])]], ["call", "get", ["nope", const()]], ["call", R.choice(["keys", "values", "items", "copy", "clear", "popitem"]), []], ["call", R.choice(["pop", "setdefault"]), R.choice([["k"], ["nope"], ["nope", const()]])], ["call", "update", R.choice([[], [{"dict": [["a", "b"]]}], [num(5)]])], ["attr", "k"], ["any"]])
+        elif isinstance(v, datetime.datetime) and R.random() < .7: return R.choice([["attr", R.choice(["year", "month", "day", "hour", "minute", "second", "microsecond"])], ["call", R.choice(["timestamp", "isoformat", "weekday", "isoweekday", "date", "time", "toordinal", "ctime", "tzname", "utcoffset", "dst"]), []], ["call", "strftime", [R.choice(["%Y-%m-%d %H:%M:%S.%f", "%a %A %b %B %d %j %U %W %w %u", "%I:%M %p %y %z %Z", "%c|%x|%X", "%G-W%V-%u %F %T %D %R %r", "%e %k %l %s %C %h%n%t%%", "%:z %", "ж%Yé", "%Q"])]], ["call", "isoformat", R.choice([[" "], ["T", "hours"], ["_", "milliseconds"], ["xx"], [" ", "nope"]])], ["call", "replace", [num(R.choice([2020, 1999, 0, 10000])), num(R.choice([1, 2, 13])), num(R.choice([1, 29, 31, 30]))][:R.randrange(4)]], ["bin", R.choice(["add", "sub"]), ["V", const(v)]]])
+        elif isinstance(v, (datetime.date, datetime.time)) and R.random() < .8: return R.choice([["call", R.choice(["isoformat", "weekday", "ctime", "toordinal", "tzname"]), []], ["call", "strftime", [R.choice(["%d.%m.%Y", "%H:%M", "%A"])]], ["attr", R.choice(["year", "day", "hour", "minute", "microsecond"])], ["bin", R.choice(["add", "sub"]), ["V", {"td": R.randrange(-10**12, 10**12)}]], ["cast", "str"]])
+        elif isinstance(v, bytes) and R.random() < .8: return R.choice([["len"], ["at", R.randrange(-3, 4)], ["slice", bound(3), bound(3), None], ["call", "decode", R.choice([[], ["ascii"], ["latin-1"]])], ["call", "hex", []], ["cast", "str"], ["cast", "list"], ["contains", ["V", {"i": "97"}]], ["any"], ["bin", "add", ["V", "x"]]])
+        elif isinstance(v, (set, frozenset)) and R.random() < .8: return ["call", R.choice(["union", "intersection", "difference", "symmetric_difference", "issubset", "issuperset", "isdisjoint", "copy", "add", "discard", "remove", "clear"]), R.choice([[], [{"set": [{"i": "1"}]}], [{"list": [{"i": "2"}, {"i": "7"}]}], [num(1)]])]
+        elif isinstance(v, datetime.timedelta) and R.random() < .8: return R.choice([*[[R.choice(["bin", "bin", "rbin"]), R.choice(["mul", "truediv", "floordiv"]), ["V", R.choice([num(R.choice([0, 2, 3, -7])), {"f": R.choice(["1.5", "0.1", "-2.5", "0.0", "3.3333", "1e-7"])}])]]] * 3, ["attr", R.choice(["days", "seconds", "microseconds"])], ["call", "total_seconds", []], ["bin", R.choice(["add", "sub"]), ["V", const(v)]], ["neg"]])
         elif isinstance(v, (int, float)) and R.random() < .5: return [R.choice(["bin", "rbin"]), R.choice(["add", "sub", "mul", "truediv", "floordiv", "mod", "pow", "lshift", "rshift", "xor", "and", "or"]), ["V", const(v)]]
     k = R.choice("attr at key slice any all select cmp cmp cmp cmp bin rbin and or not neg pos len in in not_in contains not_contains re func cast cast extract as call is".split())
     if k == "attr": return ["attr", R.choice(["text", "id", "chat", "nope", "lower", "first_name"])]
@@ -243,14 +270,23 @@ def expr(start, depth=0):
     ops, v = [], start
     for _ in range(R.choice([1, 2, 3, 4, 5, 6] if depth == 0 else [1, 2, 3])):
         ops.append(step(v, start, depth))
+        if ops[-1][0] == "rcall": break
         if ops[-1][0] in ("any", "all"):
             try: v = next(iter(v)); continue
             except Exception: pass
         try: v = run(ops, start)
         except Exception: break
+        except SystemExit: ops.pop(); break
         if isinstance(v, int) and abs(v) > 2**200 or isinstance(v, (str, list)) and len(v) > 5000: ops.pop(); break
     return ops
-def run(ops, start): return build(ops).resolve(start)
+CHANGING = {"pop", "popitem", "clear", "reverse", "sort", "append", "extend", "remove", "insert", "setdefault", "update", "add", "discard"}
+def run(ops, start):
+    # These methods change the event in Python, and only a copy in the port.
+    if re.search('"call", "(%s)"' % "|".join(CHANGING), json.dumps(ops)):
+        start = attrdict(start) if isinstance(start, AttrDict) else copy.deepcopy(start)
+        if '["F"' in json.dumps(ops): raise SystemExit
+    if ops and ops[-1][0] == "rcall": return ops[-1][1].format(build(ops[:-1]).resolve(start))
+    return build(ops).resolve(start)
 
 class Err(str): """The class of an exception Python raised."""
 jobs, want = [], []
@@ -306,6 +342,7 @@ def command():
         cs = [R.choice([word_() or "x", {"re": R.choice([r"test(\d+)", r"(?i)start", r"\w+", r"h(e)l", r"(?P<n>s).*t$", r""]), "flags": R.choice(["", "i"])}]) for _ in range(R.choice([1, 1, 2, 3]))]
         job |= {"commands": cs, "prefix": R.choice(["/", "/", "/!", "!", "", "😀/"])}
         c = Command(*[x if isinstance(x, str) else re.compile(x["re"], flags(x["flags"])) for x in cs], prefix=job["prefix"], **opts)
+    if R.random() < .2: return case(job | {"shown": True}, shown(c))
     args = R.choice(["", "", " ", " 42", " a b  c ", "\nx", "\u00a0y", " dGVzdA", " 0L_RgNC40LLQtdGC", " a", " abcde", " _w", " 8J+YgA", "  ==", " " + encode_payload(word())])
     named = [x for x in job.get("commands", ["start"]) if isinstance(x, str)] + ["test7", "start", "hel"] * (R.random() < .3)
     lead = R.choice(job.get("prefix") or "/") if R.random() < .8 else R.choice(["/", "!", "", "😀", " /", "//"])
@@ -351,7 +388,7 @@ def member():
     r, p = rule(); old, new = who(), who()
     f = CM.ChatMemberUpdatedFilter(p)
     class E: old_chat_member = Member(old); new_chat_member = Member(new)
-    case({"op": "member", "rule": r, "old": old, "new": new}, {"raw": [LOOP.run_until_complete(f(E())), str(p)]})
+    case({"op": "member", "rule": r, "old": old, "new": new}, {"raw": [LOOP.run_until_complete(f(E())), str(p), f"ChatMemberUpdatedFilter(member_status_changed={p})"]})
 
 class Color(str, Enum): Red = "red"; Green = "Green"
 class One(CallbackData, prefix="one"):
@@ -393,14 +430,18 @@ def callback():
     try: a = go()
     except Exception as e: a = Err(type(e).__name__)
     case({"op": "unpack", "class": name, "text": data}, a)
+    if R.random() < .05: rule = R.random() < .5; case({"op": "typed", "rule": rule}, shown(One.filter(F.i == 1) if rule else One.filter()))
 def payload():
     s = R.choice([word(), word() + word(), "".join(chr(R.choice([R.randrange(32, 127), R.randrange(0x400, 0x500), 0x1F600])) for _ in range(R.randrange(20)))])
     case({"op": "encode", "text": s}, encode_payload(s))
     b = R.choice([encode_payload(s), "".join(R.choice("abcXYZ019-_+/= .é") for _ in range(R.randrange(12))), encode_payload(s)[:-1]])
     def go():
         try: return decode_payload(b)
-        except Exception as e: raise type("binascii.Error" if type(e).__name__ == "Error" else type(e).__name__, (Exception,), {})()
+        except Exception as e: raise type(type(e).__name__, (Exception,), {})()
     case({"op": "decode", "text": b}, outcome(go))
+    if R.random() < .2:
+        pat, fl = R.choice(["a", "it's", '"', "x\n\\d", "(?i)a", "(?ms)^é", "😀" * 250, "a" * 199]), R.choice(["", "", "i", "ims", "ax", "imsxa"])
+        case({"op": "message", "pattern": pat, "flags": fl}, shown(ExceptionMessageFilter(re.compile(pat, flags(fl)))))
 def link():
     s = R.choice([word(), "p" * R.choice([0, 1, 47, 48, 49, 63, 64, 65, 383, 384, 385, 511, 512, 513]), "ok-_1", encode_payload(word())])
     j = {"op": "link", "username": R.choice(["tbot", "My_Bot"]), "kind": R.choice(["start", "startgroup", "startapp"]), "text": s, "encode": R.random() < .5}
@@ -413,7 +454,10 @@ def state():
     groups = {"Form": (Form, ["Form:name", "Form:age", "Form.Inner:deep"]), "Inner": (Form.Inner, ["Form.Inner:deep"])}
     pick = lambda: R.choice([(None, None), ("*", "*"), ("Form:age", "Form:age"), (Form, groups["Form"][1]), (Form.Inner, groups["Inner"][1]), (Form.Inner(), groups["Inner"][1]), (Form.name, {"group": "Form", "name": "name"}), (State("x"), {"name": "x"}), (State("x", group_name="G"), {"group": "G", "name": "x"}), (State(state="*"), {"name": "*"})])
     rs = [pick() for _ in range(R.choice([1, 1, 2, 3]))]; raw = R.choice([None, "Form:name", "Form:age", "Form.Inner:deep", "@:x", "G:x", "x", "*", ""])
-    case({"op": "state", "states": [r for _, r in rs], "raw": raw}, {"raw": bool(LOOP.run_until_complete(StateFilter(*[p for p, _ in rs])(None, raw_state=raw)))})
+    f = StateFilter(*[p for p, _ in rs])
+    # The port knows a group by its states.
+    texts = StateFilter(*[x for p, r in rs for x in ([State(n.split(":")[1], group_name=n.split(":")[0]) for n in r] if isinstance(r, list) else [p])])
+    case({"op": "state", "states": [r for _, r in rs], "raw": raw}, {"raw": [bool(LOOP.run_until_complete(f(None, raw_state=raw))), shown(texts)]})
 
 exe = os.environ.get("DIFF_FILTERS", os.path.join(H, "..", "target", "diff_filters"))
 failed = False
