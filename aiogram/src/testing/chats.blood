@@ -15,7 +15,7 @@ pub const MESSAGE_PREVIEW_LIMIT: u64 = 60
 pub const GROUP_ANONYMOUS_BOT_ID: i64 = 1087968824
 
 /// A forum topic. Its messages are a view over the chat's single list, see [[MessageView]].
-@derive(Eq)
+@derive(std.Json, Eq)
 pub struct TopicState {
     /// `.None` for the General topic.
     pub message_thread_id: Option<i64>,

@@ -4,7 +4,7 @@ namespace aiogram.testing
 pub const UNTIL_FOREVER: aiogram.types.DateTime = aiogram.types.DateTime { unix: 0 }
 
 /// A user known to the environment.
-@derive(Eq)
+@derive(std.Json, Eq)
 pub struct UserState {
     pub id: i64,
     pub is_bot: bool = false,
@@ -28,7 +28,7 @@ pub fn UserState.as_user(u: UserState) -> aiogram.types.User {
 ///
 /// The rights are stored rather than invented on conversion, so `getChatMember` reports exactly
 /// what was granted.
-@derive(Eq)
+@derive(std.Json, Eq)
 pub struct MemberState {
     pub user_id: i64,
     /// One of `aiogram.enums.ChatMemberStatus`.

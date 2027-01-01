@@ -1,0 +1,368 @@
+namespace diff_world
+
+/// One step of a scenario; which fields matter depends on `op`.
+@derive(std.Json)
+pub struct Op {
+    pub op: str,
+    pub chat: i64 = 0,
+    pub user: i64 = 0,
+    pub id: i64 = 0,
+    pub n: i64 = 0,
+    pub text: str = "",
+    pub name: str = "",
+    pub flag: bool = false,
+    pub some: Option<i64> = .None,
+    pub word: Option<str> = .None,
+    pub words: Vec<str> = [],
+    pub ids: Option<Vec<i64>> = .None,
+    pub pairs: Vec<(i64, str)> = [],
+    pub value: std.json.Value = .Null,
+}
+@derive(std.Json)
+pub struct Scenario { pub start: i64, pub declare: Vec<Op>, pub steps: Vec<Op> }
+@derive(std.Json)
+pub struct Played { pub log: Vec<std.json.Value>, pub state: std.json.Value }
+
+/// A step's answer: a JSON value, or the text of the refusal.
+priv enum Refused { Text { text: str } }
+priv fn ok<T: std.Json>(x: T) -> std.json.Value { aiogram.testing.to_value(x) }
+priv fn decoded<T: std.Json>(v: std.json.Value) -> Option<T> { if v.is_null() { .None } else { try aiogram.testing.from_value<T>(v) } }
+
+priv fn scenario(line: Job) -> str {
+    let s = std.json.decode<Scenario>(line.text) catch { e => return "!job ${e.format_in(line.text)}" }
+    let log: Vec<std.json.Value> = []
+    let b = aiogram.testing.Blueprint.new()
+    for op in s.declare { log.push(declare(mut b, op)) }
+    let w = b.build_at(std.time.Timestamp { ns: s.start }) catch {
+        aiogram.testing.WorldLookupError { message } => {
+            log.push(.Str("?$message"))
+            return std.json.encode(Played { log: move log, state: .Null })
+        },
+        aiogram.testing.ApiRejection { description, .. } => {
+            log.push(.Str("!$description"))
+            return std.json.encode(Played { log: move log, state: .Null })
+        },
+    }
+    for t in b.topics { log.push(ok(t.message_thread_id)) }
+    for p in b.polls { log.push(.Str("${p.poll_id ?? ""}:${p.message_id ?? 0}")) }
+    for op in s.steps { log.push(step(mut w, op)) }
+    std.json.encode(Played { log: move log, state: dump(w) })
+}
+
+priv fn declare(mut b: aiogram.testing.Blueprint, op: Op) -> std.json.Value {
+    try {
+        match op.op {
+            "user" => ok(b.add_user(op.name, last_name: op.word.clone(), username: if op.text.is_empty() { .None } else { .Some(op.text.clone()) }, id: op.some, is_bot: op.flag, bot_to_bot_mode: op.n == 1)?),
+            "private" => ok(b.add_private_chat(op.user)?),
+            "group" => ok(b.add_group(op.name, members: op.pairs.clone(), id: op.some, bot_status: op.word.clone(), permissions: decoded<aiogram.types.ChatPermissions>(op.value))?),
+            "supergroup" => ok(b.add_supergroup(op.name, members: op.pairs.clone(), id: op.some, bot_status: op.word.clone(), permissions: decoded<aiogram.types.ChatPermissions>(op.value), is_forum: op.flag)?),
+            "channel" => ok(b.add_channel(op.name, members: op.pairs.clone(), id: op.some, bot_status: op.word.clone())?),
+            "member" => {
+                b.set_member(op.chat, op.user, status: op.word.clone(), tag: if op.text.is_empty() { .None } else { .Some(op.text.clone()) }, custom_title: if op.name.is_empty() { .None } else { .Some(op.name.clone()) },
+                    rights: if op.n == 1 { decoded<aiogram.types.ChatAdministratorRights>(op.value) } else { .None }, permissions: if op.n == 2 { decoded<aiogram.types.ChatPermissions>(op.value) } else { .None })?
+                ok(true)
+            },
+            "topic" => ok(b.add_topic(op.chat, op.name, icon_color: op.n, icon_custom_emoji_id: op.word.clone(), creator: op.some).to_i64()),
+            "poll" => ok(b.add_poll(op.chat, op.text, op.words, poll_type: op.word.clone(), is_anonymous: if op.n == 1 { .Some(op.flag) } else { .None }, allows_revoting: if op.n == 2 { .Some(op.flag) } else { .None }, allows_multiple_answers: if op.n == 3 { .Some(op.flag) } else { .None }, correct_option_ids: op.ids.clone())?.to_i64()),
+            "business" => ok(b.add_business_connection(op.user, id: op.word.clone(), is_enabled: op.flag, can_reply: op.n == 1)),
+            "community" => ok(b.add_community(op.name, op.ids ?? [], op.some)),
+            "link" => ok(b.add_invite_link(op.chat, url: op.word.clone(), name: if op.name.is_empty() { .None } else { .Some(op.name.clone()) }, member_limit: op.some, is_primary: op.flag)?),
+            "stickers" => {
+                b.add_sticker_set(op.name, op.text, "regular", op.n.to_u64())
+                ok(true)
+            },
+            "stars" => {
+                b.set_star_balance(op.n)
+                ok(true)
+            },
+            "gift" => ok(b.add_owned_gift(op.user, op.name, op.n, op.flag)),
+            "commands" => {
+                b.set_bot_commands([aiogram.types.BotCommand { command: op.name.clone(), description: op.text.clone() }], decoded<aiogram.types.BotCommandScopeUnion>(op.value), op.word)
+                ok(true)
+            },
+            "profile" => {
+                b.set_bot_profile(name: .Some(op.name.clone()), description: .Some(op.text.clone()), language_code: op.word.clone())
+                ok(true)
+            },
+            _ => .Str("unknown"),
+        }
+    } catch { aiogram.testing.DeclarationError { message } => .Str("#$message") }
+}
+
+priv fn a_message(w: aiogram.testing.World, c: u64, id: i64, op: Op) -> aiogram.types.Message {
+    let m = aiogram.types.Message { message_id: id, date: w.next_date(), chat: w.chats[c].as_chat(), message_thread_id: op.some }
+    if op.text.len() > 0 { m.text = .Some(op.text.clone()) }
+    if op.name.len() > 0 { m.caption = .Some(op.name.clone()) }
+    if op.flag { m.reply_markup = .Some(aiogram.types.Ref.new(aiogram.types.InlineKeyboardMarkup { inline_keyboard: [] })) }
+    move m
+}
+priv fn kind_of(name: str) -> Option<aiogram.testing.QueryKind> {
+    match name { "callback query" => .Some(.Callback), "inline query" => .Some(.Inline), "shipping query" => .Some(.Shipping), "pre-checkout query" => .Some(.PreCheckout), _ => .None }
+}
+
+priv fn step(mut w: aiogram.testing.World, op: Op) -> std.json.Value {
+    try { act(mut w, op)? } catch {
+        aiogram.testing.WorldLookupError { message } => .Str("?$message"),
+        aiogram.testing.ApiRejection { description, error_code, .. } => .Str("!$error_code $description"),
+        aiogram.testing.DeclarationError { message } => .Str("#$message"),
+    }
+}
+
+priv fn act(mut w: aiogram.testing.World, op: Op) -> std.json.Value fails { aiogram.testing.WorldLookupError, aiogram.testing.ApiRejection, aiogram.testing.DeclarationError } {
+    match op.op {
+        // the world
+        "user" => ok(w.user(op.user)?.as_user()),
+        "advance" => {
+            w.move_clock(std.time.Timestamp { ns: w.now.ns + op.n })
+            ok(w.next_date().unix)
+        },
+        "update_id" => ok(w.next_update_id()),
+        "file_number" => ok(w.next_file_number()),
+        "query" => ok(w.next_query_id(kind_of(op.name))),
+        "answer" => {
+            match kind_of(op.name) { .Some(k) => w.answer_query(k, op.text)?, .None => {} }
+            ok(true)
+        },
+        "open" => ok(w.chats[w.ensure_private_chat(op.user)?].as_chat()),
+        "me" => {
+            w.bot_group_privacy = op.flag
+            ok(w.bot_me())
+        },
+        "address" => w.resolve_addressing(op.value),
+        "connection" => {
+            let c = w.business_connection(op.text)?
+            ok(c.as_business_connection(w.user(c.user_id)?.as_user()))
+        },
+        "community" => ok(w.community(op.id)?.as_community()),
+        "sticker_set" => ok(w.sticker_set(op.text)?.as_sticker_set()),
+        "sticker_index" => ok(w.sticker_set(op.text)?.index_of(op.name)?.to_i64()),
+        "sticker_drop" => {
+            let s = w.sticker_set_containing(op.name)?
+            let i = w.sticker_sets[s].index_of(op.name)?
+            let _ = try w.sticker_sets[s].stickers.remove(i)
+            ok(w.sticker_sets[s].name.clone())
+        },
+        "gifts" => ok([w.owned_gifts[i].owned_gift_id.clone() for i in w.gifts_of(op.user)]),
+        "gift" => {
+            let i = w.owned_gift_at(op.text)?
+            w.owned_gifts[i].owner_id = op.user
+            ok(w.owned_gifts[i].star_count)
+        },
+        "star" => {
+            let date = w.next_date()
+            w.stars.record(op.text, op.n, date, op.word, op.some)
+            if op.flag { w.stars.charges.push(aiogram.testing.ChargeState { id: op.text.clone(), user_id: op.user, amount: op.n }) }
+            ok(w.stars.balance())
+        },
+        "star_list" => ok([t.as_star_transaction(match t.partner_id { .Some(id) => w.find_user(id), .None => .None }) for t in w.stars.transactions]),
+        "charge" => {
+            let i = w.stars.charge_at(op.text)?
+            w.stars.charges[i].is_refunded = true
+            ok(w.stars.charges[i].amount)
+        },
+        "poll" => {
+            let poll = aiogram.testing.new_poll(w.next_query_id(), op.text, op.words, poll_type: op.word.clone(), is_anonymous: if op.n == 1 { .Some(op.flag) } else { .None }, allows_revoting: if op.n == 2 { .Some(op.flag) } else { .None }, members_only: op.flag, correct_option_ids: op.ids.clone(), open_period: op.some)?
+            let shown = ok(poll.as_poll())
+            w.polls.push(move poll)
+            move shown
+        },
+        "vote" => {
+            let p = w.poll_at(op.text)?
+            let chosen: Vec<i64> = match op.ids { .Some(ids) => ids.clone(), .None => [] }
+            if chosen.is_empty() { let _ = w.polls[p].votes.shift_remove(op.user) } else { w.polls[p].votes.insert(op.user, move chosen) }
+            w.polls[p].is_closed = op.flag
+            ok(w.polls[p].as_poll())
+        },
+        "localized" => {
+            aiogram.testing.set_localized(mut w.profile.name, op.word, if op.flag { .Some(op.text.clone()) } else { .None })
+            ok((aiogram.testing.localized(w.profile.name, .Some("ru")), aiogram.testing.localized(w.profile.name, op.word), aiogram.testing.localized(w.profile.name)))
+        },
+        "scope" => ok(aiogram.testing.scope_key(decoded<aiogram.types.BotCommandScopeUnion>(op.value), op.word)),
+        "granted" => ok(aiogram.testing.granted_permissions(decoded<aiogram.types.ChatPermissions>(op.value) ?? aiogram.types.ChatPermissions {}, op.flag)),
+        "scoped" => match decoded<aiogram.types.ChatAdministratorRights>(op.value) { .Some(r) => ok(aiogram.testing.scoped_rights(r, op.name)), .None => .Str("bad rights") },
+        "mask" => ok([(m.0.clone(), m.1) for m in aiogram.testing.mask(op.name, op.value, op.flag)]),
+        _ => in_chat(mut w, op)?,
+    }
+}
+
+priv fn in_chat(mut w: aiogram.testing.World, op: Op) -> std.json.Value fails { aiogram.testing.WorldLookupError, aiogram.testing.ApiRejection, aiogram.testing.DeclarationError } {
+    let c = w.chat_at(op.chat)?
+    match op.op {
+        "chat" => ok(w.chats[c].as_chat()),
+        "message" => {
+            let id = if op.id != 0 { op.id } else { w.chats[c].allocate_message_id() }
+            let m = a_message(w, c, id, op)
+            aiogram.testing.posted_by(mut m, w.chats[c], if op.user == 0 { aiogram.testing.group_anonymous_bot() } else { w.user(op.user)?.as_user() })
+            ok(w.chats[c].add_message(move m).to_i64())
+        },
+        "business_message" => {
+            let k = w.business_connection_at(op.name)?
+            ok(w.chats[c].allocate_business_message_id(mut w.business_connections[k]))
+        },
+        "update" => {
+            let i = w.chats[c].update_message(op.id) { m => { m.text = .Some(op.text.clone()); m.edit_date = .Some(op.n) } }?
+            ok(w.chats[c].messages[i])
+        },
+        "replace" => {
+            let m = a_message(w, c, op.id, op)
+            ok(w.chats[c].replace_message(move m)?.to_i64())
+        },
+        "copy" => {
+            let target = w.chat_at(op.n)?
+            let original = w.chats[c].messages[w.chats[c].require_message(op.id)?].clone()
+            let id = w.chats[target].allocate_message_id()
+            let chat = w.chats[target].as_chat()
+            ok(w.chats[target].add_derived(original, { m => { m.message_id = id; m.chat = chat.clone() } }).to_i64())
+        },
+        "delete" => {
+            w.chats[c].delete_message(op.id)?
+            ok(true)
+        },
+        "pin" => {
+            w.chats[c].pinned_message_ids.push(op.id)
+            ok(true)
+        },
+        "find" => match w.chats[c].find_message(op.id) { .Some(m) => ok(m.to_owned()), .None => .Null },
+        "react" => {
+            w.chats[c].set_reaction(op.id, op.user, decoded<Vec<aiogram.types.ReactionTypeUnion>>(op.value) ?? [])
+            ok(w.chats[c].reaction_counts(op.id))
+        },
+        "ephemeral" => {
+            let m = a_message(w, c, 0, op)
+            m.ephemeral_message_id = .Some(w.chats[c].allocate_ephemeral_message_id())
+            if op.user != 0 { m.receiver_user = .Some(aiogram.types.Ref.new(w.user(op.user)?.as_user())) }
+            w.chats[c].add_ephemeral_message(move m)?
+            ok(w.chats[c].last_ephemeral_message_id)
+        },
+        "ephemeral_command" => {
+            let m = a_message(w, c, 0, op)
+            if op.id != 0 { m.ephemeral_message_id = .Some(op.id) }
+            if op.user != 0 { m.from_user = .Some(aiogram.types.Ref.new(w.user(op.user)?.as_user())) }
+            w.chats[c].add_ephemeral_command(move m)?
+            ok(w.chats[c].last_ephemeral_message_id)
+        },
+        "ephemeral_edit" => ok(w.chats[c].update_ephemeral_message(op.user, op.id) { m => m.text = .Some(op.text.clone()) }?),
+        "ephemeral_delete" => {
+            w.chats[c].delete_ephemeral_message(op.user, op.id)?
+            ok(true)
+        },
+        "ephemeral_find" => ok((w.chats[c].find_ephemeral_message(op.user, op.id), w.chats[c].find_any_ephemeral(op.id), w.chats[c].find_ephemeral_command(op.id))),
+        "stored" => ok(w.chats[c].stored_messages()),
+        "create_topic" => {
+            let date = w.next_date()
+            let from: Option<aiogram.types.User> = if op.user == 0 { .None } else { .Some(w.user(op.user)?.as_user()) }
+            let t = w.chats[c].create_topic(op.name, date, icon_color: op.n, icon_custom_emoji_id: op.word.clone(), from_user: move from, creator_id: op.some)
+            ok(w.chats[c].topics[t].as_forum_topic()?)
+        },
+        "drop_topic" => {
+            let t = w.chats[c].topic_for_call(op.some, op.flag)?
+            if t > 0 {
+                let _ = try w.chats[c].topics.remove(t)
+                w.chats[c].deleted_topic_ids.insert(op.some ?? 0)
+            }
+            ok(true)
+        },
+        "topic" => {
+            let t = w.chats[c].topic_at(op.some)?
+            let topic = w.chats[c].topics[t].clone()
+            let root = w.chats[c].root_reply(topic, op.flag)
+            ok((w.chats[c].view_label(.Topic(op.some)), w.chats[c].describe_messages(.Topic(op.some)), match root { .Some(m) => "${m.message_id}", .None => "none" }))
+        },
+        "describe" => {
+            let newest = match w.chats[c].newest_match(.Chat, { m => m.text is .Some(_) }) { .Some(m) => m.message_id, .None => 0 }
+            let waited = w.chats[c].wait_timeout(.Chat, "x", 1.5).message
+            ok((w.chats[c].describe_messages(), w.chats[c].describe_messages(.Ephemeral(op.user)), "$newest", move waited))
+        },
+        "link" => {
+            let i = w.chats[c].invite_link_at(op.text)?
+            let creator = w.user(w.chats[c].invite_links[i].creator_id)?.as_user()
+            ok(w.chats[c].invite_links[i].as_chat_invite_link(creator))
+        },
+        "primary" => ok(w.chats[c].replace_primary_invite_link(op.text, op.user).to_i64()),
+        "join" => {
+            w.chats[c].join_requests.insert(op.user)
+            ok(true)
+        },
+        "member" => {
+            let m = w.member_at(c, op.user)
+            ok(w.chats[c].members[m])
+        },
+        "present" => ok([w.chats[c].members[i].user_id for i in w.chats[c].present_members(w.now)]),
+        "status" | "join_or_leave" => {
+            let m = w.member_at(c, op.user)
+            if op.op == "status" { w.chats[c].members[m].set_status(op.name) } else { w.chats[c].members[m].join_or_leave(op.name) }
+            if op.some is .Some(unix) { w.chats[c].members[m].until_date = .Some(aiogram.types.DateTime { unix }) }
+            ok(w.chats[c].members[m])
+        },
+        "allow" => {
+            let m = w.member_at(c, op.user)
+            if op.n == 1 {
+                w.chats[c].members[m].rights = decoded<aiogram.types.ChatAdministratorRights>(op.value)
+                w.chats[c].members[m].promoted_by = op.some
+                w.chats[c].members[m].custom_title = op.word.clone()
+            } else {
+                w.chats[c].members[m].permissions = decoded<aiogram.types.ChatPermissions>(op.value)
+                w.chats[c].members[m].tag = op.word.clone()
+            }
+            ok(true)
+        },
+        "chat_member" => {
+            let m = w.member_at(c, op.user)
+            ok(w.chats[c].members[m].as_chat_member(w.user(op.user)?.as_user(), w.chats[c].r#type, op.some))
+        },
+        "lift" => {
+            let m = w.member_at(c, op.user)
+            w.chats[c].members[m].lift_restriction()
+            ok(w.chats[c].members[m].is_present())
+        },
+        _ => .Str("unknown"),
+    }
+}
+
+// -- the whole state
+
+@derive(std.Json)
+pub struct ChatDump {
+    pub chat: aiogram.types.Chat, pub members: Vec<aiogram.testing.MemberState>, pub messages: Vec<aiogram.types.Message>,
+    pub deleted: Vec<i64>, pub pinned: Vec<i64>, pub joins: Vec<i64>, pub reactions: Vec<(i64, Vec<(i64, Vec<aiogram.types.ReactionTypeUnion>)>)>,
+    pub last: i64, pub sent: Vec<(i64, Vec<aiogram.types.Message>)>, pub received: Vec<(i64, Vec<aiogram.types.Message>)>, pub last_ephemeral: i64,
+    pub permissions: Option<aiogram.types.ChatPermissions>, pub links: Vec<aiogram.testing.InviteLinkState>, pub is_forum: bool,
+    pub topics: Vec<aiogram.testing.TopicState>, pub deleted_topics: Vec<i64>, pub community: Option<i64>,
+}
+@derive(std.Json)
+pub struct WorldDump {
+    pub now: i64, pub bot: aiogram.testing.UserState, pub users: Vec<aiogram.testing.UserState>, pub chats: Vec<ChatDump>,
+    pub connections: Vec<aiogram.testing.BusinessConnectionState>, pub communities: Vec<aiogram.testing.CommunityState>,
+    pub commands: Vec<(str, Vec<aiogram.types.BotCommand>)>, pub names: Vec<(str, str)>, pub descriptions: Vec<(str, str)>,
+    pub pending: Vec<(str, str)>, pub issued: Vec<(str, i64)>, pub polls: Vec<aiogram.types.Poll>, pub votes: Vec<Vec<(i64, Vec<i64>)>>,
+    pub opening: i64, pub transactions: Vec<aiogram.testing.StarTransactionState>, pub charges: Vec<aiogram.testing.ChargeState>,
+    pub gifts: Vec<aiogram.testing.OwnedGiftState>, pub sets: Vec<aiogram.testing.StickerSetState>,
+    pub last_update: i64, pub last_query: i64, pub last_file: i64,
+}
+priv fn sorted(s: Set<i64>) -> Vec<i64> {
+    let out = s.items_view().to_vec()
+    out.sort()
+    move out
+}
+priv fn dump(w: aiogram.testing.World) -> std.json.Value {
+    let out = WorldDump {
+        now: w.now.ns, bot: w.bot_user.clone(), users: w.users.clone(), chats: [], connections: w.business_connections.clone(), communities: w.communities.clone(),
+        commands: w.profile.commands.entries(), names: w.profile.name.entries(), descriptions: w.profile.description.entries(),
+        pending: [], issued: [], polls: [p.as_poll() for p in w.polls], votes: [p.votes.entries() for p in w.polls],
+        opening: w.stars.opening_balance, transactions: w.stars.transactions.clone(), charges: w.stars.charges.clone(), gifts: w.owned_gifts.clone(), sets: w.sticker_sets.clone(),
+        last_update: w.last_update_id, last_query: w.last_query_id, last_file: w.files.last_number,
+    }
+    w.pending_queries.for_each { id, kind => out.pending.push((id.clone(), "$kind")) }
+    w.query_issued.for_each { id, at => out.issued.push((id.clone(), at.ns)) }
+    for c in w.chats {
+        let reactions: Vec<(i64, Vec<(i64, Vec<aiogram.types.ReactionTypeUnion>)>)> = []
+        c.reactions.for_each { id, by_user => reactions.push((id, by_user.entries())) }
+        out.chats.push(ChatDump {
+            chat: c.as_chat(), members: c.members.clone(), messages: c.messages.clone(), deleted: sorted(c.deleted_message_ids), pinned: c.pinned_message_ids.clone(),
+            joins: sorted(c.join_requests), reactions: move reactions, last: c.last_message_id, sent: c.sent_ephemeral.entries(), received: c.received_ephemeral.entries(),
+            last_ephemeral: c.last_ephemeral_message_id, permissions: c.permissions.clone(), links: c.invite_links.clone(), is_forum: c.is_forum, topics: c.topics.clone(),
+            deleted_topics: sorted(c.deleted_topic_ids), community: c.community_id,
+        })
+    }
+    ok(out)
+}

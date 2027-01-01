@@ -3,7 +3,7 @@
 namespace aiogram.testing
 
 /// A business account connection the bot acts on behalf of.
-@derive(Eq)
+@derive(std.Json, Eq)
 pub struct BusinessConnectionState {
     pub id: str,
     pub user_id: i64,
@@ -25,7 +25,7 @@ pub fn BusinessConnectionState.as_business_connection(c: BusinessConnectionState
 }
 
 /// A sticker set, known by its name.
-@derive(Eq)
+@derive(std.Json, Eq)
 pub struct StickerSetState {
     pub name: str,
     pub title: str,
@@ -42,7 +42,7 @@ pub fn StickerSetState.as_sticker_set(s: StickerSetState) -> aiogram.types.Stick
 }
 
 /// A star payment the environment recorded.
-@derive(Eq)
+@derive(std.Json, Eq)
 pub struct ChargeState {
     /// `telegram_payment_charge_id`.
     pub id: str,
@@ -56,7 +56,7 @@ pub struct ChargeState {
 }
 
 /// One movement of stars. Positive credits the bot, negative debits it.
-@derive(Eq)
+@derive(std.Json, Eq)
 pub struct StarTransactionState {
     pub id: str,
     pub amount: i64,
@@ -105,7 +105,7 @@ pub fn StarLedger.charge_at(l: StarLedger, charge_id: str) -> u64 fails { WorldL
 }
 
 /// A gift somebody owns. The owner is a field, so transferring is a write.
-@derive(Eq)
+@derive(std.Json, Eq)
 pub struct OwnedGiftState {
     pub owned_gift_id: str,
     pub gift_id: str,
@@ -116,7 +116,7 @@ pub struct OwnedGiftState {
 }
 
 /// One invite link of a chat.
-@derive(Eq)
+@derive(std.Json, Eq)
 pub struct InviteLinkState {
     pub invite_link: str,
     pub creator_id: i64,
@@ -216,7 +216,7 @@ pub fn new_poll(poll_id: str, question: str, options: [str], settings: PollSetti
 }
 
 /// A community and the chats attached to it.
-@derive(Eq)
+@derive(std.Json, Eq)
 pub struct CommunityState { pub id: i64, pub name: str, pub chat_ids: Vec<i64> = [] }
 pub fn CommunityState.as_community(c: CommunityState) -> aiogram.types.Community { aiogram.types.Community { id: c.id, name: c.name.clone() } }
 

@@ -245,7 +245,274 @@ def rich_cases():
         except SY.SynthesisError as e: want = "!" + str(e)
         yield {"op": "synth", "mode": "rich", "text": json.dumps({"ty": json.dumps(before), "name": "", "context": spec})}, want
 
-PARTS = {"rich": rich_cases, "synth": synth_cases, "passed": passed_cases, "modes": mode_cases, "markup": markup_cases, "commands": command_cases}
+# --- random lives of a world --------------------------------------------------------------------------------
+import dataclasses, types as pytypes
+from aiogram.test import world as W, blueprint as BP
+from aiogram.test.environment import BotTestEnvironment
+UTC = datetime.timezone.utc
+STATUSES = ["creator", "administrator", "member", "restricted", "left", "kicked"]
+NAMES = ["Alice", "Боб", "it's", 'q"x', "😀", "x"]
+KINDS = {k.value: k for k in W.QueryKind}
+def flags(model, p=.5): return {n: R.random() < .5 for n, f in model.model_fields.items() if f.is_required() or R.random() < p}
+def scopes():
+    return R.choice([None, {"type": "default"}, {"type": "all_private_chats"}, {"type": "chat", "chat_id": R.choice([5, "@x"])}, {"type": "chat_member", "chat_id": 5, "user_id": 7}, {"type": "chat_administrators", "chat_id": -7}])
+SCOPE = {"default": T.BotCommandScopeDefault, "all_private_chats": T.BotCommandScopeAllPrivateChats, "chat": T.BotCommandScopeChat, "chat_member": T.BotCommandScopeChatMember, "chat_administrators": T.BotCommandScopeChatAdministrators}
+def scope_of(v): return v and SCOPE[v["type"]](**v)
+def key_text(key): return json.dumps({k: v for k, v in key[:-1]}, separators=(",", ":"), ensure_ascii=False) + (key[-1] or "")
+def js(v):
+    """Any value of the world as JSON without its Nones."""
+    if isinstance(v, pydantic.BaseModel): return dump(v)
+    if dataclasses.is_dataclass(v): return {f.name: js(getattr(v, f.name)) for f in dataclasses.fields(v) if f.name not in ("chat", "world", "is_general") and getattr(v, f.name) is not None}
+    if isinstance(v, dict): return [[js(k), js(x)] for k, x in v.items()]
+    if isinstance(v, (list, tuple)): return [js(x) for x in v]
+    if isinstance(v, set): return sorted(v)
+    if isinstance(v, datetime.datetime): return round(v.timestamp())
+    return v
+def ns(t): return (t - datetime.datetime(1970, 1, 1, tzinfo=UTC)) // datetime.timedelta(microseconds=1) * 1000
+def dump_world(w):
+    chats = [drop({"chat": js(c.as_chat()), "members": js(list(c.members.values())), "messages": js(c.messages), "deleted": js(c.deleted_message_ids), "pinned": c.pinned_message_ids,
+        "joins": js(c.join_requests), "reactions": js(c.reactions), "last": c.last_message_id, "sent": js(c.sent_ephemeral), "received": js(c.received_ephemeral), "last_ephemeral": c.last_ephemeral_message_id,
+        "permissions": js(c.permissions), "links": js(c.invite_links), "is_forum": c.is_forum, "topics": [js(c.general_topic), *js(list(c.topics.values()))], "deleted_topics": js(c.deleted_topic_ids), "community": c.community_id}) for c in w.chats.values()]
+    return {"now": ns(w.now), "bot": js(w.bot_user), "users": js(list(w.users.values())), "chats": chats, "connections": js(list(w.business_connections.values())), "communities": js(list(w.communities.values())),
+        "commands": [[key_text(k), js(v)] for k, v in w.profile.commands.items()], "names": [[k or "", v] for k, v in w.profile.name.items()], "descriptions": [[k or "", v] for k, v in w.profile.description.items()],
+        "pending": [[k, str(v)] for k, v in w.pending_queries.items()], "issued": [[k, ns(v)] for k, v in w.query_issued.items()], "polls": [js(p.as_poll()) for p in w.polls.values()], "votes": [js(p.votes) for p in w.polls.values()],
+        "opening": w.stars.opening_balance, "transactions": js(w.stars.transactions), "charges": js(list(w.stars.charges.values())), "gifts": js(list(w.owned_gifts.values())), "sets": js(list(w.sticker_sets.values())),
+        "last_update": w.last_update_id, "last_query": w.last_query_id, "last_file": w.last_file_number}
+def drop(d): return {k: v for k, v in d.items() if v is not None}
+
+class Spec:
+    """What the Python blueprint hands back, by the ids the port works with."""
+    def __init__(self): self.b = BP.Blueprint(); self.users = [42]; self.chats = []
+    def user(self, i): return self.b.bot if i == 42 else next(u for u in self.b.users if u.id == i)
+    def chat(self, i): return next(c for c in self.b.chats if c.id == i)
+def declare_op(s):
+    b = s.b; k = R.choice(["user"] * 3 + ["private", "group", "supergroup", "supergroup", "channel", "member", "member", "topic", "topic", "poll", "poll", "business", "community", "link", "stickers", "stars", "gift", "commands", "profile"])
+    if k in ("private", "member", "business", "gift") and len(s.users) < 2 or k in ("member", "topic", "poll", "community", "link") and not s.chats: k = "user"
+    user = R.choice(s.users[1:] or [42]); chat = R.choice(s.chats or [0]); name = R.choice(NAMES); word = R.choice([None, "x", "ж"])
+    op = {"op": k, "name": name}
+    if k == "user":
+        op.update(word=word, text=R.choice(["", "alice", "bob"]), some=R.choice([None] * 5 + [7, 42, 1001]), flag=R.random() < .2, n=R.choice([0, 0, 0, 1]))
+        def run(): u = b.add_user(name, last_name=word, username=op["text"] or None, id=op["some"], is_bot=op["flag"], bot_to_bot_mode=op["n"] == 1); s.users.append(u.id); return u.id
+    elif k == "private":
+        op.update(user=user)
+        if user in s.chats: return None
+        def run(): c = b.add_private_chat(s.user(user)); s.chats.append(c.id); return c.id
+    elif k in ("group", "supergroup", "channel"):
+        pairs = [[R.choice(s.users), R.choice(STATUSES)] for _ in range(R.randrange(4))]
+        op.update(pairs=pairs, some=R.choice([None] * 5 + [-5, -1000, -1001000000000]), word=R.choice([None, None, "administrator", "member", "kicked"]), flag=R.random() < .3)
+        perms = flags(T.ChatPermissions) if R.random() < .4 and k != "channel" else None; op["value"] = perms
+        kw = {} if k == "channel" else {"permissions": perms and T.ChatPermissions(**perms)}
+        if k == "supergroup": kw["is_forum"] = op["flag"]
+        def run(): c = getattr(b, "add_" + k)(name, members=dict(map(tuple, pairs)), id=op["some"], bot_status=op["word"], **kw); s.chats.append(c.id); return c.id
+    elif k == "member":
+        n = R.randrange(3); value = flags(T.ChatAdministratorRights) if n == 1 else flags(T.ChatPermissions) if n == 2 else None
+        op.update(chat=chat, user=user, n=n, value=value, word=R.choice([None, None, *STATUSES]), text=R.choice(["", "tag"]), name=R.choice(["", "Boss"]))
+        def run(): b.set_member(s.chat(chat), s.user(user), status=op["word"], tag=op["text"] or None, custom_title=op["name"] or None, rights=T.ChatAdministratorRights(**value) if n == 1 else None, permissions=T.ChatPermissions(**value) if n == 2 else None); return True
+    elif k == "topic":
+        op.update(chat=chat, n=R.choice([5, 7322096]), word=word, some=R.choice([None, *s.users]))
+        def run(): b.add_topic(s.chat(chat), name, icon_color=op["n"], icon_custom_emoji_id=word, creator=op["some"]); return len(b.topics) - 1
+    elif k == "poll": op.update(poll_op(chat)); run = lambda: (b.add_poll(s.chat(chat), op["text"], op["words"], **poll_kw(op, 3)), len(b.polls) - 1)[1]
+    elif k == "business":
+        op.update(user=user, word=R.choice([None, None, "bc-1", "x"]), flag=R.random() < .7, n=R.randrange(2)); run = lambda: b.add_business_connection(s.user(user), id=op["word"], is_enabled=op["flag"], can_reply=op["n"] == 1).id
+    elif k == "community":
+        ids = R.sample(s.chats, R.randrange(len(s.chats) + 1)); op.update(ids=ids, some=R.choice([None, None, 5000, 9])); run = lambda: b.add_community(name, chats=[s.chat(i) for i in ids], id=op["some"]).id
+    elif k == "link": op.update(chat=chat, word=word, some=R.choice([None, 3]), flag=R.random() < .5); run = lambda: b.add_invite_link(s.chat(chat), url=word, name=name, member_limit=op["some"], is_primary=op["flag"]).invite_link
+    elif k == "stickers": op.update(name=R.choice(["p", "q"]), text="T", n=R.randrange(4)); run = lambda: bool(b.add_sticker_set(op["name"], "T", stickers=op["n"]))
+    elif k == "stars": op.update(n=R.randrange(-5, 100)); run = lambda: bool(b.set_star_balance(op["n"]))
+    elif k == "gift": op.update(user=user, n=R.randrange(50), flag=R.random() < .5); run = lambda: b.add_owned_gift(s.user(user), name, star_count=op["n"], is_unique=op["flag"]).owned_gift_id
+    elif k == "commands":
+        v = scopes(); op.update(value=v, word=R.choice([None, "", "ru"]), text="d"); run = lambda: bool(b.set_bot_commands([T.BotCommand(command=name, description="d")], scope=scope_of(v), language_code=op["word"]))
+    else: op.update(word=R.choice([None, "", "ru"]), text=R.choice(["", "about"]), name=R.choice(["", "Bot"])); run = lambda: bool(b.set_bot_profile(name=op["name"], description=op["text"], language_code=op["word"]))
+    return op, run
+def poll_op(chat=0): return {"chat": chat, "text": R.choice(["Q?", "😀"]), "words": R.sample(["a", "b", "c", "d"], R.randrange(1, 4)), "word": R.choice([None, None, "regular", "quiz", "quiz"]), "n": R.randrange(4), "flag": R.random() < .5, "ids": R.choice([None, None, [0], [1], [0, 1], [5, -1], []])}
+def poll_kw(op, most):
+    kw = {"type" if most == 3 else "poll_type": op["word"], "correct_option_ids": op["ids"]}
+    for i, n in enumerate(["is_anonymous", "allows_revoting", "allows_multiple_answers"][:most], 1):
+        if op["n"] == i: kw[n] = op["flag"]
+    return kw
+
+def message_of(w, chat, mid, op):
+    return dict(message_id=mid, date=w.next_date(), chat=chat.as_chat(), message_thread_id=op.get("some"), text=op.get("text") or None, caption=op.get("name") or None, reply_markup=T.InlineKeyboardMarkup(inline_keyboard=[]) if op.get("flag") else None)
+def pick_id(c): return R.choice([m.message_id for m in c.messages[-6:]] or [1]) if R.random() < .85 else R.randrange(12)
+STEPS = ["message"] * 6 + ["update", "update", "replace", "copy", "delete", "pin", "find", "react", "react", "react", "ephemeral", "ephemeral", "ephemeral_command", "ephemeral_edit", "ephemeral_delete", "ephemeral_find", "stored", "create_topic", "create_topic", "drop_topic", "topic", "topic",
+    "describe", "link", "primary", "join", "member", "present", "status", "status", "status", "join_or_leave", "join_or_leave", "allow", "allow", "chat_member", "chat_member", "lift", "business_message", "chat"] + \
+    ["user", "advance", "advance", "advance", "update_id", "file_number", "query", "query", "answer", "answer", "open", "me", "address", "connection", "community", "sticker_set", "sticker_index", "sticker_drop", "gifts", "gift", "star", "star", "star_list", "charge", "poll", "vote", "vote", "localized", "scope", "granted", "scoped", "mask"]
+def step_op(w):
+    k = R.choice(STEPS); users = [42, *w.users]; user = R.choice(users) if R.random() < .95 else 31337
+    chats = list(w.chats); chat = R.choice(chats) if chats and R.random() < .97 else 404
+    c = w.chats.get(chat) or W.ChatState(id=chat); threads = [None, *c.topics, *c.deleted_topic_ids, 1, 77]
+    op = {"op": k, "chat": chat, "user": user}; text = R.choice(["hi", "", "it's", "я" * 61, "a\nb"]); word = R.choice([None, "x", "ru"])
+    get = lambda: w.chat(chat)
+    if k == "message":
+        op.update(text=text, name=R.choice(["", "", "cap"]), flag=R.random() < .2, some=R.choice(threads), id=R.choice([0] * 6 + [R.randrange(1, 30)]), user=R.choice([0, user]))
+        def run():
+            chat_ = get(); mid = op["id"] or chat_.allocate_message_id(); values = message_of(w, chat_, mid, op)
+            m = T.Message(**values, **W.posted_by(chat_, W.group_anonymous_bot() if op["user"] == 0 else w.user(op["user"]).as_user())); chat_.add_message(m); return next(i for i, x in enumerate(chat_.messages) if x is m)
+    elif k == "update": op.update(id=pick_id(c), text=text, n=R.randrange(100)); run = lambda: get().update_message(op["id"], text=text, edit_date=op["n"])
+    elif k == "replace":
+        op.update(id=pick_id(c), text=text)
+        def run(): chat_ = get(); m = T.Message(**message_of(w, chat_, op["id"], op)); chat_.replace_message(m); return next(i for i, x in enumerate(chat_.messages) if x is m)
+    elif k == "copy":
+        target = R.choice(chats or [404]); op.update(id=pick_id(c), n=target)
+        def run():
+            source = get(); to = w.chat(target); original = source.require_message(op["id"]); m = to.add_derived(original, message_id=to.allocate_message_id(), chat=to.as_chat()); return next(i for i, x in enumerate(to.messages) if x is m)
+    elif k == "delete": op.update(id=pick_id(c)); run = lambda: get().delete_message(op["id"]) or True
+    elif k == "pin": op.update(id=pick_id(c)); run = lambda: get().pinned_message_ids.append(op["id"]) or True
+    elif k == "find": op.update(id=pick_id(c)); run = lambda: get().find_message(op["id"])
+    elif k == "react":
+        rs = R.sample([{"type": "emoji", "emoji": "👍"}, {"type": "emoji", "emoji": "🔥"}, {"type": "paid"}, {"type": "custom_emoji", "custom_emoji_id": "5"}], R.randrange(3)); op.update(id=pick_id(c), value=rs)
+        ty_ = {"emoji": T.ReactionTypeEmoji, "paid": T.ReactionTypePaid, "custom_emoji": T.ReactionTypeCustomEmoji}
+        def run(): chat_ = get(); chat_.set_reaction(op["id"], user, [ty_[r["type"]](**r) for r in rs]); return chat_.reaction_counts(op["id"])
+    elif k in ("ephemeral", "ephemeral_command"):
+        op.update(text=text, user=R.choice([0, user, user, user]), id=R.choice([0, R.randrange(1, 9)]))
+        def run():
+            chat_ = get(); who = op["user"]; values = message_of(w, chat_, 0, op)
+            if k == "ephemeral":
+                values["ephemeral_message_id"] = chat_.allocate_ephemeral_message_id(); values["receiver_user"] = w.user(who).as_user() if who else None; chat_.add_ephemeral_message(T.Message(**values))
+            else: values["ephemeral_message_id"] = op["id"] or None; values["from_user"] = w.user(who).as_user() if who else None; chat_.add_ephemeral_command(T.Message(**values))
+            return chat_.last_ephemeral_message_id
+    elif k.startswith("ephemeral_"):
+        held = [(u, m.ephemeral_message_id) for s_ in (c.sent_ephemeral, c.received_ephemeral) for u, ms in s_.items() for m in ms]
+        if held and R.random() < .8: op["user"], op["id"] = R.choice(held)
+        else: op["id"] = R.randrange(1, 9)
+        op["text"] = text
+        if k == "ephemeral_edit": run = lambda: get().update_ephemeral_message(op["user"], op["id"], text=text)
+        elif k == "ephemeral_delete": run = lambda: get().delete_ephemeral_message(op["user"], op["id"]) or True
+        else: run = lambda: [f(*a) for f, a in ((get().find_ephemeral_message, (op["user"], op["id"])), (get().find_any_ephemeral, (op["id"],)), (get().find_ephemeral_command, (op["id"],)))]
+    elif k == "stored": run = lambda: get().stored_messages()
+    elif k == "create_topic":
+        op.update(name=R.choice(NAMES), n=5, word=word, some=R.choice([None, user]), user=R.choice([0, user]))
+        run = lambda: (lambda chat_, who: W.create_topic(chat_, name=op["name"], date=w.next_date(), icon_color=5, icon_custom_emoji_id=word, from_user=who, creator_id=op["some"]).as_forum_topic())(get(), w.user(op["user"]).as_user() if op["user"] else None)
+    elif k == "drop_topic":
+        op.update(some=R.choice(threads), flag=R.random() < .5)
+        def run():
+            chat_ = get(); t = chat_.topic_for_call(op["some"], sending=op["flag"])
+            if not t.is_general: del chat_.topics[op["some"]]; chat_.deleted_topic_ids.add(op["some"])
+            return True
+    elif k == "topic":
+        op.update(some=R.choice(threads), flag=R.random() < .3)
+        def run(): t = get().topic(op["some"]); root = t.root_reply({"reply_to_message": 1 if op["flag"] else None}); return [t.label, t.describe_messages(), str(root["reply_to_message"].message_id) if root else "none"]
+    elif k == "describe":
+        def run():
+            chat_ = get(); newest = W.newest_match(chat_.messages, lambda m: m.text is not None)
+            return [chat_.describe_messages(), W._describe_messages(chat_.ephemeral_messages(user), "ephemeral view"), str(newest.message_id if newest else 0),
+                    f"Timed out after 1.5s waiting for x in {chat_.label}. {W._describe_messages(chat_.messages, 'chat')}{chat_._ephemeral_hint()}"]
+    elif k == "link": op["text"] = R.choice([x.invite_link for x in c.invite_links] or ["?"]) if R.random() < .8 else "nope"; run = lambda: (lambda x: x.as_chat_invite_link(w.user(x.creator_id).as_user()))(get().invite_link(op["text"]))
+    elif k == "primary": op["text"] = f"l{R.randrange(99)}"; run = lambda: (get().replace_primary_invite_link(op["text"], user), len(get().invite_links) - 1)[1]
+    elif k == "join": run = lambda: get().join_requests.add(user) or True
+    elif k == "member": run = lambda: get().member(user)
+    elif k == "present": run = lambda: [m.user_id for m in get().present_members()]
+    elif k in ("status", "join_or_leave"):
+        op.update(name=R.choice(STATUSES), some=R.choice([None, round(w.now.timestamp()) + R.randrange(-3, 9)]))
+        def run():
+            m = get().member(user); (m.set_status if k == "status" else m.join_or_leave)(op["name"])
+            if op["some"] is not None: m.until_date = datetime.datetime.fromtimestamp(op["some"], UTC)
+            return m
+    elif k == "allow":
+        n = R.choice([1, 2]); value = R.choice([None, flags(T.ChatAdministratorRights if n == 1 else T.ChatPermissions)]); op.update(n=n, value=value, some=R.choice([None, 42]), word=word)
+        def run():
+            m = get().member(user)
+            if n == 1: m.rights = value and T.ChatAdministratorRights(**value); m.promoted_by = op["some"]; m.custom_title = word
+            else: m.permissions = None if value is None else T.ChatPermissions(**value); m.tag = word
+            return True
+    elif k == "chat_member": op["some"] = R.choice([None, 42]); run = lambda: (lambda chat_: chat_.member(user).as_chat_member(w.user(user).as_user(), chat_.type, op["some"]))(get())
+    elif k == "lift": run = lambda: (lambda m: (m.lift_restriction(), m.is_present)[1])(get().member(user))
+    elif k == "business_message": op["name"] = R.choice([*w.business_connections, "none"]); run = lambda: (lambda chat_: chat_.allocate_message_id(w.business_connection(op["name"])))(get())
+    elif k == "chat": run = lambda: get().as_chat()
+    elif k == "user": run = lambda: w.user(user).as_user()
+    elif k == "advance": step = R.choice([0, 1, 500_000, 1_500_000, 2_000_000, 10_000_000, 60_000_000, R.randrange(10**7)]); op["n"] = step * 1000; run = lambda: (w.move_clock(w.now + datetime.timedelta(microseconds=step)), w.next_date())[1]
+    elif k == "update_id": run = w.next_update_id
+    elif k == "file_number": run = w.next_file_number
+    elif k == "query": op["name"] = R.choice([*KINDS, ""]); run = lambda: w.next_query_id(KINDS.get(op["name"]))
+    elif k == "answer":
+        pend = list(w.pending_queries.items()); qid, kind = R.choice(pend) if pend and R.random() < .8 else (str(R.randrange(9)), R.choice(list(KINDS)))
+        if R.random() < .1: kind = R.choice(list(KINDS))
+        op.update(text=qid, name=str(kind)); run = lambda: w.answer_query(KINDS[str(kind)], qid) or True
+    elif k == "open": run = lambda: w.ensure_private_chat(user).as_chat()
+    elif k == "me": op["flag"] = R.random() < .5; run = lambda: (setattr(w, "bot_group_privacy", op["flag"]), w.bot_me())[1]
+    elif k == "address": op["value"] = R.choice([user, "alice", "@alice", "@bob", "@nobody", ""]); run = lambda: BotTestEnvironment.resolve_addressing(pytypes.SimpleNamespace(world=w), op["value"])
+    elif k == "connection": op["text"] = R.choice([*w.business_connections, "none"]); run = lambda: (lambda x: x.as_business_connection(w.user(x.user_id).as_user()))(w.business_connection(op["text"]))
+    elif k == "community": op["id"] = R.choice([*w.communities, 1]); run = lambda: w.community(op["id"]).as_community()
+    elif k.startswith("sticker_"):
+        op.update(text=R.choice([*w.sticker_sets, "none"]), name=R.choice(["p-1", "p-2", "q-1", "q-3"]))
+        if k == "sticker_set": run = lambda: w.sticker_set(op["text"]).as_sticker_set()
+        elif k == "sticker_index": run = lambda: w.sticker_set(op["text"]).index_of(op["name"])
+        else: run = lambda: (lambda x: (x.stickers.pop(x.index_of(op["name"])), x.name)[1])(w.sticker_set_containing(op["name"]))
+    elif k == "gifts": run = lambda: [g.owned_gift_id for g in w.gifts_of(user)]
+    elif k == "gift":
+        op["text"] = R.choice([*w.owned_gifts, "none"])
+        def run(): g = w.owned_gift(op["text"]); g.owner_id = user; return g.star_count
+    elif k == "star":
+        op.update(text=f"s{R.randrange(40)}", n=R.randrange(-20, 50), word=word, some=R.choice([None, user]), flag=R.random() < .5)
+        if op["text"] in w.stars.charges: op["flag"] = False
+        def run():
+            w.stars.record(op["text"], op["n"], w.next_date(), word, op["some"])
+            if op["flag"]: w.stars.charges[op["text"]] = W.ChargeState(id=op["text"], user_id=user, amount=op["n"])
+            return w.stars.balance
+    elif k == "star_list":
+        who = lambda i: None if i is None else w.bot_user.as_user() if i == 42 else w.users[i].as_user() if i in w.users else None
+        run = lambda: [t.as_star_transaction(who(t.partner_id)) for t in w.stars.transactions]
+    elif k == "charge":
+        op["text"] = R.choice([*w.stars.charges, "none"])
+        def run(): x = w.stars.charge(op["text"]); x.is_refunded = True; return x.amount
+    elif k == "poll":
+        op.update(poll_op(chat)); op["some"] = R.choice([None, 30])
+        def run(): p = W.new_poll(w.next_query_id(), op["text"], op["words"], members_only=op["flag"], open_period=op["some"], **poll_kw(op, 2)); w.polls[p.id] = p; return p.as_poll()
+    elif k == "vote":
+        op.update(text=R.choice([*w.polls, "0"]), ids=R.choice([[], [0], [1], [0, 1]]), flag=R.random() < .3)
+        def run():
+            p = w.poll(op["text"]); p.is_closed = op["flag"]
+            if op["ids"]: p.votes[user] = op["ids"]
+            else: p.votes.pop(user, None)
+            return p.as_poll()
+    elif k == "localized":
+        op.update(word=R.choice([None, "", "ru"]), text=text, flag=R.random() < .7)
+        def run(): f = w.profile; f.set_localized(f.name, op["word"], text if op["flag"] else None); return [f.localized(f.name, "ru"), f.localized(f.name, op["word"]), f.localized(f.name, None)]
+    elif k == "scope": v = scopes(); op.update(value=v, word=word); run = lambda: key_text(W.scope_key(scope_of(v), word))
+    elif k == "granted": v = flags(T.ChatPermissions, .3); op.update(value=v, flag=R.random() < .5); run = lambda: W.granted_permissions(T.ChatPermissions(**v), op["flag"] or None)
+    elif k == "scoped": v = flags(T.ChatAdministratorRights); op.update(value=v, name=R.choice(["private", "group", "supergroup", "channel"])); run = lambda: W.scoped_rights(T.ChatAdministratorRights(**v), op["name"])
+    else:
+        name = R.choice(["ChatPermissions", "ChatAdministratorRights"]); v = flags(getattr(T, name), .4); op.update(name=name, value=v, flag=R.random() < .5)
+        run = lambda: [[a, b] for a, b in W.mask(getattr(T, name), pytypes.SimpleNamespace(**v), coerce=op["flag"]).items()]
+    return op, run
+def play(run):
+    try: return js(run())
+    except W.WorldLookupError as e: return f"?{e}"
+    except ApiRejection as e: return f"!{int(e.error_code)} {e.description}"
+    except ValueError as e: return f"#{e}"
+COVERED = __import__("collections").Counter()
+def world_cases():
+    for _ in range(N):
+        s = Spec(); declared, steps, log = [], [], []
+        for _ in range(R.randrange(4, 24)):
+            made = declare_op(s)
+            if made is None: continue
+            declared.append(made[0]); log.append(play(made[1]))
+        start = R.choice([1767268800000000, 1767268800500000, 1700000000123457])
+        try: w = s.b.build(datetime.datetime.fromtimestamp(0, UTC) + datetime.timedelta(microseconds=start)); state = True
+        except W.WorldLookupError as e: log.append(f"?{e}"); state = None
+        if state:
+            log += [t.message_thread_id for t in s.b.topics] + [f"{p.poll_id}:{p.message_id}" for p in s.b.polls]
+            for _ in range(R.randrange(0, 150)):
+                op, run = step_op(w); got = play(run); steps.append(op); log.append(got); COVERED[op["op"] + (" refused" if isinstance(got, str) and got[:1] in "?!#" and got else "")] += 1
+            state = dump_world(w)
+        want = json.loads(json.dumps({"log": log, **({"state": state} if state else {})}))
+        yield {"op": "world", "text": json.dumps({"start": start * 1000, "declare": declared, "steps": steps})}, want
+
+PARTS = {"world": world_cases, "rich": rich_cases, "synth": synth_cases, "passed": passed_cases, "modes": mode_cases, "markup": markup_cases, "commands": command_cases}
+def first_difference(w, g, job):
+    """Where two lives of a world part: the step, or the piece of the state."""
+    for i, (a, b) in enumerate(zip(w["log"], g["log"])):
+        if a != b: ops = job["declare"] + ["-"] * (len(w["log"]) - len(job["declare"]) - len(job["steps"])) + job["steps"]; return {"step": ops[i], "answer": a}, {"answer": b}
+    def dig(a, b, path):
+        if isinstance(a, dict) and isinstance(b, dict):
+            for k in sorted({*a, *b}):
+                if a.get(k) != b.get(k): return dig(a.get(k), b.get(k), path + [k])
+        if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+            for i, (x, y) in enumerate(zip(a, b)):
+                if x != y: return dig(x, y, path + [i])
+        return {"at": path, "is": a}, {"is": b}
+    return dig(w.get("state"), g.get("state"), [])
 def main():
     jobs, want = zip(*PARTS[PART]())
     want = list(want)
@@ -258,12 +525,15 @@ def main():
     for j, w, g in zip(jobs, want, lines):
         try: g = json.loads(g)
         except ValueError: pass
+        if PART == "world" and isinstance(g, dict) and g.get("state") is None: g.pop("state", None)
         if num(g) != num(w): bad.append((j, w, g))
         elif isinstance(w, str) and w.startswith("!"): refused += 1
     print(f"{PART}: {len(jobs)} cases, {len(lines)} answered, {len(lines) - len(bad)} equal ({refused} refused by both), {len(bad)} differ")
+    if COVERED and os.environ.get("STEPS"): print("  steps:", ", ".join(f"{k} {v}" for k, v in sorted(COVERED.items())))
     if SKIPPED: print(f"  {len(SKIPPED)} more that only Python refuses, in {len(set(SKIPPED))} fields")
     bad.sort(key=lambda b: len(json.dumps(b[0])))
     for j, w, g in bad[:int(os.environ.get("SHOW", 5))]:
+        if PART == "world" and isinstance(g, dict): w, g = first_difference(num(w), num(g), json.loads(j["text"]))
         print("-- in  ", json.dumps(j, ensure_ascii=False)[:1500]); print("   want", json.dumps(w, ensure_ascii=False)[:1500]); print("   got ", json.dumps(g, ensure_ascii=False)[:1500])
     sys.exit(1 if bad or len(lines) != len(jobs) else 0)
 main()

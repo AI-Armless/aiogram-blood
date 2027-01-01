@@ -30,6 +30,7 @@ priv fn answer(job: Job) -> str {
         "markup" => markup(job),
         "modes" => modes(job),
         "synth" => synthesis(job),
+        "world" => scenario(job),
         "commands" => std.json.encode(aiogram.testing.bot_command_entities(job.text)),
         _ => "!unknown op",
     }
