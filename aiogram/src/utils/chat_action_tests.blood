@@ -76,7 +76,7 @@ test "a failure of the work comes through, a failure of sending doesn't" {
     provide { World, Session.Actions(std.time.millis(0), true) } {
         let bot = aiogram.Bot.new("42:TEST")?
         let s = aiogram.utils.chat_action.ChatActionSender.typing(.Id(1))
-        let got = try { s.run(bot) { breaks()? }?; 0u64 } catch { Broken { n } => n }
+        let got = try { s.run(bot) { try breaks() }?; 0u64 } catch { Broken { n } => n }
         assert got == 3
         assert s.run(bot) { sleep(12_000); 1u64 } == 1
         // It gives up after the first refusal.

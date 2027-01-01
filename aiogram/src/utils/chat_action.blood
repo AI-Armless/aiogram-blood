@@ -1,7 +1,7 @@
 /// Shows "typing..." and the like while something takes long (`aiogram.utils.chat_action`).
 ///
 /// ```blood
-/// aiogram.utils.chat_action.ChatActionSender.upload_photo(.Id(chat_id)).run(ctx.bot) { draw()? }
+/// let picture = aiogram.utils.chat_action.ChatActionSender.upload_photo(.Id(chat_id)).run(ctx.bot) { try draw() }?
 /// ```
 namespace aiogram.utils.chat_action
 
@@ -35,8 +35,10 @@ pub fn ChatActionSender.upload_video_note(move chat_id: aiogram.types.ChatIdUnio
 
 /// Runs `body` while another task sends the action, and stops it as soon as `body` is done. When
 /// sending fails the action just disappears; `body` doesn't notice.
-pub fn ChatActionSender.run<R>(s: ChatActionSender, bot: aiogram.Bot, body: () -> R from { body } fails E) -> R
-    needs { aiogram.client.Session, std.sys.Clock, std.Log, std.tasks.Tasks } fails E
+///
+/// A body that can fail gives a `Result`: `sender.run(bot) { try work() }?`.
+pub fn ChatActionSender.run<R>(s: ChatActionSender, bot: aiogram.Bot, body: () -> R from { body }) -> R
+    needs { aiogram.client.Session, std.sys.Clock, std.Log, std.tasks.Tasks }
 {
     let closing = std.sync.WaitFlag.new()
     scope {
@@ -45,7 +47,7 @@ pub fn ChatActionSender.run<R>(s: ChatActionSender, bot: aiogram.Bot, body: () -
             closing.notify_all()
             std.tasks.Task.join_ok(move sender)
         }
-        body()?
+        body()
     }
 }
 
