@@ -1,0 +1,60 @@
+/// web_app/main.py: a bot and its Web App (Mini App) on one server.
+///
+/// `APP_BASE_URL` is the public address of this server, with HTTPS. Run it in the root of the project, or say in
+/// `APP_PAGES` in which directory `demo.html` is.
+namespace bots.web_app
+
+layer App.Demo: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) {
+        dp.startup.push("set_webhook")
+        dp.include_router(handlers.router())
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        match name {
+            "start" => handlers.start(ctx)?,
+            "webview" => handlers.webview(ctx)?,
+            "echo_all" => handlers.echo_all(ctx)?,
+            _ => return .Unhandled,
+        }
+        .Done
+    }
+    fn on_startup(name: str, mut ctx: aiogram.LifecycleContext) fails { aiogram.Error } {
+        if name == "set_webhook" {
+            let base_url = ctx.get<str>("base_url") ?? ""
+            let _ = ctx.bot.set_webhook(aiogram.methods.SetWebhook { url: "$base_url/webhook" })?
+            // The button beside the field for messages, in every chat with the bot.
+            let menu = aiogram.types.MenuButtonWebApp { text: "Open Menu", web_app: demo_at(base_url) }
+            let _ = ctx.bot.set_chat_menu_button(aiogram.methods.SetChatMenuButton { menu_button: .Some(aiogram.types.Ref.new(.WebApp(move menu))) })?
+        }
+    }
+}
+
+pub fn demo_at(base_url: str) -> aiogram.types.WebAppInfo { aiogram.types.WebAppInfo { url: "$base_url/demo" } }
+/// A button that opens the Web App.
+pub fn open_button(text: str, move web_app: aiogram.types.WebAppInfo) -> aiogram.types.InlineKeyboardMarkup {
+    let button = aiogram.types.InlineKeyboardButton { text: text.clone(), web_app: .Some(aiogram.types.Ref.new(move web_app)) }
+    aiogram.types.InlineKeyboardMarkup { inline_keyboard: [[move button]] }
+}
+
+fn serve(bot: aiogram.Bot) needs {
+    aiogram.App, aiogram.webhook.Routes, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, std.Log, std.tasks.Tasks,
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals,
+} fails { aiogram.Error, std.sys.IoError, http.RouteConflict } {
+    let dp = aiogram.Dispatcher.new()
+    // Workflow data: handlers and callbacks get it in their context.
+    dp.put("base_url", std.sys.Env.var("APP_BASE_URL") ?? "")
+    let handler = aiogram.webhook.RequestHandler.simple("/webhook", bot)
+    // A proxy in front of it does HTTPS, so there is no need for TLS here.
+    provide { tls.Disabled } { aiogram.webhook.serve_app(dp, [handler], addr: http.LOOPBACK, port: 8081)? }
+}
+
+pub fn main() needs { std.sys.Env } fails { aiogram.Error, std.sys.IoError, http.RouteConflict } {
+    let bot = bots.bot()?
+    let pages = std.sys.Env.var("APP_PAGES") ?? "examples/bots/src/web_app"
+    provide {
+        std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live,
+        // Checks signatures.
+        crypto.awslc.Sys, crypto.awslc.Live,
+        App.Demo, routes.Routes.Demo(bot, pages),
+    } { serve(bot)? }
+}

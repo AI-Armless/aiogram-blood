@@ -1,0 +1,63 @@
+/// echo_bot_webhook_ssl.py: takes updates from Telegram by HTTPS, without a proxy.
+namespace bots.echo_bot_webhook_ssl
+
+/// Bind localhost only to prevent any external access.
+const WEB_SERVER_HOST: u32 = http.LOOPBACK
+/// Port for incoming requests. Should be any available port.
+const WEB_SERVER_PORT: u16 = 8080
+
+/// Path on which Telegram will send requests.
+const WEBHOOK_PATH: str = "/webhook"
+/// Secret key to validate requests from Telegram (optional).
+const WEBHOOK_SECRET: str = "my-secret"
+/// Where Telegram finds the server: a public address with TLS support.
+const BASE_WEBHOOK_URL: str = "https://aiogram.dev"
+
+/// `certificate` is the path to the self-signed certificate.
+layer App.EchoSsl(certificate: str): aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) {
+        // Runs once, when the server starts.
+        dp.startup.push("set_webhook")
+        dp.message.register("start", [aiogram.filters.command_start()])
+        dp.message.register("echo")
+    }
+    /// The handlers are those of `echo.blood`: they don't need to know how updates arrive.
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        match name {
+            "start" => bots.echo.start(ctx)?,
+            "echo" => bots.echo.echo(ctx)?,
+            _ => return .Unhandled,
+        }
+        .Done
+    }
+    fn on_startup(name: str, mut ctx: aiogram.LifecycleContext) fails { aiogram.Error } {
+        if name == "set_webhook" {
+            // A self-signed certificate has to be sent to Telegram, which checks the server against it
+            // (see https://core.telegram.org/bots/self-signed). Do NOT send one that is valid by itself.
+            let _ = ctx.bot.set_webhook(aiogram.methods.SetWebhook {
+                url: "$BASE_WEBHOOK_URL$WEBHOOK_PATH",
+                certificate: .Some(.Fs(aiogram.types.FSInputFile { path: certificate.clone() })),
+                secret_token: .Some(WEBHOOK_SECRET),
+            })?
+        }
+    }
+}
+
+fn serve(certificate: str, private_key: str) needs {
+    aiogram.App, aiogram.webhook.Routes, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, std.Log, std.tasks.Tasks, tls.Tls,
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals,
+} fails { aiogram.Error, std.sys.IoError, http.RouteConflict } {
+    let handler = aiogram.webhook.RequestHandler.simple(WEBHOOK_PATH, bots.bot()?, .Some(WEBHOOK_SECRET))
+    let options = aiogram.webhook.ServeOptions { addr: WEB_SERVER_HOST, port: WEB_SERVER_PORT }
+    let tls = aiogram.webhook.Certificate { chain: std.sys.Fs.read(certificate)?, private_key: std.sys.Fs.read(private_key)? }
+    aiogram.webhook.serve_app(aiogram.Dispatcher.new(), [handler], options, .Some(tls))?
+}
+
+pub fn main() needs { std.sys.Env } fails { aiogram.Error, std.sys.IoError, http.RouteConflict } {
+    let certificate = std.sys.Env.var("WEBHOOK_SSL_CERT") ?? "/path/to/cert.pem"
+    let private_key = std.sys.Env.var("WEBHOOK_SSL_PRIV") ?? "/path/to/private.key"
+    provide {
+        std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live,
+        App.EchoSsl(certificate), aiogram.webhook.Routes.None,
+    } { serve(certificate, private_key)? }
+}

@@ -10,7 +10,8 @@
 ///     }
 /// }
 /// ```
-/// The server speaks plain HTTP: put a proxy with TLS in front of it, as with the one in Python.
+/// This server speaks plain HTTP: put a proxy with TLS in front of it. [[serve_app]] speaks HTTPS itself, and
+/// serves pages of your own beside the webhook.
 ///
 /// For a server of your own, [[App.Webhook]] is an `http.App` with the routes of the handlers, and
 /// [[RequestHandler.handle]] answers one request. Both take updates to their handlers through
@@ -162,26 +163,64 @@ priv fn read_file(file: aiogram.types.InputFile) -> Vec<u8> needs { aiogram.clie
     }
 }
 
+/// Ids of the routes of webhooks start here; those below are for [[Routes]].
+priv const WEBHOOK_IDS: u32 = 0x8000_0000
+
 /// The routes of `handlers` as an `http.App`. Requests that wait for a handler are marked for workers;
 /// without an `http.WorkerLane` they hold up the server.
 pub layer App.Webhook(move handlers: Vec<RequestHandler>): http.App needs { Updates, aiogram.client.Session, std.sys.Fs, std.sys.Random, std.Log } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..handlers.len() {
             let plan: http.BodyPlan = if handlers[i].handle_in_background { .Buffer {} } else { .Worker {} }
-            b.add(.Post, handlers[i].path, i.to_u32(), http.RoutePolicy { body_plan: plan })?
+            b.add(.Post, handlers[i].path, WEBHOOK_IDS + i.to_u32(), http.RoutePolicy { body_plan: plan })?
         }
     }
     fn handle(mut req: http.Request) -> http.Response {
         match http.unmatched_response(req) {
             .Some(r) => r,
-            .None => handlers[req.route_id().to_u64()].handle(req),
+            .None => handlers[(req.route_id() - WEBHOOK_IDS).to_u64()].handle(req),
         }
     }
 }
 /// Answers the requests that [[App.Webhook]] marks for workers.
 pub layer WorkerHandler.Webhook(move handlers: Vec<RequestHandler>): http.WorkerHandler needs { Updates, aiogram.client.Session, std.sys.Fs, std.sys.Random, std.Log } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        .Reply(handlers[meta.route_id.to_u64()].handle(req))
+        .Reply(handlers[(meta.route_id - WEBHOOK_IDS).to_u64()].handle(req))
+    }
+}
+
+/// Pages of your own on the server of the webhook, such as those of a Web App (`app.router.add_get(..)` of aiohttp);
+/// [[serve_app]] serves them.
+///
+/// ```blood
+/// layer Routes.Site: aiogram.webhook.Routes {
+///     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)? }
+///     fn handle(mut _req: http.Request) -> http.Response { .ok("It works") }
+/// }
+/// ```
+pub shareable service Routes default Routes.None {
+    /// Adds the routes, with ids of your choice up to `0x7fff_ffff`. A route whose handler waits for something, such as
+    /// an answer of Telegram, needs `http.RoutePolicy { body_plan: .Worker {} }`; without it the whole server waits.
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict }
+    /// Responds to a request for one of these routes; `req.route_id()` tells for which.
+    fn handle(mut req: http.Request) -> http.Response
+}
+/// No pages.
+pub layer Routes.None: Routes {
+    fn routes(mut _b: http.RouterBuilder) {}
+    fn handle(mut _req: http.Request) -> http.Response { .status(404) }
+}
+/// [[Routes]] beside the routes of webhooks.
+priv layer App.WithRoutes: http.App needs { http.App, Routes } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        Routes.routes(mut b)?
+    }
+    fn handle(mut req: http.Request) -> http.Response { if req.route_id() < WEBHOOK_IDS { Routes.handle(mut req) } else { http.App.handle(mut req) } }
+}
+priv layer WorkerHandler.WithRoutes: http.WorkerHandler needs { http.WorkerHandler, Routes } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id < WEBHOOK_IDS { .Reply(Routes.handle(mut req)) } else { http.WorkerHandler.handle(meta, mut req, body) }
     }
 }
 
@@ -216,7 +255,7 @@ priv fn refusal(filter: IPFilter, req: http.Request) -> Option<http.Response> ne
 
 pub struct ServeOptions {
     pub port: u16 = 8080,
-    /// The IPv4 address to listen on as a number; `0` is every interface.
+    /// The IPv4 address to listen on as a number: `http.LOOPBACK` is `127.0.0.1`, `0` is every interface.
     pub addr: u32 = 0,
     /// Lets in only these addresses; see [[App.IPFilter]].
     pub ip_filter: Option<IPFilter> = .None,
@@ -250,6 +289,33 @@ pub fn serve(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: ServeO
     serve_with(dp, handlers, options, { _ => () })?
 }
 
+/// A certificate and its key, as they stand in PEM files.
+pub struct Certificate {
+    /// The certificate of the server, then those between it and the authority that signed it.
+    pub chain: Vec<u8>,
+    pub private_key: Vec<u8>,
+}
+
+/// [[serve]] together with your own pages, a layer of [[Routes]], and over HTTPS when there is a `certificate`
+/// (`web.run_app(app, ssl_context=..)`). Fails with an `SSLError` when the certificate is unusable.
+///
+/// Give a certificate that you have signed yourself to `setWebhook` too. Only TLS 1.3 is spoken. For HTTPS provide a
+/// layer of `tls.Tls`, such as `tls.awslc.Live`, and `tls.Disabled` otherwise; without pages provide [[Routes.None]].
+pub fn serve_app(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: ServeOptions = ServeOptions {}, certificate: Option<Certificate> = .None)
+    needs {
+        aiogram.App, Routes, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, std.Log, std.tasks.Tasks, tls.Tls,
+        std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Random,
+    } fails { aiogram.Error, std.sys.IoError, http.RouteConflict }
+{
+    serve_over(dp, handlers, options, certificate, { _ => () })?
+}
+priv fn open_tls(c: Certificate) -> tls.Server needs { tls.Tls } fails { aiogram.Error } {
+    let one = tls.ServerIdentity.from_pem(c.chain, c.private_key, []) catch { e => fail bad_certificate("$e") }
+    let opened: Option<tls.Server> = try tls.Tls.open_server(tls.ServerConfig { identities: [move one], fallback: .Some(0) })
+    match move opened { .Some(server) => server, .None => fail bad_certificate("the TLS layer refused it, or it is `tls.Disabled`") }
+}
+priv fn bad_certificate(why: str) -> aiogram.Error { .Raised { class: "SSLError", message: why.clone(), bases: ["OSError"] } }
+
 /// [[serve]] that tells `on_ready` when it listens: the handle knows the port and can stop the server.
 pub fn serve_with(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: ServeOptions, on_ready: (http.ServerHandle) -> ())
     needs {
@@ -257,6 +323,17 @@ pub fn serve_with(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: S
         std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Random,
     } fails { aiogram.Error, std.sys.IoError, http.RouteConflict }
 {
+    provide { tls.Disabled, Routes.None } { serve_over(dp, handlers, options, .None, on_ready)? }
+}
+
+priv fn serve_over(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: ServeOptions, certificate: Option<Certificate>, on_ready: (http.ServerHandle) -> ())
+    needs {
+        aiogram.App, Routes, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, std.Log, std.tasks.Tasks, tls.Tls,
+        std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Random,
+    } fails { aiogram.Error, std.sys.IoError, http.RouteConflict }
+{
+    // A bad certificate is reported before anything starts.
+    if certificate is .Some(c) { tls.Tls.close_server(open_tls(c)?) }
     let bots: Vec<aiogram.Bot> = options.bots.clone()
     for h in handlers { if h.bots is .One { bot, .. } { bots.push(bot.clone()) } }
     let watched: Vec<std.sys.Signal> = if options.handle_signals { [.Int, .Term] } else { [] }
@@ -277,14 +354,14 @@ pub fn serve_with(dp: aiogram.Dispatcher, handlers: [RequestHandler], options: S
     let served: Result<(), ServeProblem> = scope {
         let handling = fork { queue.with { q => dp.handle_webhook_queue(q, options.tasks_shutdown_timeout) } }
         let waiting = fork {
-            provide { Updates.Queue(queue.share(), options.timeout), WorkerHandler.Webhook(handlers.to_vec()), http.SseHub.None } { pool.run() }
+            provide { Updates.Queue(queue.share(), options.timeout), WorkerHandler.Webhook(handlers.to_vec()), WorkerHandler.WithRoutes, http.SseHub.None } { pool.run() }
         }
         let result = provide {
-            Updates.Queue(queue.share(), options.timeout), App.Webhook(handlers.to_vec()), HeadGate.IPFilter(options.ip_filter.clone()),
+            Updates.Queue(queue.share(), options.timeout), App.Webhook(handlers.to_vec()), App.WithRoutes, HeadGate.IPFilter(options.ip_filter.clone()),
             http.Exchange.FromAppGated, http.SseHub.None, http.WorkerLane.FromPool(pool), http.Ticker.None, http.PipeLane.None,
         } {
             on_ready(control)
-            run_server(move server, signals, options.handle_signals)
+            run_server(move server, certificate, signals, options.handle_signals)
         }
         queue.with { q => q.close() }
         pool.close()
@@ -315,9 +392,22 @@ priv fn finish(dp: aiogram.Dispatcher, bots: [aiogram.Bot], data: Map<str, std.j
 {
     try { dp.emit_shutdown(bots, data)?; .Ok(()) } catch { e => .Err(.Callback(e)) }
 }
-priv fn run_server(move server: http.BoundServer, signals: std.sys.SignalWatcher, handle_signals: bool) -> Result<(), ServeProblem>
-    needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+priv fn run_server(move server: http.BoundServer, certificate: Option<Certificate>, signals: std.sys.SignalWatcher, handle_signals: bool) -> Result<(), ServeProblem>
+    needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, tls.Tls }
 {
+    if certificate is .Some(c) {
+        let secure = open_tls(c) catch { e => {
+            server.close()
+            return .Err(.Callback(e))
+        } }
+        return try {
+            if handle_signals { server.run_tls_on_signals(move secure, signals)? } else { server.run_tls(move secure)? }
+            .Ok(())
+        } catch {
+            std.sys.IoError { path, kind } => .Err(.Io(std.sys.IoError { path, kind })),
+            e => .Err(.Route(e)),
+        }
+    }
     try {
         if handle_signals { server.run_on_signals(signals)? } else { server.run()? }
         .Ok(())

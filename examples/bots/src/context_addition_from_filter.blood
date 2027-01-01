@@ -1,0 +1,36 @@
+/// context_addition_from_filter.py: a filter that gives the handler something.
+namespace bots.context_addition_from_filter
+
+/// Passes for "hello" and mentions the user, as `name` if there is one.
+fn hello_filter(mut ctx: aiogram.Context, name: Option<str> = .None) -> bool fails { aiogram.Error } {
+    let text = ctx.message()?.text.clone() ?? return false
+    let user = ctx.from_user() ?? return false
+    if aiogram.magic.casefold(text) != "hello" { return false }
+    // What a filter puts into the context reaches the handler when the filter passes.
+    ctx.put("name", user.mention_html(name))
+    true
+}
+
+layer App.Hello: aiogram.App needs { std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) { dp.message.register("my_handler", [.Custom("hello")]) }
+    fn check(name: str, mut ctx: aiogram.Context) -> bool fails { aiogram.Error } {
+        match name {
+            "hello" => hello_filter(mut ctx)?,
+            _ => false,
+        }
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        match name {
+            "my_handler" => {
+                let name = ctx.get<str>("name") ?? ""
+                // Python's `return message.answer(..)`: the request is made after the handler.
+                ctx.reply_with(ctx.message()?.answer("Hello, $name!"))?
+            },
+            _ => .Unhandled,
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live, App.Hello } { bots.poll() }
+}

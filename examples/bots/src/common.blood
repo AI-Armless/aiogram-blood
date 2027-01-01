@@ -7,14 +7,19 @@ pub layer Live = {
     aiogram.fsm.Storage.Memory, aiogram.fsm.EventIsolation.Disabled,
 }
 
-/// `BOT_TOKEN` is the bot. `BOT_API` is the base URL of a Bot API server of your own.
-pub fn bot() -> aiogram.Bot needs { std.sys.Env } fails { aiogram.Error } {
+/// The bot of the token in `BOT_TOKEN`.
+pub fn bot(parse_mode: Option<str> = .Some(aiogram.enums.ParseMode.HTML)) -> aiogram.Bot needs { std.sys.Env } fails { aiogram.Error } {
+    aiogram.Bot.new(std.sys.Env.var("BOT_TOKEN") ?? "", bot_options(parse_mode))?
+}
+
+/// Default properties that every request of the bot gets, and the server it talks to: Telegram, or the Bot API
+/// server of your own at `BOT_API`.
+pub fn bot_options(parse_mode: Option<str> = .Some(aiogram.enums.ParseMode.HTML)) -> aiogram.BotOptions needs { std.sys.Env } {
     let server = match std.sys.Env.var("BOT_API") {
         .Some(base) => aiogram.client.TelegramAPIServer.from_base(base),
         .None => aiogram.client.TelegramAPIServer.production(),
     }
-    let default = aiogram.client.DefaultBotProperties { parse_mode: .Some(aiogram.enums.ParseMode.HTML) }
-    aiogram.Bot.new(std.sys.Env.var("BOT_TOKEN") ?? "", aiogram.BotOptions { server: move server, default: move default })?
+    aiogram.BotOptions { server: move server, default: aiogram.client.DefaultBotProperties { parse_mode: parse_mode.clone() } }
 }
 
 /// Plain HTTP and local addresses only for a server of your own.
@@ -24,12 +29,12 @@ pub fn client_config() -> http.ClientReactorConfig needs { std.sys.Env } {
 }
 
 /// Runs the provided [[aiogram.App]] until Ctrl+C.
-pub fn poll() -> u8 needs {
+pub fn poll(parse_mode: Option<str> = .Some(aiogram.enums.ParseMode.HTML)) -> u8 needs {
     aiogram.App, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation,
     std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Log,
 } {
     try {
-        aiogram.Dispatcher.new().run_polling([bot()?])?
+        aiogram.Dispatcher.new().run_polling([bot(parse_mode)?])?
         0
     } catch { e => { std.sys.Stdio.eprintln("$e"); 1 } }
 }

@@ -1,0 +1,55 @@
+/// stars_invoice.py: sells something for Telegram Stars and gives them back.
+namespace bots.stars_invoice
+
+/// How many we have. A fake storage for goods, in real life it should be a database.
+fn in_stock(payload: str) -> i64 {
+    match payload {
+        "demo" => 1,
+        _ => 0,
+    }
+}
+
+layer App.Invoices: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) {
+        let router = aiogram.Router.new("invoices_router")
+        router.message.register("start", [aiogram.filters.command("start")])
+        router.pre_checkout_query.register("pre_checkout", [.Magic(aiogram.magic.F.path("invoice_payload").eq("demo"))])
+        router.message.register("paid", [.Magic(aiogram.magic.F.path("successful_payment"))])
+        dp.include_router(move router)
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        match name {
+            "start" => start(ctx)?,
+            "pre_checkout" => pre_checkout(ctx)?,
+            "paid" => paid(ctx)?,
+            _ => return .Unhandled,
+        }
+        .Done
+    }
+}
+
+/// Sends a demo invoice. The payment will be refunded after it succeeds.
+fn start(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let prices = [aiogram.types.LabeledPrice { label: "Demo", amount: 42 }]
+    let _ = ctx.message()?.answer_invoice("Demo invoice", "Demo invoice description", "demo", "XTR", prices.to_vec()).emit(ctx.bot)?
+}
+
+/// Confirms that we are ready to accept the payment, if the product is available for sale.
+fn pre_checkout(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let query = ctx.pre_checkout_query()?
+    let answer = query.answer(in_stock(query.invoice_payload) > 0)
+    if !answer.ok { answer.error_message = .Some("The product is out of stock") }
+    let _ = answer.emit(ctx.bot)?
+}
+
+fn paid(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let message = ctx.message()?
+    let user = ctx.from_user() ?? return
+    let payment = aiogram.types.peek(message.successful_payment) ?? return
+    let _ = ctx.bot.refund_star_payment(aiogram.methods.RefundStarPayment { user_id: user.id, telegram_payment_charge_id: payment.telegram_payment_charge_id.clone() })?
+    let _ = message.answer("Thanks. Your payment has been refunded.").emit(ctx.bot)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live, App.Invoices } { bots.poll(.None) }
+}

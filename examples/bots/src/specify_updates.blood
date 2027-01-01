@@ -1,0 +1,80 @@
+/// specify_updates.py: many kinds of updates, each in a router of its own.
+///
+/// Telegram sends only the kinds that have handlers: polling asks for those with `allowed_updates`.
+namespace bots.specify_updates
+
+layer App.Updates: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) {
+        // This router uses only callback_query updates,
+        let sub_router = aiogram.Router.new("sub_router")
+        sub_router.callback_query.register("tap_me")
+        // this one only edited_message
+        let sub_sub_router = aiogram.Router.new("sub_sub_router")
+        sub_sub_router.edited_message.register("edited")
+        // and this one only my_chat_member.
+        let deep_dark_router = aiogram.Router.new("deep_dark_router")
+        let not_leaving = aiogram.filters.chat_member_updated(.Transition(aiogram.filters.leave_transition().inverted()))
+        deep_dark_router.my_chat_member.register("bot_changed", [aiogram.invert_f(not_leaving)])
+
+        let router = aiogram.Router.new("router")
+        router.message.register("start", [aiogram.filters.command_start()])
+        router.chat_member.register("member_changed")
+
+        // Attaching a router moves it, so start with the innermost ones.
+        sub_router.include_router(move deep_dark_router)
+        router.include_router(move sub_router)
+        router.include_router(move sub_sub_router)
+        dp.include_router(move router)
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        match name {
+            "start" => start(ctx)?,
+            "member_changed" => member_changed(ctx)?,
+            "tap_me" => tap_me(ctx)?,
+            "edited" => edited(ctx)?,
+            "bot_changed" => bot_changed(ctx)?,
+            _ => return .Unhandled,
+        }
+        .Done
+    }
+}
+
+/// Receives messages with the `/start` command.
+fn start(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let user = ctx.from_user() ?? return
+    let reply = ctx.message()?.answer("Hello, ${aiogram.utils.markdown.hbold([user.full_name()])}!")
+    let buttons: Vec<Vec<aiogram.types.InlineKeyboardButton>> = [[aiogram.types.InlineKeyboardButton { text: "Tap me, bro", callback_data: .Some("*") }]]
+    reply.reply_markup = .Some(aiogram.types.Ref.new(.InlineKeyboardMarkup(aiogram.types.InlineKeyboardMarkup { inline_keyboard: move buttons })))
+    let _ = reply.emit(ctx.bot)?
+}
+
+fn member_changed(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let event = ctx.chat_member_updated()?
+    let id = aiogram.utils.markdown.hcode(["${event.from_user.id}"])
+    say(ctx, event.chat.id, "Member $id was changed from ${event.old_chat_member.status()} to ${event.new_chat_member.status()}")?
+}
+
+fn tap_me(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let answer = ctx.callback_query()?.answer()
+    answer.text = .Some("Yeah good, now I'm fine")
+    let _ = answer.emit(ctx.bot)?
+}
+
+fn edited(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let _ = ctx.message()?.reply("Message was edited, Big Brother watches you").emit(ctx.bot)?
+}
+
+fn bot_changed(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let event = ctx.chat_member_updated()?
+    let old = aiogram.utils.markdown.hbold(["${event.old_chat_member.status()}"])
+    let new = aiogram.utils.markdown.hbold(["${event.new_chat_member.status()}"])
+    say(ctx, event.chat.id, "This Bot`s status was changed from $old to $new")?
+}
+
+fn say(ctx: aiogram.Context, chat_id: i64, text: str) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let _ = ctx.bot.send_message(aiogram.methods.SendMessage { chat_id: .Some(.Id(chat_id)), text: text.clone() })?
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live, App.Updates } { bots.poll() }
+}

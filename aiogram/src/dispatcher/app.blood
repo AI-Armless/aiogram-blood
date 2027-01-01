@@ -162,3 +162,7 @@ pub struct LifecycleContext {
     pub router: str = "",
     pub data: Map<str, std.json.Value> = Map.new(),
 }
+/// Reads `data[key]`, `.None` when it is missing or isn't a `T`.
+pub fn LifecycleContext.get<T: std.Json>(c: LifecycleContext, key: str) -> Option<T> {
+    match c.data.get_view(key) { .Some(v) => try std.json.decode<T>(std.json.encode(v)), .None => .None }
+}

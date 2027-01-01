@@ -1,0 +1,58 @@
+/// web_app/routes.py: the Web App itself, a page that talks to the server it came from.
+namespace bots.web_app.routes
+
+/// The page is `demo.html` in the directory `pages`, read at each request.
+pub layer Routes.Demo(bot: aiogram.Bot, pages: str): aiogram.webhook.Routes needs { aiogram.client.Session, crypto.Crypto, std.sys.Clock, std.sys.Fs, std.Log } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/demo", 0)?
+        b.add(.Post, "/demo/checkData", 1)?
+        // This one waits for an answer of Telegram, so it needs a worker: others would have to wait, too.
+        b.add(.Post, "/demo/sendMessage", 2, http.RoutePolicy { body_plan: .Worker {} })?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        try {
+            match req.route_id() {
+                0 => http.serve_file(std.path.OsPath.from_str(pages), "demo.html", req),
+                1 => check_data(bot, req)?,
+                _ => send_message(bot, req)?,
+            }
+        } catch { e => {
+            std.Log.error("Error handling request: $e")
+            http.Response.status(500)
+        } }
+    }
+}
+
+@derive(std.Json)
+struct Answer { ok: bool, @std.Json(omit_empty) err: Option<str> = .None }
+fn unauthorized() -> http.Response { .json(401, Answer { ok: false, err: .Some("Unauthorized") }) }
+
+fn field(req: http.Request, name: str) -> str {
+    let form = http.Form.parse(std.text.from_utf8_lossy(req.body_bytes()))
+    http.Form.get_cloned(form, name) ?? ""
+}
+
+/// Whether the page was opened by Telegram: what it says about the user is signed with the token of the bot.
+fn check_data(bot: aiogram.Bot, req: http.Request) -> http.Response needs { crypto.Crypto } fails { aiogram.Error } {
+    if !aiogram.utils.web_app.check_webapp_signature(bot.token(), field(req, "_auth"))? { return unauthorized() }
+    http.Response.json(200, Answer { ok: true })
+}
+
+/// Sends a message on behalf of the user.
+fn send_message(bot: aiogram.Bot, req: http.Request) -> http.Response needs { aiogram.client.Session, crypto.Crypto, std.sys.Clock } fails { aiogram.Error } {
+    // Checks the signature, too.
+    let init_data = aiogram.utils.web_app.safe_parse_webapp_init_data(bot.token(), field(req, "_auth")) catch { _ => return unauthorized() }
+    let query_id = init_data.query_id ?? fail .Misuse { message: "The Web App wasn't opened from a message" }
+
+    let result = aiogram.types.InlineQueryResultArticle {
+        id: query_id.clone(),
+        title: "Demo",
+        input_message_content: .Text(aiogram.types.InputTextMessageContent { message_text: "Hello, World!", parse_mode: .None }),
+    }
+    if field(req, "with_webview") == "1" {
+        let url = "https://${req.header("Host") ?? ""}"
+        result.reply_markup = .Some(aiogram.types.Ref.new(bots.web_app.open_button("Open", bots.web_app.demo_at(url))))
+    }
+    let _ = bot.answer_web_app_query(aiogram.methods.AnswerWebAppQuery { web_app_query_id: query_id, result: .Article(move result) })?
+    http.Response.json(200, Answer { ok: true })
+}

@@ -1,0 +1,84 @@
+/// multibot.py: one server for many bots. Send `/add TOKEN` to the main bot, and it starts to work for the bot of
+/// that token too: as the form of `form.blood`.
+namespace bots.multibot
+
+const WEB_SERVER_HOST: u32 = http.LOOPBACK
+const WEB_SERVER_PORT: u16 = 8080
+const MAIN_BOT_PATH: str = "/webhook/main"
+const OTHER_BOTS_PATH: str = "/webhook/bot/{bot_token}"
+
+/// Python runs two dispatchers here. A program has one `App`, and so one dispatcher with two routers: the first is for
+/// the main bot, and the second has the routes of the `App` below this one and is for all others.
+layer App.Multibot(main_bot: i64, base_url: str): aiogram.App needs { aiogram.App, aiogram.client.Session, std.sys.Clock } {
+    fn routes(mut dp: aiogram.Router) {
+        let is_main = aiogram.magic.F.path("bot.id").eq(main_bot)
+
+        let main = aiogram.Router.new("main_router")
+        main.message.filter(.MagicData(is_main.clone()))
+        // The command passes only if `is_bot_token` takes its arguments.
+        main.message.register("add", [aiogram.filters.command("add", magic: .Some(aiogram.magic.F.path("args").func("is_bot_token")))])
+        dp.include_router(move main)
+
+        let others = aiogram.Router.new("multibot_router")
+        others.message.filter(.MagicData(is_main.not()))
+        aiogram.App.routes(mut others)
+        dp.include_router(move others)
+
+        dp.startup.push("set_webhook")
+    }
+    /// Functions of magic filters are names, too.
+    fn magic(name: str, value: std.json.Value) -> std.json.Value fails { aiogram.Error } {
+        match name {
+            "is_bot_token" => .Bool((try aiogram.utils.token.validate_token(value.as_str() ?? "")).is_ok()),
+            _ => aiogram.App.magic(name, value)?,
+        }
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        match name {
+            "add" => add_bot(ctx, base_url)?,
+            _ => aiogram.App.handle(name, mut ctx)?,
+        }
+    }
+    fn on_startup(name: str, mut ctx: aiogram.LifecycleContext) fails { aiogram.Error } {
+        if name == "set_webhook" { let _ = ctx.bot.set_webhook(aiogram.methods.SetWebhook { url: "$base_url$MAIN_BOT_PATH" })? }
+    }
+    ..
+}
+
+/// Sends the updates of another bot to this server.
+fn add_bot(ctx: aiogram.Context, base_url: str) -> aiogram.Outcome needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let token = ctx.command()?.args ?? ""
+    let bot = aiogram.Bot.new(token, server: ctx.bot.server.clone())?
+    let me = bot.get_me(aiogram.methods.GetMe {}) catch { e => {
+        if e is .Api(a) && a.kind is .Unauthorized { return ctx.reply_with(ctx.message()?.answer("Invalid token"))? }
+        fail e
+    } }
+    let _ = bot.delete_webhook(aiogram.methods.DeleteWebhook { drop_pending_updates: .Some(true) })?
+    let _ = bot.set_webhook(aiogram.methods.SetWebhook { url: "$base_url${OTHER_BOTS_PATH.replace("{bot_token}", token)}" })?
+    let _ = ctx.message()?.answer("Bot @${me.username ?? ""} successful added").emit(ctx.bot)?
+    .Done
+}
+
+fn serve(bot: aiogram.Bot) needs {
+    aiogram.App, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation, std.Log, std.tasks.Tasks,
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals,
+} fails { aiogram.Error, std.sys.IoError, http.RouteConflict } {
+    let handlers = [
+        aiogram.webhook.RequestHandler.simple(MAIN_BOT_PATH, bot),
+        // Makes a bot with these options from the token in the path.
+        aiogram.webhook.RequestHandler.token_based(OTHER_BOTS_PATH, bots.bot_options())?,
+    ]
+    aiogram.webhook.serve(aiogram.Dispatcher.new(), handlers, addr: WEB_SERVER_HOST, port: WEB_SERVER_PORT)?
+}
+
+pub fn main() needs { std.sys.Env } fails { aiogram.Error, std.sys.IoError, http.RouteConflict } {
+    let bot = bots.bot()?
+    let base_url = std.sys.Env.var("BASE_URL") ?? "https://example.com"
+    provide {
+        std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live,
+        bots.form.App.Form,
+    } {
+        // The state of every bot is in one storage: its keys have the id of the bot.
+        provide { App.Multibot(bot.id(), base_url) } { serve(bot)? }
+    }
+}

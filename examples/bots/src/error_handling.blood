@@ -1,0 +1,60 @@
+/// error_handling.py: errors of your own and handlers for them.
+namespace bots.error_handling
+
+// An exception of your own is `Error.Raised` with a class name of your choice.
+fn invalid_age(message: str) -> aiogram.Error { .Raised { class: "InvalidAge", message: message.clone() } }
+fn invalid_name(message: str) -> aiogram.Error { .Raised { class: "InvalidName", message: message.clone() } }
+
+layer App.Errors: aiogram.App needs { aiogram.client.Session, std.sys.Clock, std.Log } {
+    fn routes(mut dp: aiogram.Router) {
+        dp.error.register("invalid_age", [aiogram.filters.exception_type("InvalidAge")])
+        // `InvalidAge` never gets here, because the handler above takes it.
+        dp.error.register("invalid", [aiogram.filters.exception_message("Invalid")])
+        dp.message.register("age", [aiogram.filters.command("age")])
+        dp.message.register("name", [aiogram.filters.command("name")])
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+        match name {
+            "invalid_age" => handle_invalid_age(ctx)?,
+            "invalid" => handle_invalid(ctx)?,
+            "age" => set_age(ctx)?,
+            "name" => set_name(ctx)?,
+            _ => return .Unhandled,
+        }
+        .Done
+    }
+}
+
+/// Receives only errors of the class `InvalidAge`.
+fn handle_invalid_age(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock, std.Log } fails { aiogram.Error } {
+    // The error is `ctx.error`, and `ctx.update` is the update whose handler failed.
+    let error = "${ctx.exception_name()?}('${ctx.exception_message()?}')"
+    std.Log.error("Error caught: $error while processing ${std.json.encode(ctx.raw)}")
+
+    let message = aiogram.types.peek(ctx.update.message) ?? return
+    // `ctx.message()` is for the event itself, which is an error here. But everything a bot can do is in `ctx.bot`.
+    let text = "Error caught: ${aiogram.utils.text_decorations.html_escape(error)}"
+    let _ = ctx.bot.send_message(aiogram.methods.SendMessage { chat_id: .Some(.Id(message.chat.id)), text })?
+}
+
+/// Receives errors with "Invalid" at the start of their message.
+fn handle_invalid(ctx: aiogram.Context) needs { std.Log } fails { aiogram.Error } {
+    std.Log.error("Error `Invalid` caught: ${ctx.exception_name()?}('${ctx.exception_message()?}') while processing ${std.json.encode(ctx.raw)}")
+}
+
+/// Receives messages with the `/age` command. An invalid age is an error, which goes to `handle_invalid_age`.
+fn set_age(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let age = ctx.command()?.args ?? fail invalid_age("No age provided. Please provide your age as a command argument.")
+    let years = std.num.parse_u64(age) catch { _ => fail invalid_age("Age should be a number") }
+    let _ = ctx.message()?.reply("Your age is $years").emit(ctx.bot)?
+}
+
+/// Receives messages with the `/name` command.
+fn set_name(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let name = ctx.command()?.args ?? fail invalid_name("Invalid name. Please provide your name as a command argument.")
+    let _ = ctx.message()?.reply("Your name is $name").emit(ctx.bot)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live, App.Errors } { bots.poll() }
+}

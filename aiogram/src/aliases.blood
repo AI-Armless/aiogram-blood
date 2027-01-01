@@ -8,3 +8,7 @@ pub const MD: aiogram.utils.text_decorations.MarkdownDecoration = aiogram.utils.
 /// The version of the Python aiogram this is a port of, and its Bot API.
 pub const VERSION: str = "3.34.0"
 pub const API_VERSION: str = "10.5"
+
+/// What to pass where Python takes `**data`: `aiogram.fsm.wizard.retake(mut ctx, aiogram.data("step", 1u64))?`.
+/// [[flags.merge]] joins several.
+pub fn data<T: std.Json>(key: str, value: T) -> Map<str, std.json.Value> { flags.flag(key, value) }
