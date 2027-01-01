@@ -17,6 +17,11 @@ class Failure(Exception):
     def __init__(self, code, name, message): self.doc = {"ok": 0.0, "errmsg": message, "code": code, "codeName": name}
 
 
+class Partial(Failure):
+    """An answer with `ok: 1` that still reports an error."""
+    def __init__(self, **fields): self.doc = {"n": 0, "nModified": 0, **fields, "ok": 1.0}
+
+
 class FakeMongo:
     def __init__(self, user=None, password=None, hello=None, mechanisms=("SCRAM-SHA-256",), iterations=4096):
         self.user, self.password, self.extra, self.mechanisms, self.iterations = user, password, hello or {}, mechanisms, iterations

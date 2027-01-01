@@ -65,6 +65,8 @@ pub fn Config.from_url(url: str) -> Config fails { aiogram.Error } {
     let database = if question > 1 { unescaped(tail[1..question])? } else { "" }
     if database.len() > 0 { out.auth_source = database[0..database.find(".") ?? database.len()].clone() }
     let wait_ms: Option<i64> = .None
+    let journal: Option<bool> = .None
+    let w: Option<Bson> = .None
     for pair in (if question < tail.len() { tail[question + 1..].clone() } else { "" }).split("&") {
         if pair.is_empty() { continue }
         let eq = pair.find("=") ?? pair.len()
@@ -85,9 +87,9 @@ pub fn Config.from_url(url: str) -> Config fails { aiogram.Error } {
             "w" => {
                 let n: Option<i32> = try std.num.parse_i32(value)
                 if n == .Some(0) { fail misuse("w=0 is not supported: the storage has to know that a write succeeded") }
-                out.write_concern.push(field("w", match n { .Some(i) => .Int32(i), .None => .Str(move value) }))
+                w = .Some(match n { .Some(i) => .Int32(i), .None => .Str(move value) })
             },
-            "journal" => out.write_concern.push(field("j", .Bool(boolean(name, value)?))),
+            "journal" => journal = .Some(boolean(name, value)?),
             "wtimeoutms" => wait_ms = .Some(count(name, value)?.to_i64()),
             "readpreference" => if value != "primary" && value != "primaryPreferred" { fail misuse("readPreference $value is not supported: the storage reads from the primary") },
             // Nothing here has sessions, compression or background monitoring to tune.
@@ -96,7 +98,10 @@ pub fn Config.from_url(url: str) -> Config fails { aiogram.Error } {
             _ => fail misuse("option '$name' of the MongoDB URL is not supported"),
         }
     }
+    // The order of pymongo.
     if wait_ms is .Some(ms) { out.write_concern.push(field("wtimeout", if ms <= 2_147_483_647 { .Int32(ms.to_i32()) } else { .Int64(ms) })) }
+    if journal is .Some(j) { out.write_concern.push(field("j", .Bool(j))) }
+    if move w is .Some(n) { out.write_concern.push(field("w", move n)) }
     if out.direct && out.hosts.len() > 1 { fail misuse("Cannot specify multiple hosts with directConnection=true") }
     move out
 }
@@ -110,9 +115,10 @@ priv fn last_at(s: str) -> u64 {
     }
     found
 }
+/// Undoes `urllib.parse.quote_plus`, as pymongo does: `+` is a space.
 priv fn unescaped(s: str) -> str fails { aiogram.Error } {
     let out = ""
-    std.enc.push_percent_decode(mut out, s) catch { _ => fail misuse("invalid escape in the MongoDB URL") }
+    std.enc.push_percent_decode(mut out, s.replace("+", " ")) catch { _ => fail misuse("invalid escape in the MongoDB URL") }
     move out
 }
 priv fn boolean(name: str, value: str) -> bool fails { aiogram.Error } {

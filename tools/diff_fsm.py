@@ -379,11 +379,10 @@ def mongo_urls():
         def expected():
             r = parse_uri(url); o = {k.lower(): v for k, v in r["options"].items()}
             if o.get("directconnection") and len(r["nodelist"]) > 1: raise ValueError("multiple hosts with directConnection")
-            concern = {k: o[n] for k, n in (("w", "w"), ("j", "journal")) if n in o}
-            concern = {k: v for x in q for k, n in (("w", "w"), ("j", "journal")) for v in [o.get(n)] if x.lower().startswith(n + "=")}
-            if "wtimeoutms" in o: concern["wtimeout"] = o["wtimeoutms"]
+            concern = {k: o[n] for k, n in (("wtimeout", "wtimeoutms"), ("j", "journal"), ("w", "w")) if n in o}
+            ms = lambda name, default: round(o[name] * 1000) if name in o else default  # pymongo turns these into seconds
             return "|".join(map(str, [",".join(f"{h}:{p}" for h, p in r["nodelist"]), r["username"] or "", r["password"] or "", o.get("authsource") or r["database"] or "admin", o.get("replicaset", ""), str(o.get("directconnection", False)).lower(),
-                str(o.get("tls", False)).lower(), o.get("appname", ""), o.get("connecttimeoutms", 20000), o.get("sockettimeoutms", 0), o.get("serverselectiontimeoutms", 30000), o.get("maxpoolsize", 100), json.dumps(concern, separators=(",", ":"))]))
+                str(o.get("tls", False)).lower(), o.get("appname", ""), ms("connecttimeoutms", 20000), ms("sockettimeoutms", 0), ms("serverselectiontimeoutms", 30000), o.get("maxpoolsize", 100), json.dumps(concern, separators=(",", ":"))]))
         jobs.append(dict(op="mongo_url", url=url))
         try: want.append(expected())
         except Exception: want.append("!")  # the texts differ, a refusal is a refusal
@@ -399,10 +398,10 @@ def mongo_urls():
 async def mongo_cases():
     """The same programs through pymongo, motor and the port, each on a fake server of its own."""
     import logging; logging.disable(logging.CRITICAL)
-    sys.path.insert(0, H); from fake_mongo import FakeMongo, Failure
+    sys.path.insert(0, H); from fake_mongo import FakeMongo, Failure, Partial
     from aiogram.fsm.storage.mongo import MongoStorage
     from aiogram.fsm.storage.pymongo import PyMongoStorage
-    short = lambda out: SEP.join(p.split(", full error")[0] for p in out.split(SEP))
+    short = lambda out: SEP.join(p.split(", full error")[0].split(" (configured timeouts")[0] for p in out.split(SEP))
     bad = {"results": [], "documents": [], "requests": []}; total = requests = refused = 0
     for cls in (PyMongoStorage, MongoStorage):
         for i in range(N // 2):
@@ -412,8 +411,12 @@ async def mongo_cases():
                     if "data" in s: s["data"] = {k.replace(".", "_").replace("$", "_").replace("\0", "") or "k": v for k, v in s["data"].items()}
             fakes = [FakeMongo().start(), FakeMongo().start()]
             if R.random() < .2:
-                for f in fakes: f.fail_next = [Failure(c, "X", f"made up {c}") for c in R.sample([50, 11000, 64, 2, 8000], R.randrange(1, 4))]; f.fail_next = f.fail_next
-                fakes[1].fail_next = list(fakes[0].fail_next)
+                kinds = [Failure(c, "X", f"made up {c}") for c in (50, 11000, 64, 2, 8000)]
+                if R.random() < .5:  # reports inside a successful answer exist for writes only
+                    steps = [dict(do="set_state", key=storage_key("default"), state="s") for _ in range(4)]
+                    kinds = [Partial(writeErrors=[dict(index=0, code=c, errmsg=f"made up {c}")]) for c in (11000, 64, 2)] + [Partial(writeConcernError=dict(code=c, errmsg=f"made up {c}")) for c in (64, 100)] + \
+                            [Partial(writeConcernError=dict(code=79, errmsg="late", errInfo=dict(wtimeout=True)))]
+                fakes[0].fail_next = R.sample(kinds, R.randrange(1, 4)); fakes[1].fail_next = list(fakes[0].fail_next)
             st = cls.from_url(f"mongodb://127.0.0.1:{fakes[0].port}{tail}", key_builder=DefaultKeyBuilder(**b), db_name="db", collection_name="c")
             steps = [s for s in steps if s["do"] != "close"]  # a closed pymongo client can't be used again
             w = short(await perform(st, steps)); c = st.close()

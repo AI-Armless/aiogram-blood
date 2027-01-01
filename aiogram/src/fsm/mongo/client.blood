@@ -145,21 +145,25 @@ priv fn words(b: Option<view Bson>) -> str { match b { .Some(.Str(s)) => s.clone
 
 /// The error in an answer, under the name of pymongo's exception.
 priv fn refusal(reply: [Field]) -> Option<aiogram.Error> {
-    if number(get(reply, "ok")) != 1 { return .Some(server_error(reply, "OperationFailure")) }
-    if get(reply, "writeErrors") is .Some(.Array(all)) && all.len() > 0 && all[0] is .Doc(first) { return .Some(server_error(first, "WriteError")) }
-    if get(reply, "writeConcernError") is .Some(.Doc(e)) { return .Some(server_error(e, "WriteConcernError")) }
+    if number(get(reply, "ok")) != 1 {
+        let name = match number(get(reply, "code")) {
+            11000 | 11001 | 12582 => "DuplicateKeyError",
+            10107 | 13435 | 13436 | 11600 | 11602 | 189 | 91 | 10058 => "NotPrimaryError",
+            50 => "ExecutionTimeout",
+            _ => "OperationFailure",
+        }
+        return .Some(server_error(reply, name))
+    }
+    if get(reply, "writeErrors") is .Some(.Array(all)) && all.len() > 0 && all[all.len() - 1] is .Doc(last) {
+        return .Some(server_error(last, if number(get(last, "code")) == 11000 { "DuplicateKeyError" } else { "WriteError" }))
+    }
+    if get(reply, "writeConcernError") is .Some(.Doc(e)) {
+        let late = get(e, "errInfo") is .Some(.Doc(info)) && number(get(info, "wtimeout")) != 0
+        return .Some(server_error(e, if late { "WTimeoutError" } else { "WriteConcernError" }))
+    }
     .None
 }
-priv fn server_error(e: [Field], class: str) -> aiogram.Error {
-    let name = match number(get(e, "code")) {
-        11000 | 11001 | 12582 => "DuplicateKeyError",
-        10107 | 13435 | 13436 | 11600 | 11602 | 189 | 91 | 10058 => "NotPrimaryError",
-        50 => "ExecutionTimeout",
-        64 => "WTimeoutError",
-        _ => class.clone(),
-    }
-    .Storage { name: move name, message: words(get(e, "errmsg")) }
-}
+priv fn server_error(e: [Field], name: str) -> aiogram.Error { .Storage { name: name.clone(), message: words(get(e, "errmsg")) } }
 
 /// Finds the primary and connects to it, asking again until `serverSelectionTimeoutMS` is over.
 priv fn Client.connect_primary(c: Client) -> Conn needs { MongoHost } fails { aiogram.Error } {
