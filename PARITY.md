@@ -52,6 +52,7 @@ Other filters
   supported. Enums match by their text, or as an integer like `IntEnum`; a plain Python `Enum` with integer values can be packed but never unpacked.
 - `ExceptionTypeFilter` takes class names.
 - `ChatMemberUpdatedFilter`: a group drops equal markers; Python drops the same object only, which shows in `str()` alone.
+- `str(filter)` (Python's `Command('start', prefix='/', ..)`) is missing; only markers, groups and transitions have a text.
 - `or_f`, `and_f` take two filters; `.Or([..])` and `.And([..])` take any number.
 
 Links: a bot without a username is an error, Python links to `t.me/None`. An encoder is used by calling `encode_payload_with` first. Payloads are decoded as Python 3.13.18 does (`=` inside is skipped).
