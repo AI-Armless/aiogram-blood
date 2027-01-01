@@ -9,8 +9,8 @@
 **English** | [Русский](README.ru.md)
 
 A port of [aiogram](https://github.com/aiogram/aiogram), the Python framework for Telegram bots, to the
-[Blood](https://blood-lang.org) language. It keeps aiogram's names, defaults, error texts and bytes on the wire, and is compared with the
-original on random inputs. A bot compiles to a single executable of about 8 MB.
+[Blood](https://blood-lang.org) language. It follows aiogram's names, defaults and behaviour, and is compared with the original on random
+inputs; known differences are listed in [PARITY.md](PARITY.md). A bot compiles to a single executable of about 8 MB.
 
 > [!WARNING]
 > Experimental. Blood is pre-alpha and its authors promise breaking changes before 1.0. This port has never served a production bot.
@@ -58,7 +58,7 @@ Get a token from [@BotFather](https://t.me/BotFather) and run the echo bot:
 ```sh
 git clone https://github.com/AI-Armless/aiogram-blood
 cd aiogram-blood
-BOT_TOKEN=<your token> blood run bots.echo.main
+BOT_TOKEN="123456:your-token" blood run bots.echo.main
 ```
 
 ## Use it in your project
@@ -128,7 +128,7 @@ Lock the dependencies, then run the bot or build the executable:
 
 ```sh
 blood pkg lock
-BOT_TOKEN=<your token> blood run mybot.main
+BOT_TOKEN="123456:your-token" blood run mybot.main
 blood build mybot.main -o mybot
 ```
 

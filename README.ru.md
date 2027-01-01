@@ -9,8 +9,8 @@
 [English](README.md) | **Русский**
 
 Порт [aiogram](https://github.com/aiogram/aiogram), фреймворка для Telegram-ботов на Python, на язык [Blood](https://blood-lang.org).
-Имена, значения по умолчанию, тексты ошибок и байты в сети те же, что у aiogram; порт сверяется с оригиналом на случайных данных.
-Бот собирается в один исполняемый файл примерно на 8 МБ.
+Порт повторяет имена, значения по умолчанию и поведение aiogram и сверяется с оригиналом на случайных данных; известные отличия
+перечислены в [PARITY.md](PARITY.md). Бот собирается в один исполняемый файл примерно на 8 МБ.
 
 > [!WARNING]
 > Это эксперимент. Blood — pre-alpha, авторы обещают ломать совместимость до версии 1.0. В проде порт ещё не работал.
@@ -58,7 +58,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 ```sh
 git clone https://github.com/AI-Armless/aiogram-blood
 cd aiogram-blood
-BOT_TOKEN=<ваш токен> blood run bots.echo.main
+BOT_TOKEN="123456:ваш-токен" blood run bots.echo.main
 ```
 
 ## Свой проект
@@ -128,7 +128,7 @@ pub fn main() -> u8 needs { std.sys.Env } {
 
 ```sh
 blood pkg lock
-BOT_TOKEN=<ваш токен> blood run mybot.main
+BOT_TOKEN="123456:ваш-токен" blood run mybot.main
 blood build mybot.main -o mybot
 ```
 
