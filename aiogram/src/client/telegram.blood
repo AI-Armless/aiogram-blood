@@ -10,25 +10,34 @@ pub enum FilesPathWrapper {
     Simple { server_path: str, local_path: str },
 }
 
-/// `path` lies outside the directory the wrapper maps.
-@derive(Eq, Show)
-pub struct NotRelative { pub path: str, pub base: str }
-
-priv fn rebase(from: str, to: str, path: str) -> str fails { NotRelative } {
-    let root = trim_slashes(from)
-    if path == root { return to.clone() }
-    if !path.starts_with("$root/") { fail NotRelative { path: path.clone(), base: from.clone() } }
-    std.path.join(to, path[root.len() + 1..path.len()].clone())
+/// `path` below `from`, moved below `to`, as `pathlib` does it: doubled slashes and `.` don't count.
+priv fn rebase(from: str, to: str, path: str) -> str fails { aiogram.Error } {
+    let (root, base) = path_parts(from)
+    let (path_root, parts) = path_parts(path)
+    let inside = root == path_root && parts.len() >= base.len()
+    if inside { for i in 0..base.len() { if parts[i] != base[i] { inside = false } } }
+    if !inside {
+        fail aiogram.raised("ValueError", "${aiogram.utils.pyrepr.text(path_text(path_root, parts))} is not in the subpath of ${aiogram.utils.pyrepr.text(path_text(root, base))}")
+    }
+    let (new_root, all) = path_parts(to)
+    for i in base.len()..parts.len() { all.push(parts[i].clone()) }
+    path_text(new_root, all)
 }
-priv fn trim_slashes(s: str) -> str {
-    let n = s.len()
-    while n > 1 && s.byte(n - 1) == '/' { n -= 1 }
-    s[0..n].clone()
+/// The root (`/`, or `//`, which POSIX keeps apart, or none) and the names of a path.
+priv fn path_parts(path: str) -> (str, Vec<str>) {
+    let slashes: u64 = 0
+    while slashes < path.len() && path.byte(slashes) == '/' { slashes += 1 }
+    let names: Vec<str> = []
+    for name in path.split("/") { if name != "" && name != "." { names.push(name.clone()) } }
+    (if slashes == 2 { "//" } else if slashes > 0 { "/" } else { "" }, move names)
 }
-pub fn FilesPathWrapper.to_local(w: FilesPathWrapper, path: str) -> str fails { NotRelative } {
+priv fn path_text(root: str, names: Vec<str>) -> str { if root.is_empty() && names.len() == 0 { "." } else { "$root${std.text.join(names, "/")}" } }
+/// The path on this machine; fails with a `ValueError` when `path` lies outside of `server_path`.
+pub fn FilesPathWrapper.to_local(w: FilesPathWrapper, path: str) -> str fails { aiogram.Error } {
     match w { .Bare => path.clone(), .Simple { server_path, local_path } => rebase(server_path, local_path, path)? }
 }
-pub fn FilesPathWrapper.to_server(w: FilesPathWrapper, path: str) -> str fails { NotRelative } {
+/// The path on the server; fails with a `ValueError` when `path` lies outside of `local_path`.
+pub fn FilesPathWrapper.to_server(w: FilesPathWrapper, path: str) -> str fails { aiogram.Error } {
     match w { .Bare => path.clone(), .Simple { server_path, local_path } => rebase(local_path, server_path, path)? }
 }
 
@@ -50,7 +59,9 @@ pub fn TelegramAPIServer.test_environment() -> TelegramAPIServer {
 }
 /// URL patterns below `base`, such as `http://localhost:8081`.
 pub fn TelegramAPIServer.from_base(base: str, is_local: bool = false, move wrap_local_file: FilesPathWrapper = .Bare) -> TelegramAPIServer {
-    let root = if base.ends_with("/") { trim_slashes(base) } else { base.clone() }
+    let n = base.len()
+    while n > 0 && base.byte(n - 1) == '/' { n -= 1 }
+    let root = base[0..n].clone()
     TelegramAPIServer {
         base: "$root/bot{token}/{method}",
         file: "$root/file/bot{token}/{path}",

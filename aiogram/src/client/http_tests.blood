@@ -23,3 +23,75 @@ test "proxy requests" {
     assert aiogram.client.socks5_request("1.2.3.4", 80)? == [5, 1, 0, 1, 1, 2, 3, 4, 0, 80]
     assert aiogram.client.socks4_request(aiogram.client.ProxyServer { kind: .Socks4, host: "h", port: 1 }, "ab", 443)? == [4, 1, 1, 187, 0, 0, 0, 1, 0, 97, 98, 0]
 }
+
+test "redacting a text with letters of several bytes" {
+    // Found by the audit: a digit less than four bytes after such a letter ended the program.
+    for text in ["файл 1.bin", "файл1", "é12:x", "日本3", "😀4"] { assert aiogram.client.redact(text) == text }
+    assert aiogram.client.redact("файл /bot5:short/é1") == "файл /bot5:***/é1"
+}
+
+test "urls are written as yarl writes them for aiohttp" {
+    let cases: Vec<(str, str)> = [
+        ("http://h/файл 1.bin", "http://h/%D1%84%D0%B0%D0%B9%D0%BB%201.bin"), ("http://h/a%20b", "http://h/a%20b"), ("http://h/a%zz%4", "http://h/a%25zz%254"),
+        ("http://h/a b?q=a b&c=д#frag", "http://h/a%20b?q=a+b&c=%D0%B4"), ("http://h/\"q\"", "http://h/%22q%22"), ("http://h:81/a+b?x=a+b", "http://h:81/a+b?x=a+b"),
+        ("http://h/a[1]{2}|3^4`5\\6<7>", "http://h/a%5B1%5D%7B2%7D%7C3%5E4%605%5C6%3C7%3E"), ("http://h/x?a=%26%3D&b='()*!;,:@$$", "http://h/x?a=%26%3D&b='()*!;,:@$$"),
+        ("http://h/x?a={\"b\":1}", "http://h/x?a=%7B%22b%22:1%7D"), ("http://h/a\n\tb", "http://h/ab"), ("http://h/a\u{1}b", "http://h/a%01b"), ("http://h", "http://h"),
+        ("http://пример.рф:8/x", "http://xn--e1afmkfd.xn--p1ai:8/x"), ("no url", "no url"),
+    ]
+    for c in cases {
+        let (from, to) = c
+        assert aiogram.client.requoted(from) == to
+    }
+}
+
+priv fn wrap(server: str, local: str) -> aiogram.client.FilesPathWrapper { .Simple { server_path: server.clone(), local_path: local.clone() } }
+test "files of a local server" {
+    assert wrap("/srv/bot", "/mnt").to_local("/srv/bot/a/b.bin")? == "/mnt/a/b.bin"
+    assert wrap("/srv/bot/", "/mnt/").to_local("/srv//bot/./a/b.bin")? == "/mnt/a/b.bin"
+    assert wrap("/", "/mnt").to_local("/a.bin")? == "/mnt/a.bin"
+    assert wrap("/srv/bot", "/").to_local("/srv/bot/a.bin")? == "/a.bin"
+    assert wrap("/srv/bot", "/mnt").to_local("/srv/bot")? == "/mnt"
+    assert wrap("/srv/bot", "mnt").to_server("mnt/a.bin")? == "/srv/bot/a.bin"
+    let outside = try wrap("/srv/bot", "/mnt").to_local("/srv/bot2/a.bin")
+    assert outside is .Err(e) && e.class_name() == "ValueError" && e.to_text() == "'/srv/bot2/a.bin' is not in the subpath of '/srv/bot'"
+    assert (try wrap("/srv", "/mnt").to_local("srv/a")) is .Err(_)
+    assert aiogram.client.TelegramAPIServer.from_base("http://h//").base == "http://h/bot{token}/{method}"
+}
+
+priv fn to(place: str) -> http.ClientHeaders fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    h.set("Location", place)?
+    move h
+}
+/// `/first` leads to `/second`, and `/loop` to itself.
+priv fn redirecting() -> http.ClientStubConfig fails { http.InvalidHeader } {
+    http.ClientStubConfig { chunk_size: 4, routes: [
+        http.StubRoute.ok(.Get, .Exact { path: "/first" }, 302, to("/second")?, []),
+        http.StubRoute.text(.Get, .Exact { path: "/second" }, 200, "contents"),
+        http.StubRoute.ok(.Get, .Exact { path: "/loop" }, 302, to("/loop")?, []),
+    ] }
+}
+test "a download follows redirects" {
+    provide { http.Client.Stub(redirecting()?), std.sys.Host, aiogram.client.Session.Http } {
+        let got = std.bytes.Bytes.new()
+        aiogram.client.Session.stream("http://h/first", [], std.time.seconds(5), 1024, { chunk => got.push_bytes(chunk); true })?
+        assert got.to_str()? == "contents"
+        let endless = try aiogram.client.Session.stream("http://h/loop", [], std.time.seconds(5), 1024, { _ => true })
+        assert endless is .Err(e) && e.class_name() == "ClientError"
+    }
+}
+
+priv fn bare(name: str) -> aiogram.types.Attachment {
+    aiogram.types.Attachment { name: "file0", file: .Buffered(aiogram.types.BufferedInputFile { data: [1], filename: name.clone() }) }
+}
+test "a part without a file name is named like the part" {
+    assert bare("").filename() == "file0" && bare("a.txt").filename() == "a.txt"
+    assert aiogram.types.Attachment { name: "file1", file: .Url(aiogram.types.URLInputFile { url: "http://h/x.jpg" }) }.filename() == "file1"
+}
+
+test "a buffered file is read from disk" {
+    provide { std.sys.Host } {
+        let missing = try aiogram.types.BufferedInputFile.from_file("/nowhere/x")
+        assert missing is .Err(e) && e.class_name() == "FileNotFoundError" && e.to_text() == "[Errno 2] No such file or directory: '/nowhere/x'"
+    }
+}

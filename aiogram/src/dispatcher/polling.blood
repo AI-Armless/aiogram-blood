@@ -258,8 +258,9 @@ priv fn Dispatcher.listen(dp: Dispatcher, bots: [Bot], index: u64, options: Poll
 priv fn get_updates(bot: Bot, offset: Option<i64>, polling_timeout: i64, allowed: Option<Vec<str>>) -> Vec<Polled> needs { client.Session, std.sys.Clock } fails { Error } {
     let method = methods.GetUpdates { offset, timeout: .Some(polling_timeout), allowed_updates: allowed.clone() }
     // Longer than the long poll itself, or every quiet one would look like a lost connection.
-    let wait = std.time.seconds(bot.timeout.ns / 1_000_000_000 + polling_timeout)
-    bot.call<methods.GetUpdates, Vec<Polled>>(move method, .Some(wait))?
+    // A bot whose requests may take for ever has no limit here either.
+    let wait: Option<std.time.Duration> = if bot.timeout.ns == 0 { .None } else { .Some(std.time.seconds(bot.timeout.ns / 1_000_000_000 + polling_timeout)) }
+    bot.call<methods.GetUpdates, Vec<Polled>>(move method, wait)?
 }
 
 /// Whether the scope of this task is cancelled. `std.tasks.scope_cancelled` is always `false` on the
