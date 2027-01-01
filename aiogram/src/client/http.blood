@@ -71,9 +71,10 @@ priv fn upload_error(request: Request, url: str, e: aiogram.Error) -> aiogram.Er
 }
 
 priv fn http_send(bot: aiogram.Bot, request: Request, timeout: std.time.Duration) -> RawResponse needs { http.Client, std.sys.Fs } fails { aiogram.Error } {
-    let url = bot.server.api_url(bot.token(), request.method)
+    let (url, login) = without_login(requoted(bot.server.api_url(bot.token(), request.method)))
     let base = http.ClientRequest.post(url).with_timeout(timeouts(timeout)).with_max_response_bytes(MAX_RESPONSE_BYTES)
     let base = with_header(move base, request.method, "User-Agent", USER_AGENT)?
+    if login is .Some(l) { base = with_header(move base, request.method, "Authorization", l)? }
     if request.files.is_empty() {
         let req = with_header(move base, request.method, "Content-Type", "application/x-www-form-urlencoded")?
         req.body = .Bytes(std.bytes.of_str(urlencoded(request)))
@@ -174,13 +175,33 @@ pub fn requoted(url: str) -> str {
     }
     move out
 }
+/// The URL without `user:password@`, and the `Authorization` they make.
+pub fn without_login(url: str) -> (str, Option<str>) {
+    let .Ok(scheme) = (try url.find("://")) else { return (url.clone(), .None) }
+    let from = scheme + 3
+    let end = from
+    while end < url.len() && !(url.byte(end) is '/' | '?' | '#') { end += 1 }
+    let at = end
+    while at > from && url.byte(at - 1) != '@' { at -= 1 }
+    if at == from { return (url.clone(), .None) }
+    let raw = url[from..at - 1].clone()
+    let colon = raw.find(":") ?? raw.len()
+    let user = ""
+    let password = ""
+    std.enc.push_percent_decode(mut user, raw[..colon].clone()) catch { _ => return (url.clone(), .None) }
+    if colon < raw.len() { std.enc.push_percent_decode(mut password, raw[colon + 1..].clone()) catch { _ => return (url.clone(), .None) } }
+    ("${url[..from]}${url[at..]}", .Some("Basic ${std.enc.base64_str("$user:$password", .Standard)}"))
+}
+/// `host:port`, maybe after `user:password@`, with the name of the host in Punycode.
 priv fn ascii_host(authority: str) -> str {
-    for i in 0..authority.len() {
-        if authority.byte(i) < 128 { continue }
-        let end = authority.find(":") ?? authority.len()
-        let name = authority[..end].clone()
+    let from = authority.len()
+    while from > 0 && authority.byte(from - 1) != '@' { from -= 1 }
+    let end = authority.find_from(":", from) ?? authority.len()
+    let name = authority[from..end].clone()
+    for i in 0..name.len() {
+        if name.byte(i) < 128 { continue }
         let host = std.url.domain_to_ascii(name) catch { _ => return authority.clone() }
-        return "$host${authority[end..]}"
+        return "${authority[..from]}$host${authority[end..]}"
     }
     authority.clone()
 }
@@ -191,8 +212,10 @@ priv fn stays(c: u8) -> bool {
 
 /// Downloads `url`, failing on any status but 2xx (`raise_for_status=True`).
 priv fn http_stream(url: str, headers: [(str, str)], timeout: std.time.Duration, chunk_size: u64, on_chunk: ([u8]) -> bool) needs { http.Client } fails { aiogram.Error } {
-    let req = http.ClientRequest.get(requoted(url)).with_timeout(timeouts(timeout)).with_max_response_bytes(std.u64.MAX)
+    let (place, login) = without_login(requoted(url))
+    let req = http.ClientRequest.get(place).with_timeout(timeouts(timeout)).with_max_response_bytes(std.u64.MAX)
     let req = with_header(move req, "GET", "User-Agent", USER_AGENT)?
+    if login is .Some(l) { req = with_header(move req, "GET", "Authorization", l)? }
     for h in headers { req = with_header(move req, "GET", h.0, h.1)? }
     let opened = open(req) catch { e => fail stream_error(e) }
     let status = opened.status

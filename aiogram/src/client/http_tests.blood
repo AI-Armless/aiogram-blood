@@ -36,11 +36,22 @@ test "urls are written as yarl writes them for aiohttp" {
         ("http://h/a b?q=a b&c=д#frag", "http://h/a%20b?q=a+b&c=%D0%B4"), ("http://h/\"q\"", "http://h/%22q%22"), ("http://h:81/a+b?x=a+b", "http://h:81/a+b?x=a+b"),
         ("http://h/a[1]{2}|3^4`5\\6<7>", "http://h/a%5B1%5D%7B2%7D%7C3%5E4%605%5C6%3C7%3E"), ("http://h/x?a=%26%3D&b='()*!;,:@$$", "http://h/x?a=%26%3D&b='()*!;,:@$$"),
         ("http://h/x?a={\"b\":1}", "http://h/x?a=%7B%22b%22:1%7D"), ("http://h/a\n\tb", "http://h/ab"), ("http://h/a\u{1}b", "http://h/a%01b"), ("http://h", "http://h"),
-        ("http://пример.рф:8/x", "http://xn--e1afmkfd.xn--p1ai:8/x"), ("no url", "no url"),
+        ("http://пример.рф:8/x", "http://xn--e1afmkfd.xn--p1ai:8/x"), ("http://u:p@пример.рф:8/x", "http://u:p@xn--e1afmkfd.xn--p1ai:8/x"), ("http://[::1]:8/x", "http://[::1]:8/x"), ("no url", "no url"),
     ]
     for c in cases {
         let (from, to) = c
         assert aiogram.client.requoted(from) == to
+    }
+}
+
+test "a login in a url becomes a header" {
+    let cases: Vec<(str, str, Option<str>)> = [
+        ("http://u:p%40@h:8/x?a=b@c", "http://h:8/x?a=b@c", .Some("Basic dTpwQA==")), ("http://u@h", "http://h", .Some("Basic dTo=")), ("http://h/a@b", "http://h/a@b", .None), ("nothing", "nothing", .None),
+    ]
+    for c in cases {
+        let (from, place, login) = c
+        let (got, header) = aiogram.client.without_login(from)
+        assert got == place && header == login
     }
 }
 

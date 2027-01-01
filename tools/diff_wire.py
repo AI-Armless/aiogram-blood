@@ -33,7 +33,8 @@ async def api(req):
     if dict(form).get("chat_id") == "403": return web.json_response({"ok": False, "error_code": 403, "description": "Forbidden: bot was blocked by the user"}, status=403)
     return web.json_response({"ok": True, "result": [MSG] if m == "sendMediaGroup" else MSG})
 async def file(req):
-    LOG.append([req.method, req.path, "", []])
+    LOG.append([req.method, req.raw_path, "", []])
+    if req.path.endswith("moved"): return web.Response(status=302, headers={"Location": "/a%20b.jpg?x=1"})
     return web.Response(status=404) if req.path.endswith("missing") else web.Response(body=JPG)
 
 async def python(base, path):
@@ -44,6 +45,8 @@ async def python(base, path):
         await bot.send_media_group(7, [InputMediaPhoto(media=BufferedInputFile(bytes([0, 255, 13, 10, 45, 45, 7]), 'a "b".bin'), caption="one"),
             InputMediaPhoto(media=URLInputFile(f"{base}/some.jpg", filename="u.jpg")), InputMediaPhoto(media="file_id")])
         await bot(SendMessage(chat_id=8, text="new", new_field={"a": [1, 2]}, other="x"))
+        await bot.send_document(9, BufferedInputFile(b"nameless", ""))
+        for place in ("moved", "картинка 1.jpg?q=ж&b=a b", 'a%20b%zz"[1]"', "two//slashes#part"): await bot.send_document(9, URLInputFile(f"{base}/{place}"))
         out.append(f"downloaded {len((await bot.download('FILEID')).read())}")
         tell = lambda e: out.append(f"{type(e).__name__}: {e}")
         for call in (lambda: bot.send_message(403, "no"), lambda: bot.download_file("missing"), lambda: bot.get_me(request_timeout=0.3),
