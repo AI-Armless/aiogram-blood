@@ -27,6 +27,11 @@ pub struct RegexFlags {
     pub ascii: bool = false,
 }
 
+/// Whether the engine ignores case. With `ascii` Python folds the Latin letters only, and the translation
+/// writes out both cases of them instead.
+priv fn RegexFlags.folds_all(f: RegexFlags) -> bool { f.ignore_case && !f.ascii }
+priv fn RegexFlags.folds_ascii(f: RegexFlags) -> bool { f.ignore_case && f.ascii }
+
 /// A pattern Python's `re.compile` would refuse, or that this port can't run.
 @derive(Eq)
 pub struct PatternError {
@@ -53,10 +58,10 @@ priv struct Groups { names: Vec<str>, closed: Vec<u64> }
 /// Checks `source` and translates it.
 pub fn Pattern.compile(source: str, flags: RegexFlags = RegexFlags {}) -> Pattern fails { PatternError } {
     let t = Translator { src: chars_of(source) }
-    let used = global_flags(mut t, flags)?
+    let used = global_flags(mut t, flags)
     let body = alternatives(mut t, used, 0)?
     if t.at < t.src.len() { fail PatternError { message: "unbalanced parenthesis", at: t.at } }
-    if used.ignore_case { body = "(?i)$body" }
+    if used.folds_all() { body = "(?i)$body" }
     let Translator { names, closed, .. } = move t
     let p = Pattern { source: source.clone(), flags: used, body: move body, info: Groups { names: move names, closed: move closed } }
     let _ = p.engine(p.body)?
@@ -206,7 +211,7 @@ priv fn eat(mut t: Translator, c: u32) -> bool {
 }
 
 /// `(?ims)` at the very start, where Python allows flags for the whole pattern.
-priv fn global_flags(mut t: Translator, flags: RegexFlags) -> RegexFlags fails { PatternError } {
+priv fn global_flags(mut t: Translator, flags: RegexFlags) -> RegexFlags {
     let out = flags
     loop {
         if out.verbose { skip_verbose(mut t) }
@@ -286,7 +291,7 @@ priv fn sequence(mut t: Translator, flags: RegexFlags, depth: u64) -> str fails 
             '[' => { out.push(class(mut t, flags)?); last = .Item },
             '(' => if group(mut t, flags, depth)? is .Some(text) { out.push(text); last = .Item },
             '\\' => { let (text, kind) = escape(mut t, flags)?; out.push(text); last = kind },
-            _ => { push_literal(mut out, c); last = .Item },
+            _ => { out.push(literal(c, flags)); last = .Item },
         }
     }
 }
@@ -353,7 +358,7 @@ priv fn group(mut t: Translator, flags: RegexFlags, depth: u64) -> Option<str> f
                 let name = group_name(mut t, ')')?
                 let .Some(i) = t.names.find_index({ n => n == name }) else { fail bad("unknown group name '$name'", start + 4) }
                 if t.closed[i] == 0 { fail bad("cannot refer to an open group", start) }
-                .Some("(?:\\${i + 1})")
+                .Some(if flags.folds_ascii() { "(?i:\\${i + 1})" } else { "(?:\\${i + 1})" })
             } else {
                 fail bad("unknown extension ?P${std.text.from_scalar(peek_char(t))}", start + 1)
             }
@@ -412,7 +417,7 @@ priv fn scoped_flags(mut t: Translator, flags: RegexFlags, depth: u64, start: u6
         dot_all: on.dot_all && !off.dot_all, verbose: on.verbose && !off.verbose, ascii: on.ascii,
     }
     let body = inside(mut t, inner, depth, start)?
-    .Some(if inner.ignore_case == flags.ignore_case { "(?:$body)" } else if inner.ignore_case { "(?i:$body)" } else { "(?-i:$body)" })
+    .Some(if inner.folds_all() == flags.folds_all() { "(?:$body)" } else if inner.folds_all() { "(?i:$body)" } else { "(?-i:$body)" })
 }
 
 priv fn push_literal(mut out: str, c: u32) {
@@ -453,19 +458,41 @@ priv fn escape(mut t: Translator, flags: RegexFlags) -> (str, Last) fails { Patt
             let code = (c - '0') * 64 + (d - '0') * 8 + (e - '0')
             if code > 255 { fail bad("octal escape value outside of range 0-0o377", start) }
             t.at += 3
-            return (literal(code), .Item)
+            return (literal(code, flags), .Item)
         }
         let n: u64 = (c - '0').to_u64()
         t.at += 1
         if d >= '0' && d <= '9' { n = n * 10 + (d - '0').to_u64(); t.at += 1 }
         if n > t.names.len() { fail bad("invalid group reference $n", start + 1) }
         if t.closed[n - 1] == 0 { fail bad("cannot refer to an open group", start) }
-        return ("(?:\\$n)", .Item)
+        return (if flags.folds_ascii() { "(?i:\\$n)" } else { "(?:\\$n)" }, .Item)
     }
-    (literal(escaped_char(mut t, start, false)?), .Item)
+    (literal(escaped_char(mut t, start, false)?, flags), .Item)
 }
 priv fn space_class(flags: RegexFlags) -> str { if flags.ascii { SPACE_ASCII } else { SPACE_CLASS } }
-priv fn literal(c: u32) -> str { let out = ""; push_literal(mut out, c); move out }
+priv fn literal(c: u32, flags: RegexFlags) -> str {
+    let out = ""
+    let letter = (c | 32) >= 'a' && (c | 32) <= 'z'
+    if flags.folds_ascii() && letter { push_literal(mut out, c); push_literal(mut out, c ^ 32); return "[$out]" }
+    if flags.folds_all() && is_any_i(c) { return "[$ANY_I]" }
+    push_literal(mut out, c)
+    move out
+}
+/// Ignoring case, Python takes `i`, `I`, `İ` and `ı` for the same letter; the engine doesn't.
+priv const ANY_I: str = "iI\\x{130}\\x{131}"
+priv fn is_any_i(c: u32) -> bool { c == 'i' || c == 'I' || c == 0x130 || c == 0x131 }
+/// A range inside a class, with the other case of its Latin letters when case is ignored.
+priv fn push_range(mut out: str, a: u32, b: u32, flags: RegexFlags) {
+    push_literal(mut out, a)
+    if a != b { out.push("-"); push_literal(mut out, b) }
+    if flags.folds_all() && ((a <= 'i' && b >= 'i') || (a <= 'I' && b >= 'I') || (a <= 0x131 && b >= 0x130)) { out.push(ANY_I) }
+    if !flags.folds_ascii() { return }
+    for base in [65u32, 97] {
+        let lo = std.num.max<u32>(a, base)
+        let hi = std.num.min<u32>(b, base + 25)
+        if lo <= hi { push_literal(mut out, lo ^ 32); out.push("-"); push_literal(mut out, hi ^ 32) }
+    }
+}
 priv fn is_octal(c: u32) -> bool { c >= '0' && c <= '7' }
 
 /// The character an escape stands for.
@@ -523,7 +550,7 @@ priv fn class(mut t: Translator, flags: RegexFlags) -> str fails { PatternError 
             t.at += 1
             if !more(t) { fail bad("unterminated character set", start) }
             if peek_char(t) == ']' {
-                add_item(mut items, mut complements, move lo)
+                add_item(mut items, mut complements, move lo, flags)
                 push_literal(mut items, '-')
                 t.at += 1
                 break
@@ -532,14 +559,12 @@ priv fn class(mut t: Translator, flags: RegexFlags) -> str fails { PatternError 
             match (lo, hi) {
                 (.Char(a), .Char(b)) => {
                     if b < a { fail bad("bad character range", from) }
-                    push_literal(mut items, a)
-                    items.push("-")
-                    push_literal(mut items, b)
+                    push_range(mut items, a, b, flags)
                 },
                 _ => fail bad("bad character range", from),
             }
         } else {
-            add_item(mut items, mut complements, move lo)
+            add_item(mut items, mut complements, move lo, flags)
         }
     }
     if complements.is_empty() { return if negated { "[^$items]" } else { "[$items]" } }
@@ -550,9 +575,9 @@ priv fn class(mut t: Translator, flags: RegexFlags) -> str fails { PatternError 
     if negated { "(?:(?!$joined)[\\s\\S])" } else { "(?:$joined)" }
 }
 priv enum ClassItem { Char(u32), Set(str), Complement(str) }
-priv fn add_item(mut items: str, mut complements: Vec<str>, move item: ClassItem) {
+priv fn add_item(mut items: str, mut complements: Vec<str>, move item: ClassItem, flags: RegexFlags) {
     match move item {
-        .Char(c) => push_literal(mut items, c),
+        .Char(c) => push_range(mut items, c, c, flags),
         .Set(s) => items.push(s),
         .Complement(s) => complements.push(move s),
     }

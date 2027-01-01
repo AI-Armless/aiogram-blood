@@ -2,9 +2,12 @@
 namespace aiogram.utils.payload
 
 /// `encode_payload("foo")` is `Zm9v`.
-pub fn encode_payload(payload: str) -> str { encode_bytes(payload) }
+pub fn encode_payload(payload: str) -> str { std.enc.base64_str(payload, .UrlNoPad) }
 /// Passes the bytes through `encoder`, for example to encrypt them, before the Base64.
-pub fn encode_payload_with(payload: str, encoder: [u8] -> Vec<u8>) -> str { encode_bytes(encoder(payload)) }
+pub fn encode_payload_with(payload: str, encoder: [u8] -> Vec<u8>) -> str {
+    let bytes = encoder(payload)
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
 
 /// The text behind [[encode_payload]]. Fails with the class of Python's exception: `binascii.Error` or
 /// `UnicodeDecodeError`. Characters that aren't Base64 are skipped, as Python does.
@@ -18,23 +21,6 @@ priv fn to_text(bytes: [u8]) -> str fails { aiogram.Error } {
     std.text.from_utf8_slice(bytes) catch { std.Malformed { at } => fail .Raised { class: "UnicodeDecodeError", message: "'utf-8' codec can't decode the byte in position $at" } }
 }
 
-priv const ALPHABET: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-priv fn encode_bytes(bytes: [u8]) -> str {
-    let out = ""
-    let hold: u32 = 0
-    let bits: u32 = 0
-    for b in bytes {
-        hold = (hold << 8) | b.to_u32()
-        bits += 8
-        while bits >= 6 {
-            bits -= 6
-            out.push_byte(ALPHABET[((hold >> bits) & 63).to_u64()])
-        }
-        hold = hold & ((1u32 << bits) - 1)
-    }
-    if bits > 0 { out.push_byte(ALPHABET[((hold << (6 - bits)) & 63).to_u64()]) }
-    move out
-}
 /// `binascii.a2b_base64` of the payload with the padding aiogram adds.
 priv fn decode_bytes(payload: str) -> Vec<u8> fails { aiogram.Error } {
     let out: Vec<u8> = []

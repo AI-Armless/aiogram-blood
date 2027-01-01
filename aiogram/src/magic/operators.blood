@@ -30,37 +30,31 @@ pub fn binary(a: Py, op: BinaryOp, b: Py) -> Py fails { Raised } {
         if x is .I(i) && y is .I(j) { return int_binary(i, op, j)? }
         if !(op is .LShift | .RShift | .BitAnd | .BitOr | .BitXor) { return float_binary(as_float(x), op, as_float(y))? }
     }
+    // Views of a dictionary combine with anything iterable.
+    if (is_view(a) || is_view(b)) && op is .Sub | .BitAnd | .BitOr | .BitXor {
+        if items_of(a) is .Some(x) && items_of(b) is .Some(y) {
+            let out = combined(x, op, y)
+            // Python makes sets of both sides, except for `&`, where only the result has to be one.
+            for i in if op == .BitAnd { out } else { x } { if !is_hashable(i) { fail type_error("unhashable type: '${i.type_name()}'") } }
+            if op is .BitOr | .BitXor { for i in y { if !is_hashable(i) { fail type_error("unhashable type: '${i.type_name()}'") } } }
+            return .Seq { kind: .Set, items: move out }
+        }
+    }
     match (a, b) {
         (.Str(x), .Str(y)) if op == .Add => return .Str("$x$y"),
         (.Str(_), _) if op == .Mod => fail not_ported("formatting with %"),
-        (.Str(x), .Int(_) | .Bool(_)) if op == .Mul => return .Str(x.repeat(times(b))),
-        (.Int(_) | .Bool(_), .Str(y)) if op == .Mul => return .Str(y.repeat(times(a))),
+        (.Str(x), .Int(_) | .Bool(_)) if op == .Mul => return .Str(x.repeat(times(b, x.len())?)),
+        (.Int(_) | .Bool(_), .Str(y)) if op == .Mul => return .Str(y.repeat(times(a, y.len())?)),
         (.Seq { kind: k1, items: x }, .Seq { kind: k2, items: y }) => {
             if op == .Add && k1 == k2 && (k1 == .List || k1 == .Tuple) {
                 let out = x.clone()
                 for i in y { out.push(i.clone()) }
                 return .Seq { kind: k1, items: move out }
             }
-            if k1.is_setlike() && k2.is_setlike() {
-                let out: Vec<Py> = []
-                match op {
-                    .BitAnd => { for i in x { if contains(y, i) { out.push(i.clone()) } } },
-                    .Sub => { for i in x { if !contains(y, i) { out.push(i.clone()) } } },
-                    .BitOr => {
-                        out = x.clone()
-                        for i in y { if !contains(x, i) { out.push(i.clone()) } }
-                    },
-                    .BitXor => {
-                        for i in x { if !contains(y, i) { out.push(i.clone()) } }
-                        for i in y { if !contains(x, i) { out.push(i.clone()) } }
-                    },
-                    _ => fail unsupported(a, op, b),
-                }
-                return .Seq { kind: .Set, items: move out }
-            }
+            if k1 == .Set && k2 == .Set && op is .Sub | .BitAnd | .BitOr | .BitXor { return .Seq { kind: .Set, items: combined(x, op, y) } }
         },
-        (.Seq { kind, items }, .Int(_) | .Bool(_)) if op == .Mul && (kind == .List || kind == .Tuple) => return repeated(kind, items, times(b)),
-        (.Int(_) | .Bool(_), .Seq { kind, items }) if op == .Mul && (kind == .List || kind == .Tuple) => return repeated(kind, items, times(a)),
+        (.Seq { kind, items }, .Int(_) | .Bool(_)) if op == .Mul && (kind == .List || kind == .Tuple) => return repeated(kind, items, times(b, items.len())?),
+        (.Int(_) | .Bool(_), .Seq { kind, items }) if op == .Mul && (kind == .List || kind == .Tuple) => return repeated(kind, items, times(a, items.len())?),
         (.Dict { keys: k1, values: v1, .. }, .Dict { keys: k2, values: v2, .. }) if op == .BitOr => {
             let keys = k1.clone()
             let values = v1.clone()
@@ -86,11 +80,30 @@ pub fn binary(a: Py, op: BinaryOp, b: Py) -> Py fails { Raised } {
     }
     fail unsupported(a, op, b)
 }
+priv fn is_view(p: Py) -> bool { p is .Seq { kind: .Keys | .Items, .. } }
+/// The members of `x` and `y` that a set operator keeps, each once.
+priv fn combined(x: [Py], op: BinaryOp, y: [Py]) -> Vec<Py> {
+    let out: Vec<Py> = []
+    for i in x {
+        let keep = match op { .BitAnd => contains(y, i), .BitOr => true, _ => !contains(y, i) }
+        if keep && !contains(out, i) { out.push(i.clone()) }
+    }
+    if op is .BitOr | .BitXor { for i in y { if !contains(x, i) && !contains(out, i) { out.push(i.clone()) } } }
+    move out
+}
 priv fn unsupported(a: Py, op: BinaryOp, b: Py) -> Raised {
     if op == .Add && a is .Str(_) { return type_error("can only concatenate str (not \"${b.type_name()}\") to str") }
     type_error("unsupported operand type(s) for ${op.sign()}: '${a.type_name()}' and '${b.type_name()}'")
 }
-priv fn times(n: Py) -> u64 { match n { .Int(i) => if i < 0 { 0 } else { i.to_u64() }, .Bool(b) => if b { 1 } else { 0 }, _ => 0 } }
+/// How often to repeat something of `size`. A number from an update must not exhaust the memory of the
+/// bot, so the result is limited.
+priv fn times(n: Py, size: u64) -> u64 fails { Raised } {
+    let count: u64 = match n { .Int(i) => if i < 0 { 0 } else { i.to_u64() }, .Bool(b) => if b { 1 } else { 0 }, _ => 0 }
+    if size > 0 && count > MAX_TEXT / size { fail raise("MemoryError", "the result is too large") }
+    if size == 0 { 0 } else { count }
+}
+/// Longest text or list a filter may build by repeating or padding.
+priv const MAX_TEXT: u64 = 100_000_000
 priv fn repeated(kind: SeqKind, items: [Py], n: u64) -> Py {
     let out: Vec<Py> = []
     for _ in 0..n { for i in items { out.push(i.clone()) } }

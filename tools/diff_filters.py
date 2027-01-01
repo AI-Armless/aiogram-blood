@@ -147,7 +147,7 @@ def const(like=None):
         if isinstance(like, datetime.datetime): return R.choice([{"dt": us(like - EPOCH) + R.choice([0, 1000000, -5])}, {"td": R.randrange(-10**12, 10**12)}])
         if isinstance(like, datetime.timedelta): return {"td": R.choice([us(like), 5])}
         if isinstance(like, (list, tuple)) and len(like) < 5:
-            try: return json.loads(json.dumps(enc(like))) if "json" not in json.dumps(enc(like)) else {"list": []}
+            try: return json.loads(json.dumps(enc(like))) if not re.search('"(json|default|match|iter|keys|[?])"', json.dumps(enc(like))) else {"list": []}
             except Exception: pass
     c = R.randrange(9)
     if c == 0: return None
@@ -204,7 +204,7 @@ def any_step(v, start, depth):
     if not wild:
         if isinstance(v, T.TelegramObject):
             fs = list(type(v).model_fields) + ["zz_new"] + [p for p in ("full_name", "url", "content_type", "shifted_id", "event_type", "event") if isinstance(getattr(type(v), p, None), property)]
-            present = [f for f in fs if getattr(v, f, None) is not None] if not isinstance(v, T.Update) or v.update_id else fs
+            present = [f for f in fs if f in ("event", "event_type") or getattr(v, f, None) is not None]
             if R.random() < .85: return ["attr", R.choice(present if present and R.random() < .8 else fs)]
         elif isinstance(v, str) and R.random() < .6: return R.choice([str_call(v), str_call(v), ["re", R.choice(PATTERNS), R.choice(["match", "search", "findall", "finditer", "fullmatch"]), R.choice(["", "", "i", "s", "m", "a"])],
                                                                      ["at", R.randrange(-4, 5)], ["slice", bound(3), bound(3), R.choice([None, None, 1, 2, -1, -2, 0])], ["cast", R.choice(["int", "float"])]])
@@ -266,16 +266,16 @@ def magic():
         start, name = attrdict(raw), ""
     else:
         name = R.choice(ROOTS); raw = obj(name, 0, R.choice([.15, .5, 1]))
-        if name == "Update": raw = {"update_id": 1, (e := R.choice(D["events"][:12])): val(next(f["t"] for f in TY["Update"]["fields"] if f["name"] == e), 0, .5)}
+        if name == "Update" and R.random() < .95: raw = {"update_id": 1, (e := R.choice(D["events"][:12])): val(next(f["t"] for f in TY["Update"]["fields"] if f["name"] == e), 0, .5)}
         try: start = getattr(T, name).model_validate(raw)
         except Exception: return
     for _ in range(4):
         ops = expr(start)
         case({"op": "magic", "type": name, "value": raw, "expr": ops}, outcome(lambda: run(ops, start)))
 
-ATOMS = ["a", "b", "ab", ".", r"\w", r"\d", r"\s", r"\W", r"\D", r"\S", "[a-c]", "[^a]", r"[\w-]", r"[^\W\d]", r"[\Wa]", "é", "[а-яё]", "😀", r"\.", r"\u0431", r"\x41", "(a)", "(?:ab)", "(?P<n{}>b)", "(a|ab)", "(?=a)", "(?!b)", "(?<=a)", "(?<!b)", r"\b", r"\B", "^", "$", r"\A", r"\Z", "(?i:B)", "(?>a*)", r"\1", "[]x]", "[a\\-z]", "{", "}", " ", "#", r"\n", "(?#c)", "()", r"\0", r"\101"]
+ATOMS = ["a", "b", "ab", ".", r"\w", r"\d", r"\s", r"\W", r"\D", r"\S", "[a-c]", "[^a]", r"[\w-]", r"[^\W\d]", r"[\Wa]", "é", "[а-яё]", "😀", r"\.", r"\u0431", r"\x41", "(a)", "(?:ab)", "(?P<n{}>b)", "(a|ab)", "(?=a)", "(?!b)", "(?<=a)", "(?<!b)", r"\b", r"\B", "^", "$", r"\A", r"\Z", "(?i:B)", "(?>a*)", r"\1", "[]x]", "[a\\-z]", "{", "}", " ", "#", r"\n", "(?#c)", "()", "i", "İ", "[^ı]", "[h-j]", "(?P=n0)", r"\0", r"\101"]
 QUANT = ["", "", "", "", "*", "+", "?", "*?", "+?", "{2}", "{1,}", "{,2}", "{0,1}?", "*+", "??"]
-ALPH = "aabbcB AXЖйéß1٣_-.\n 😀{}#x"
+ALPH = "aabbcB AXЖйéß1٣_-.\n 😀{}#xiİıI"
 def regex():
     for _ in range(4):
         n = iter(range(9)); pat = "".join(R.choice(ATOMS).replace("{}>", f"{next(n, 0)}>") + R.choice(QUANT) + ("|" if R.random() < .1 else "") for _ in range(R.choice([1, 2, 3, 4, 5])))
@@ -420,9 +420,13 @@ failed = False
 for area in AREAS:
     jobs, want = [], []
     while len(jobs) < N: globals()[area]()
-    got = subprocess.run([exe], input="\n".join(json.dumps(j) for j in jobs) + "\n", capture_output=True, text=True)
-    lines = got.stdout.split("\n")[:-1]
-    if got.returncode or len(lines) != len(jobs): print(area, "host exit", got.returncode, "answers", len(lines), got.stderr[-1500:]); failed = True
+    lines = []
+    for i in range(0, len(jobs), 500):  # in batches, to keep memory low
+        part = jobs[i:i + 500]
+        got = subprocess.run([exe], input="\n".join(json.dumps(j) for j in part) + "\n", capture_output=True, text=True)
+        out = got.stdout.split("\n")[:-1]
+        if got.returncode or len(out) != len(part): raise SystemExit(f"{area}: the host stopped with {got.returncode} after {len(out)} of {len(part)} answers: {got.stderr[-1500:]}")
+        lines += out
     if os.environ.get("BREAK"): lines[len(lines) // 2] = '"broken"'
     bad, errors, unported, truthy = [], 0, {}, 0
     for j, w, g in zip(jobs, want, lines):

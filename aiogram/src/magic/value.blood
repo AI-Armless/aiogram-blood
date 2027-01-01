@@ -263,8 +263,8 @@ priv enum Found {
     Place(Place),
     Value(Py),
     Missing,
-    /// Python has a method or a property of that name on the value, which this port can't give.
-    Method,
+    /// Reading it raises: it is a method or a property that this port can't give, or Python raises too.
+    Fails(Raised),
 }
 
 /// The place of a value in hand; an object's fields are looked up in its JSON.
@@ -277,11 +277,17 @@ priv fn attr_of(p: Place, name: str) -> Found from { p } {
         .Json(v, kind) => {
             if !(v is .Object { .. }) {
                 let whole = load(v, kind)
-                return match plain_attr(whole, name) { .Some(x) => .Value(move x), .None => if is_builtin_method(whole, name) { .Method } else { .Missing } }
+                let found = plain_attr(whole, name)
+                if move found is .Some(x) { return .Value(move x) }
+                let error = unported(whole, name)
+                return match move error { .Some(e) => .Fails(move e), .None => .Missing }
             }
             let k = member_kind(kind, v)
             if k == DYNAMIC { return match v.get_view(name) { .Some(x) => .Place(.Json(x, DYNAMIC)), .None => .Missing } }
-            if k < FIRST_TYPE { return if is_builtin_method(load(v, kind), name) { .Method } else { .Missing } }
+            if k < FIRST_TYPE {
+                let error = unported(load(v, kind), name)
+                return match move error { .Some(e) => .Fails(move e), .None => .Missing }
+            }
             object_attr(v, k, name)
         },
         .Own(v) => match place_of(v) { .Json(x, k) => object_attr(x, k, name), .Own(w) => own_attr(w, name) },
@@ -291,10 +297,10 @@ priv fn own_attr(v: Py, name: str) -> Found from { v } {
     match v {
         .Dict { keys, values, attrs } => {
             let at: Option<u64> = if attrs { keys.find_index({ k => k is .Str(s) && s == name }) } else { .None }
-            match at { .Some(i) => .Place(.Own(values[i])), .None => if is_builtin_method(v, name) { .Method } else { .Missing } }
+            match at { .Some(i) => .Place(.Own(values[i])), .None => match unported(v, name) { .Some(e) => .Fails(move e), .None => .Missing } }
         },
         .Error { names, values, .. } => match names.find_index({ n => n == name }) { .Some(i) => .Place(.Own(values[i])), .None => .Missing },
-        _ => match plain_attr(v, name) { .Some(x) => .Value(move x), .None => if is_builtin_method(v, name) { .Method } else { .Missing } },
+        _ => match plain_attr(v, name) { .Some(x) => .Value(move x), .None => match unported(v, name) { .Some(e) => .Fails(move e), .None => .Missing } },
     }
 }
 /// Attributes that are computed from a value.
@@ -333,8 +339,12 @@ priv fn object_attr(v: std.json.Value, kind: u32, name: str) -> Found from { v }
     let t = fields_of(kind)
     for i in t.start..t.end { if FIELDS[i].wire == name { return .Missing } }
     if v.get_view(name) is .Some(x) { return .Place(.Json(x, PLAIN)) }
-    if has_method(kind, name) { .Method } else { .Missing }
+    if is_type(kind, "Update") && (name == "event" || name == "event_type") { return .Fails(raise("UpdateTypeLookupError", "Update does not contain any known event type.")) }
+    if has_method(kind, name) { .Fails(no_method(name_of(kind), name)) } else { .Missing }
 }
+/// The error when Python's type of the value has a method of that name.
+priv fn unported(p: Py, name: str) -> Option<Raised> { if is_builtin_method(p, name) { .Some(no_method(p.type_name(), name)) } else { .None } }
+priv fn no_method(type_name: str, name: str) -> Raised { not_ported("`$name` of a $type_name") }
 priv fn has_method(kind: u32, name: str) -> bool {
     for i in 0..MODEL_MEMBERS.len() { if MODEL_MEMBERS[i] == name { return true } }
     for i in 0..METHODS.len() { if METHODS[i].0 == kind && METHODS[i].1 == name { return true } }

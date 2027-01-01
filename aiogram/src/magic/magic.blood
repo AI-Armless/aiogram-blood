@@ -390,7 +390,7 @@ priv fn follow(ops: [Op], start: Place) -> (Option<Py>, u64) fails { Raised } {
         },
         .Value(v) => (.Some(move v), 1),
         .Missing => (.None, 1),
-        .Method => fail no_method(load_place(start), name),
+        .Fails(e) => fail e,
     }
 }
 priv fn resolved(a: Arg, start: Place, named: (str, std.json.Value) -> Result<std.json.Value, aiogram.Error>) -> Py fails { Raised, aiogram.Error } {
@@ -399,7 +399,7 @@ priv fn resolved(a: Arg, start: Place, named: (str, std.json.Value) -> Result<st
 
 priv fn step(op: Op, value: Py, start: Place, named: (str, std.json.Value) -> Result<std.json.Value, aiogram.Error>) -> Py fails { Raised, Rejected, aiogram.Error } {
     match op {
-        .Attr(name) => match attr_of(place_of(value), name) { .Place(p) => load_place(p), .Value(v) => move v, .Missing => fail Rejected {}, .Method => fail no_method(value, name) },
+        .Attr(name) => match attr_of(place_of(value), name) { .Place(p) => load_place(p), .Value(v) => move v, .Missing => fail Rejected {}, .Fails(e) => fail e },
         .Item(key) => item(value, key)?,
         .Slice { start: from, stop, step } => slice(value, from, stop, step)?,
         // Not an iterable: nothing has an item `...` or `[:]`.
