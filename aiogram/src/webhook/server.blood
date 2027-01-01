@@ -150,7 +150,7 @@ priv fn push_part(mut out: std.bytes.Bytes, boundary: str, content_type: str, na
 priv fn read_file(file: aiogram.types.InputFile) -> Vec<u8> needs { aiogram.client.Session, std.sys.Fs } fails { aiogram.Error } {
     match file {
         .Buffered(b) => b.data.clone(),
-        .Fs(f) => std.sys.Fs.read(f.path) catch { e => fail .File { path: f.path.clone(), message: "$e" } },
+        .Fs(f) => std.sys.Fs.read(f.path) catch { e => fail aiogram.os_error(e, f.path) },
         .Url(u) => {
             let all: Vec<u8> = []
             aiogram.client.Session.stream(u.url, u.headers, std.time.seconds(u.timeout.to_i64()), u.chunk_size, { chunk =>

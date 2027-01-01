@@ -21,7 +21,7 @@ pub fn Locale.identifier(l: Locale) -> str {
     move out
 }
 
-priv fn bad_locale(message: str) -> aiogram.Error { .Misuse { message: message.clone() } }
+priv fn bad_locale(message: str) -> aiogram.Error { .Raised { class: "ValueError", message: message.clone() } }
 priv fn lookup(table: str, key: str) -> Option<str> {
     let needle = "|$key="
     let at = table.find(needle) catch { NotFound { .. } => return .None }

@@ -20,7 +20,7 @@ priv fn text_of(v: std.json.Value) -> str { match v { .Str(s) => s.clone(), _ =>
 /// Whether the data received on login is authentic. Fails when it has no `hash`.
 pub fn check_integrity(token: str, data: Map<str, std.json.Value>) -> bool needs { crypto.Crypto } fails { aiogram.Error } {
     let rest = data.clone()
-    let .Some(hash) = rest.shift_remove("hash") else { fail .Misuse { message: "check_signature() missing 1 required positional argument: 'hash'" } }
-    let .Some(text) = hash.as_str() else { fail .Misuse { message: "'hash' must be a string" } }
+    let .Some(hash) = rest.shift_remove("hash") else { fail .Raised { class: "TypeError", message: "check_signature() missing 1 required positional argument: 'hash'" } }
+    let .Some(text) = hash.as_str() else { fail .Raised { class: "TypeError", message: "'hash' must be a string" } }
     check_signature(token, text, rest)?
 }

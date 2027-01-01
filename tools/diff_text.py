@@ -62,7 +62,12 @@ def plain(o):
     if isinstance(o, (list, tuple)): return [plain(v) for v in o]
     return o
 def dump(m): return None if m is None else plain(m.model_dump(by_alias=True, warnings=False))
-def err(e): return "!?" if isinstance(e, ValidationError) else "!" + str(e)
+class OnlyClass(Exception):
+    """An exception whose text isn't compared."""
+    def __init__(self, e): self.name = type(e).__name__
+def err(e):
+    if isinstance(e, ValidationError): e = OnlyClass(e)
+    return "!?" + e.name if isinstance(e, OnlyClass) else f"!{type(e).__name__}: {e}"
 def shown(f):
     try: return f()
     except Exception as e: return err(e)
@@ -149,7 +154,7 @@ def gen_keyboard():
                 elif s["op"] == "attach": b.attach(B(markup=[[K(text=t) for t in r] for r in s["rows"]]))
                 else: b = b.copy()
                 log.append("ok")
-            except ValueError as e: log.append(row_error(str(e)))
+            except ValueError as e: log.append(row_error(err(e)))
         return [log, dump(b.as_markup(**{k: v for k, v in a["options"].items() if k != key})), len(list(b.buttons))]
     return a, run, row_error
 
@@ -228,7 +233,7 @@ def gen_initdata():
     s = quoted({**init_fields(), **({"hash": "abc"} if R.random() < .95 else {})})
     def run():
         try: d = web_app.parse_webapp_init_data(s)
-        except ValueError: raise ValidationError.from_exception_data("x", [])
+        except ValueError as e: raise OnlyClass(e)
         c = d.chat
         return [d.query_id, person_out(d.user), person_out(d.receiver), None if c is None else [[c.id, c.type], c.title, [c.username, c.photo_url], c.model_extra or {}], d.chat_type, d.chat_instance, d.start_param,
                 d.can_send_after, int(d.auth_date.timestamp() // 1), d.hash, d.model_extra or {}]
@@ -276,7 +281,7 @@ def gen_plural():
         f = c2py(s); out = []
         for n in ns:
             try: out.append(str(int(f(n))))
-            except ZeroDivisionError: out.append("!")
+            except ZeroDivisionError as e: out.append(err(e))
         return out
     return [s, ns], run
 TMP = tempfile.mkdtemp(prefix="diff_text")
@@ -324,7 +329,9 @@ def gen_mo():
          "context": [[["menu", R.choice(ids)], ["many", R.choice([0, 1, 2, 5, 21]), R.choice(LANGS)]] for _ in range(20)]}
     def run():
         try: i = I18n(path=root)
-        except Exception: raise ValidationError.from_exception_data("x", [])
+        except Exception as e:
+            if isinstance(e, UnicodeDecodeError): e = OnlyClass(e)  # without the byte
+            raise e
         out = [i.gettext(s, p, n, l) for s, p, n, l in a["ask"]]
         for (c, s), (p, n, l) in a["context"]:
             if l in i.locales: t = i.locales[l]; out += [t.pgettext(c, s), t.npgettext(c, s, p, n)]
@@ -373,7 +380,7 @@ def gen_format():
             if "\ud800" in r: raise OverflowError  # no such text in Blood
             return r
         except (ValueError, OverflowError) as e:
-            if "{:" in f or isinstance(e, OverflowError): raise ValidationError.from_exception_data("x", [])
+            if "{:" in f or isinstance(e, OverflowError): raise OnlyClass(e)
             raise
     return [f, n], run
 def gen_repr():
@@ -424,7 +431,7 @@ def main():
             # which only the failure is compared aren't.
             v = json.loads(got[i]) if i < len(got) else ""
             spots = [n for n, c in enumerate(v) if c.isascii() and c.isalnum() and v[n - 1:n] != "\\"]
-            if o in seen or not spots or (isinstance(w, str) and w.startswith("!?")) or (isinstance(w, list) and "!" in w): continue
+            if o in seen or not spots or (isinstance(w, str) and w.startswith("!?")): continue
             # A null field is the same as none, so its name isn't a wrong answer: look for a letter that matters.
             for n in spots[len(spots) // 2:] + spots[:len(spots) // 2]:
                 x = {"true": "false", "false": "true"}.get(v) or v[:n] + (str((int(v[n]) + 1) % 10) if v[n].isdigit() else "q" if v[n] != "q" else "z") + v[n + 1:]
@@ -435,10 +442,9 @@ def main():
         for f in fix:
             try: l = json.loads(v or ""); l[0] = [f(x) for x in l[0]]; v = json.dumps(l)
             except ValueError: v = v and f(v)
-        if isinstance(w, str) and w.startswith("!?"): ok = v is not None and (v.startswith("!") or v.startswith("?bad"))
+        if isinstance(w, str) and w.startswith("!?"): ok = v is not None and (v.startswith("!" + w[2:] + ":") or w == "!?ValidationError" and v.startswith("?bad"))
         elif isinstance(w, str): ok = v == w
         else: ok = v is not None and js(v) == js(w) and v[:1] in "[{tf"
-        if op == "plural" and isinstance(w, list) and v and v[0] == "[": ok = [x[:1] if x[:1] == "!" else x for x in json.loads(v)] == w
         if isinstance(w, str) and w.startswith("!"): s[2] += 1
         if not ok: s[1] += 1; bad.setdefault(op, []).append((arg, w, v))
     for op, (n, b, e) in stat.items(): print(f"{op:10} {n:6} cases, {n - b:6} equal, {b:4} differ; {e} are errors in Python")

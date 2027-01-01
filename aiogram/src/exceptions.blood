@@ -9,13 +9,14 @@ pub enum Error {
     Decode { message: str, original: str, data: str },
     /// The bot token is malformed (`TokenValidationError`).
     Token { message: str },
-    /// A file to upload couldn't be read.
-    File { path: str, message: str },
-    /// The object lacks what the call needs, such as a `message.chat` (Python's `assert`).
+    /// A file couldn't be read or written ([[os_error]]); `class` is `FileNotFoundError` and the like.
+    File { path: str, message: str, class: str = "OSError" },
+    /// The object lacks what the call needs, such as `message.receiver_user` (Python's `assert`, so
+    /// an `AssertionError`), or a mistake that only exists in this port.
     Misuse { message: str },
     /// Any other exception, named as in Python: one of your own, or `ValueError` and the like raised
-    /// by a filter. `bases` are the classes it inherits from, for [[filters.ExceptionTypeFilter]];
-    /// those of Python's and aiogram's own classes are known.
+    /// by the library ([[raised]], [[skip]], [[cancel]]). `bases` are the classes it inherits from, for
+    /// [[filters.ExceptionTypeFilter]]; those of Python's and aiogram's own classes are known.
     Raised { class: str, message: str, bases: Vec<str> = [] },
 }
 
@@ -69,6 +70,49 @@ priv fn ApiErrorKind.url(k: ApiErrorKind) -> Option<str> {
     }
 }
 
+/// An exception of any class: `fail aiogram.raised("ValueError", "Too late")`. Name the classes that
+/// a class of your own inherits from in `bases`.
+pub fn raised(class: str, message: str = "", bases: [str] = []) -> Error {
+    .Raised { class: class.clone(), message: message.clone(), bases: bases.to_vec() }
+}
+/// Goes on with the next handler: `fail aiogram.skip()` is `raise SkipHandler`. A handler, a
+/// middleware and whatever they call can fail with it, where [[Outcome.Skip]] can't be returned.
+pub fn skip(message: str = "Event skipped") -> Error { raised("SkipHandler", message) }
+/// Ends the processing of the update: `fail aiogram.cancel()` is `raise CancelHandler`.
+pub fn cancel(message: str = "") -> Error { raised("CancelHandler", message) }
+
+/// The `OSError` Python raises when the system refuses `path`: `[Errno 2] No such file or directory: 'x'`.
+pub fn os_error(e: std.sys.IoError, path: str) -> Error {
+    let (code, text, class): (i32, str, str) = match e.kind {
+        .NotPermitted => (1, "Operation not permitted", "PermissionError"),
+        .NotFound => (2, "No such file or directory", "FileNotFoundError"),
+        .WouldBlock => (11, "Resource temporarily unavailable", "BlockingIOError"),
+        .Denied => (13, "Permission denied", "PermissionError"),
+        .Exists => (17, "File exists", "FileExistsError"),
+        .NotDir => (20, "Not a directory", "NotADirectoryError"),
+        .IsDir => (21, "Is a directory", "IsADirectoryError"),
+        .Invalid => (22, "Invalid argument", "OSError"),
+        .BrokenPipe => (32, "Broken pipe", "BrokenPipeError"),
+        .NotEmpty => (39, "Directory not empty", "OSError"),
+        .TimedOut => (110, "Connection timed out", "TimeoutError"),
+        .UnexpectedEof => (5, "Input/output error", "OSError"),
+        .Other { code } => (code, e.kind.message(), "OSError"),
+    }
+    .File { path: path.clone(), message: "[Errno $code] $text: ${utils.pyrepr.text(path)}", class: move class }
+}
+
+/// Python class name of the error, such as `TelegramBadRequest` or `ValueError`.
+pub fn Error.class_name(e: Error) -> str {
+    match e {
+        .Api(a) => a.kind.class_name(),
+        .Decode { .. } => "ClientDecodeError",
+        .Token { .. } => "TokenValidationError",
+        .File { class, .. } => class.clone(),
+        .Misuse { .. } => "AssertionError",
+        .Raised { class, .. } => class.clone(),
+    }
+}
+
 /// The text Python's `str(error)` gives.
 pub fn ApiError.to_text(e: ApiError) -> str {
     let label = if e.kind is .Network | .EntityTooLarge { "HTTP Client says" } else { "Telegram server says" }
@@ -82,7 +126,7 @@ pub fn Error.to_text(e: Error) -> str {
         .Api(a) => a.to_text(),
         .Decode { message, original, data } => "$message\nCaused from error: $original\nContent: $data",
         .Token { message } => message.clone(),
-        .File { path, message } => "$path: $message",
+        .File { message, .. } => message.clone(),
         .Misuse { message } => message.clone(),
         .Raised { message, .. } => message.clone(),
     }

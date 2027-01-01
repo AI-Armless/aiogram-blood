@@ -1,7 +1,7 @@
 /// `str.format` with one positional integer, for the `fmt` of numbered lists.
 namespace aiogram.utils.pyformat
 
-priv fn bad(message: str) -> aiogram.Error { .Misuse { message: message.clone() } }
+priv fn bad(message: str, class: str = "ValueError") -> aiogram.Error { .Raised { class: class.clone(), message: message.clone() } }
 
 /// Python's `fmt.format(index)`. Every format of an integer works except those that turn it into a
 /// float (`e f g %`) or depend on the locale (`n`), and attribute or item access; they fail.
@@ -43,11 +43,11 @@ pub fn with_index(fmt: str, index: i64) -> str fails { aiogram.Error } {
             if manual { fail bad("cannot switch from manual field specification to automatic field numbering") }
             automatic += 1
         } else {
-            position = std.num.parse_u64(name) catch { _ => fail bad("'$name'") }
+            position = std.num.parse_u64(name) catch { _ => fail bad("'$name'", "KeyError") }
             if automatic > 0 { fail bad("cannot switch from automatic field numbering to manual field specification") }
             manual = true
         }
-        if position != 0 { fail bad("Replacement index $position out of range for positional args tuple") }
+        if position != 0 { fail bad("Replacement index $position out of range for positional args tuple", "IndexError") }
         out.push(int_format(index, spec)?)
     }
     move out
@@ -109,7 +109,7 @@ pub fn int_format(n: i64, spec: str) -> str fails { aiogram.Error } {
         fail bad("format specifier '$spec' isn't supported for an integer")
     }
     if kind == 'c' {
-        if n < 0 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff) { fail bad("%c arg not in range(0x110000)") }
+        if n < 0 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff) { fail bad("%c arg not in range(0x110000)", "OverflowError") }
         let one = ""
         std.text.push_scalar(mut one, n.to_u32())
         return padded("", move one, fill, align, width)

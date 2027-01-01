@@ -281,10 +281,10 @@ pub fn Text.replace<C: Content>(t: Text, move body: C) -> Text fails { aiogram.E
 priv fn rebuilt(kind: str, move body: Vec<Node>, move params: Vec<(str, Param)>) -> Text fails { aiogram.Error } {
     if kind is "hashtag" | "cashtag" {
         let (name, prefix) = if kind == "hashtag" { ("Hashtag", "#") } else { ("Cashtag", "$$") }
-        if body.len() != 1 { fail .Misuse { message: "$name can contain only one element" } }
+        if body.len() != 1 { fail .Raised { class: "ValueError", message: "$name can contain only one element" } }
         body = match body[0] {
             .Str(s) => [.Str(prefixed(s, prefix))],
-            .Text(_) => fail .Misuse { message: "$name can contain only string" },
+            .Text(_) => fail .Raised { class: "ValueError", message: "$name can contain only string" },
         }
     }
     Text { kind: kind.clone(), body: move body, params: move params }
@@ -562,7 +562,7 @@ pub struct MarkedOptions { pub marker: str = "- " }
 /// Numbers of [[as_numbered_list]]: `fmt` is a Python format string such as `{}. ` or `{:02d}) `.
 pub struct NumberedOptions { pub start: i64 = 1, pub fmt: str = "{}. " }
 
-priv fn no_items() -> aiogram.Error { .Misuse { message: "tuple index out of range" } }
+priv fn no_items() -> aiogram.Error { .Raised { class: "IndexError", message: "tuple index out of range" } }
 
 /// Puts the items on one line and ends it: `as_line(("a", "b"), sep: " ")`. Fails when `sep` is set
 /// and there are no items.

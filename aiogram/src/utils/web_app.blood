@@ -116,7 +116,7 @@ pub fn parse_webapp_init_data(init_data: str) -> WebAppInitData fails { aiogram.
         let (name, value) = p
         let json = (value.starts_with("[") && value.ends_with("]")) || (value.starts_with("{") && value.ends_with("}"))
         if json {
-            let parsed = std.json.Value.parse(value) catch { e => fail .Decode { message: "Failed to decode init data", original: "$name: $e", data: init_data.clone() } }
+            let parsed = std.json.Value.parse(value) catch { e => fail .Raised { class: "JSONDecodeError", message: "$name: $e" } }
             all.insert(name.clone(), move parsed)
         } else {
             all.insert(name.clone(), .Str(value.clone()))
@@ -125,13 +125,13 @@ pub fn parse_webapp_init_data(init_data: str) -> WebAppInitData fails { aiogram.
     let object = std.json.object()
     all.for_each { k, v => object.push(k, v) }
     read_init_data(std.json.ObjectBuilder.finish(move object), "init data") catch {
-        Unfit { at, expected, found } => fail .Decode { message: "Init data doesn't fit", original: "$at: expected $expected, found $found", data: init_data.clone() },
+        Unfit { at, expected, found } => fail .Raised { class: "ValidationError", message: "$at: expected $expected, found $found" },
     }
 }
 
 /// Checks the signature and reads the data. Fails when the signature is wrong.
 pub fn safe_parse_webapp_init_data(token: str, init_data: str) -> WebAppInitData needs { crypto.Crypto } fails { aiogram.Error } {
-    if !check_webapp_signature(token, init_data)? { fail .Misuse { message: "Invalid init data signature" } }
+    if !check_webapp_signature(token, init_data)? { fail .Raised { class: "ValueError", message: "Invalid init data signature" } }
     parse_webapp_init_data(init_data)?
 }
 

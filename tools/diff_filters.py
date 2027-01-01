@@ -399,7 +399,7 @@ def payload():
     b = R.choice([encode_payload(s), "".join(R.choice("abcXYZ019-_+/= .é") for _ in range(R.randrange(12))), encode_payload(s)[:-1]])
     def go():
         try: return decode_payload(b)
-        except Exception as e: raise type("binascii.Error" if type(e).__name__ == "Error" else type(e).__name__, (Exception,), {})()
+        except Exception as e: raise type(type(e).__name__, (Exception,), {})()
     case({"op": "decode", "text": b}, outcome(go))
 def link():
     s = R.choice([word(), "p" * R.choice([0, 1, 47, 48, 49, 63, 64, 65, 383, 384, 385, 511, 512, 513]), "ok-_1", encode_payload(word())])

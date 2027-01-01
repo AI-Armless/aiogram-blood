@@ -3,10 +3,10 @@ namespace aiogram.utils.backoff.tests
 
 test "a config must grow" {
     for (min, max, factor) in [(1.0f64, 1.0f64, 2.0f64), (1.0, 1.0, 1.0), (1.0, 2.0, 0.5), (1.0, 2.0, 1.0), (2.0, 1.0, 2.0)] {
-        assert (try aiogram.utils.backoff.BackoffConfig.new(min, max, factor, 0.1)) is .Err(.Misuse { .. })
+        assert (try aiogram.utils.backoff.BackoffConfig.new(min, max, factor, 0.1)) is .Err(.Raised { class: "ValueError", .. })
     }
-    assert (try aiogram.utils.backoff.BackoffConfig.new(1.0, 1.0, 2.0, 0.1)) is .Err(.Misuse { message }) && message == "`max_delay` should be greater than `min_delay`"
-    assert (try aiogram.utils.backoff.BackoffConfig.new(1.0, 2.0, 1.0, 0.1)) is .Err(.Misuse { message }) && message == "`factor` should be greater than 1"
+    assert (try aiogram.utils.backoff.BackoffConfig.new(1.0, 1.0, 2.0, 0.1)) is .Err(.Raised { class: "ValueError", message, .. }) && message == "`max_delay` should be greater than `min_delay`"
+    assert (try aiogram.utils.backoff.BackoffConfig.new(1.0, 2.0, 1.0, 0.1)) is .Err(.Raised { class: "ValueError", message, .. }) && message == "`factor` should be greater than 1"
     let c = aiogram.utils.backoff.BackoffConfig.new(1.0, 2.0, 1.2, 0.1)?
     assert c.min_delay() == 1.0 && c.max_delay() == 2.0 && c.factor() == 1.2 && c.jitter() == 0.1
 }

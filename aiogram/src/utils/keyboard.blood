@@ -23,7 +23,7 @@ pub struct Limits {
 }
 pub fn KeyboardBuilder.new<B>(limits: Limits = Limits {}) -> KeyboardBuilder<B> { KeyboardBuilder<B> { markup: [], limits } }
 
-priv fn refuse(message: str) -> aiogram.Error { .Misuse { message: message.clone() } }
+priv fn refuse(message: str) -> aiogram.Error { .Raised { class: "ValueError", message: message.clone() } }
 
 /// Takes rows that exist already. Fails when a row is too long or there are too many buttons.
 pub fn KeyboardBuilder.with_markup<B: std.Json>(move k: KeyboardBuilder<B>, move markup: Vec<Vec<B>>) -> KeyboardBuilder<B> fails { aiogram.Error } {

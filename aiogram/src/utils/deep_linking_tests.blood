@@ -34,5 +34,5 @@ test "payloads with a cipher of your own" {
     assert code == "PDU1qsXC2g"
     assert aiogram.utils.payload.decode_payload_with(code, { bytes => .Ok([b ^ key for b in bytes]) })? == "foo😀"
     assert error_of(try aiogram.utils.payload.decode_payload(code)).starts_with("UnicodeDecodeError")
-    assert error_of(try aiogram.utils.payload.decode_payload("a")).starts_with("binascii.Error")
+    assert error_of(try aiogram.utils.payload.decode_payload("a")).starts_with("Error")
 }
