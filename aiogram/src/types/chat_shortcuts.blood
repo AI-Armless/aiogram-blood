@@ -17,9 +17,17 @@ pub fn Chat.unban_sender_chat(m: Chat, move sender_chat_id: i64) -> aiogram.meth
     }
 }
 
+/// The optional arguments of [[Chat.get_administrators]].
+@derive(Eq)
+pub struct ChatGetAdministratorsOptions {
+    /// Pass :code:`True` to additionally receive all bots that are administrators of the chat. By default, bots other than the current bot are omitted
+    pub return_bots: Option<bool> = .None,
+}
+
 /// Shortcut for [[aiogram.methods.GetChatAdministrators]] with `chat_id` filled in.
-pub fn Chat.get_administrators(m: Chat) -> aiogram.methods.GetChatAdministrators {
+pub fn Chat.get_administrators(m: Chat, move extra: ChatGetAdministratorsOptions = ChatGetAdministratorsOptions {}) -> aiogram.methods.GetChatAdministrators {
     aiogram.methods.GetChatAdministrators {
+        return_bots: move extra.return_bots,
         chat_id: ChatIdUnion.Id(m.id),
     }
 }
@@ -40,17 +48,51 @@ pub fn Chat.revoke_invite_link(m: Chat, move invite_link: str) -> aiogram.method
     }
 }
 
+/// The optional arguments of [[Chat.edit_invite_link]].
+@derive(Eq)
+pub struct ChatEditInviteLinkOptions {
+    /// Invite link name; 0-32 characters
+    pub name: Option<str> = .None,
+    /// Point in time (Unix timestamp) when the link will expire
+    pub expire_date: Option<aiogram.types.DateTimeUnion> = .None,
+    /// The maximum number of users that can be members of the chat simultaneously after joining the chat via this invite link; 1-99999
+    pub member_limit: Option<i64> = .None,
+    /// :code:`True`, if users joining the chat via the link need to be approved by chat administrators. If :code:`True`, *member_limit* can't be specified
+    pub creates_join_request: Option<bool> = .None,
+}
+
 /// Shortcut for [[aiogram.methods.EditChatInviteLink]] with `chat_id` filled in.
-pub fn Chat.edit_invite_link(m: Chat, move invite_link: str) -> aiogram.methods.EditChatInviteLink {
+pub fn Chat.edit_invite_link(m: Chat, move invite_link: str, move extra: ChatEditInviteLinkOptions = ChatEditInviteLinkOptions {}) -> aiogram.methods.EditChatInviteLink {
     aiogram.methods.EditChatInviteLink {
         invite_link: move invite_link,
+        name: move extra.name,
+        expire_date: move extra.expire_date,
+        member_limit: move extra.member_limit,
+        creates_join_request: move extra.creates_join_request,
         chat_id: ChatIdUnion.Id(m.id),
     }
 }
 
+/// The optional arguments of [[Chat.create_invite_link]].
+@derive(Eq)
+pub struct ChatCreateInviteLinkOptions {
+    /// Invite link name; 0-32 characters
+    pub name: Option<str> = .None,
+    /// Point in time (Unix timestamp) when the link will expire
+    pub expire_date: Option<aiogram.types.DateTimeUnion> = .None,
+    /// The maximum number of users that can be members of the chat simultaneously after joining the chat via this invite link; 1-99999
+    pub member_limit: Option<i64> = .None,
+    /// :code:`True`, if users joining the chat via the link need to be approved by chat administrators. If :code:`True`, *member_limit* can't be specified
+    pub creates_join_request: Option<bool> = .None,
+}
+
 /// Shortcut for [[aiogram.methods.CreateChatInviteLink]] with `chat_id` filled in.
-pub fn Chat.create_invite_link(m: Chat) -> aiogram.methods.CreateChatInviteLink {
+pub fn Chat.create_invite_link(m: Chat, move extra: ChatCreateInviteLinkOptions = ChatCreateInviteLinkOptions {}) -> aiogram.methods.CreateChatInviteLink {
     aiogram.methods.CreateChatInviteLink {
+        name: move extra.name,
+        expire_date: move extra.expire_date,
+        member_limit: move extra.member_limit,
+        creates_join_request: move extra.creates_join_request,
         chat_id: ChatIdUnion.Id(m.id),
     }
 }
@@ -62,10 +104,21 @@ pub fn Chat.export_invite_link(m: Chat) -> aiogram.methods.ExportChatInviteLink 
     }
 }
 
+/// The optional arguments of [[Chat.do]].
+@derive(Eq)
+pub struct ChatDoOptions {
+    /// Unique identifier of the business connection on behalf of which the action will be sent
+    pub business_connection_id: Option<str> = .None,
+    /// Unique identifier for the target message thread or topic of a forum; for supergroups and private chats of bots with forum topic mode enabled only
+    pub message_thread_id: Option<i64> = .None,
+}
+
 /// Shortcut for [[aiogram.methods.SendChatAction]] with `chat_id` filled in.
-pub fn Chat.do(m: Chat, move action: str) -> aiogram.methods.SendChatAction {
+pub fn Chat.do(m: Chat, move action: str, move extra: ChatDoOptions = ChatDoOptions {}) -> aiogram.methods.SendChatAction {
     aiogram.methods.SendChatAction {
         action: move action,
+        business_connection_id: move extra.business_connection_id,
+        message_thread_id: move extra.message_thread_id,
         chat_id: ChatIdUnion.Id(m.id),
     }
 }
@@ -114,17 +167,39 @@ pub fn Chat.unpin_all_messages(m: Chat) -> aiogram.methods.UnpinAllChatMessages 
     }
 }
 
+/// The optional arguments of [[Chat.unpin_message]].
+@derive(Eq)
+pub struct ChatUnpinMessageOptions {
+    /// Unique identifier of the business connection on behalf of which the message will be unpinned
+    pub business_connection_id: Option<str> = .None,
+    /// Identifier of the message to unpin. Required if *business_connection_id* is specified. If not specified, the most recent pinned message (by sending date) will be unpinned
+    pub message_id: Option<i64> = .None,
+}
+
 /// Shortcut for [[aiogram.methods.UnpinChatMessage]] with `chat_id` filled in.
-pub fn Chat.unpin_message(m: Chat) -> aiogram.methods.UnpinChatMessage {
+pub fn Chat.unpin_message(m: Chat, move extra: ChatUnpinMessageOptions = ChatUnpinMessageOptions {}) -> aiogram.methods.UnpinChatMessage {
     aiogram.methods.UnpinChatMessage {
+        business_connection_id: move extra.business_connection_id,
+        message_id: move extra.message_id,
         chat_id: ChatIdUnion.Id(m.id),
     }
 }
 
+/// The optional arguments of [[Chat.pin_message]].
+@derive(Eq)
+pub struct ChatPinMessageOptions {
+    /// Unique identifier of the business connection on behalf of which the message will be pinned
+    pub business_connection_id: Option<str> = .None,
+    /// Pass :code:`True` if it is not necessary to send a notification to all chat members about the new pinned message. Notifications are always disabled in channels and private chats
+    pub disable_notification: Option<bool> = .None,
+}
+
 /// Shortcut for [[aiogram.methods.PinChatMessage]] with `chat_id` filled in.
-pub fn Chat.pin_message(m: Chat, move message_id: i64) -> aiogram.methods.PinChatMessage {
+pub fn Chat.pin_message(m: Chat, move message_id: i64, move extra: ChatPinMessageOptions = ChatPinMessageOptions {}) -> aiogram.methods.PinChatMessage {
     aiogram.methods.PinChatMessage {
         message_id: move message_id,
+        business_connection_id: move extra.business_connection_id,
+        disable_notification: move extra.disable_notification,
         chat_id: ChatIdUnion.Id(m.id),
     }
 }
@@ -138,58 +213,171 @@ pub fn Chat.set_administrator_custom_title(m: Chat, move user_id: i64, move cust
     }
 }
 
+/// The optional arguments of [[Chat.set_member_tag]].
+@derive(Eq)
+pub struct ChatSetMemberTagOptions {
+    /// New tag for the member; 0-16 characters, emoji are not allowed
+    pub tag: Option<str> = .None,
+}
+
 /// Shortcut for [[aiogram.methods.SetChatMemberTag]] with `chat_id` filled in.
-pub fn Chat.set_member_tag(m: Chat, move user_id: i64) -> aiogram.methods.SetChatMemberTag {
+pub fn Chat.set_member_tag(m: Chat, move user_id: i64, move extra: ChatSetMemberTagOptions = ChatSetMemberTagOptions {}) -> aiogram.methods.SetChatMemberTag {
     aiogram.methods.SetChatMemberTag {
         user_id: move user_id,
+        tag: move extra.tag,
         chat_id: ChatIdUnion.Id(m.id),
     }
+}
+
+/// The optional arguments of [[Chat.set_permissions]].
+@derive(Eq)
+pub struct ChatSetPermissionsOptions {
+    /// Pass :code:`True` if chat permissions are set independently. Otherwise, the *can_send_other_messages* and *can_add_web_page_previews* permissions will imply the *can_send_messages*, *can_send_audios*, *can_send_documents*, *can_send_photos*, *can_send_videos*, *can_send_video_notes*, and *can_send_voice_notes* permissions; the *can_send_polls* permission will imply the *can_send_messages* permission
+    pub use_independent_chat_permissions: Option<bool> = .None,
 }
 
 /// Shortcut for [[aiogram.methods.SetChatPermissions]] with `chat_id` filled in.
-pub fn Chat.set_permissions(m: Chat, move permissions: aiogram.types.ChatPermissions) -> aiogram.methods.SetChatPermissions {
+pub fn Chat.set_permissions(m: Chat, move permissions: aiogram.types.ChatPermissions, move extra: ChatSetPermissionsOptions = ChatSetPermissionsOptions {}) -> aiogram.methods.SetChatPermissions {
     aiogram.methods.SetChatPermissions {
         permissions: move permissions,
+        use_independent_chat_permissions: move extra.use_independent_chat_permissions,
         chat_id: ChatIdUnion.Id(m.id),
     }
+}
+
+/// The optional arguments of [[Chat.promote]].
+@derive(Eq)
+pub struct ChatPromoteOptions {
+    /// Pass :code:`True` if the administrator's presence in the chat is hidden
+    pub is_anonymous: Option<bool> = .None,
+    /// Pass :code:`True` if the administrator can access the chat event log, get boost list, see hidden supergroup and channel members, report spam messages, ignore slow mode, and send messages to the chat without paying Telegram Stars. Implied by any other administrator privilege
+    pub can_manage_chat: Option<bool> = .None,
+    /// Pass :code:`True` if the administrator can delete messages of other users
+    pub can_delete_messages: Option<bool> = .None,
+    /// Pass :code:`True` if the administrator can manage video chats
+    pub can_manage_video_chats: Option<bool> = .None,
+    /// Pass :code:`True` if the administrator can restrict, ban or unban chat members, or access supergroup statistics. For backward compatibility, defaults to :code:`True` for promotions of channel administrators
+    pub can_restrict_members: Option<bool> = .None,
+    /// Pass :code:`True` if the administrator can add new administrators with a subset of their own privileges or demote administrators that they have promoted, directly or indirectly (promoted by administrators that were appointed by him)
+    pub can_promote_members: Option<bool> = .None,
+    /// Pass :code:`True` if the administrator can change chat title, photo and other settings
+    pub can_change_info: Option<bool> = .None,
+    /// Pass :code:`True` if the administrator can invite new users to the chat
+    pub can_invite_users: Option<bool> = .None,
+    /// Pass :code:`True` if the administrator can post stories to the chat
+    pub can_post_stories: Option<bool> = .None,
+    /// Pass :code:`True` if the administrator can edit stories posted by other users, post stories to the chat page, pin chat stories, and access the chat's story archive
+    pub can_edit_stories: Option<bool> = .None,
+    /// Pass :code:`True` if the administrator can delete stories posted by other users
+    pub can_delete_stories: Option<bool> = .None,
+    /// Pass :code:`True` if the administrator can post messages in the channel, approve suggested posts, or access channel statistics; for channels only
+    pub can_post_messages: Option<bool> = .None,
+    /// Pass :code:`True` if the administrator can edit messages of other users and can pin messages; for channels only
+    pub can_edit_messages: Option<bool> = .None,
+    /// Pass :code:`True` if the administrator can pin messages; for supergroups only
+    pub can_pin_messages: Option<bool> = .None,
+    /// Pass :code:`True` if the user is allowed to create, rename, close, and reopen forum topics; for supergroups only
+    pub can_manage_topics: Option<bool> = .None,
+    /// Pass :code:`True` if the administrator can manage direct messages within the channel and decline suggested posts; for channels only
+    pub can_manage_direct_messages: Option<bool> = .None,
+    /// Pass :code:`True` if the administrator can edit the tags of regular members; for groups and supergroups only
+    pub can_manage_tags: Option<bool> = .None,
+    /// Pass :code:`True` if the administrator can manage chat welcome messages or directly send them in the case of bots
+    pub can_send_welcome_messages: Option<bool> = .None,
 }
 
 /// Shortcut for [[aiogram.methods.PromoteChatMember]] with `chat_id` filled in.
-pub fn Chat.promote(m: Chat, move user_id: i64) -> aiogram.methods.PromoteChatMember {
+pub fn Chat.promote(m: Chat, move user_id: i64, move extra: ChatPromoteOptions = ChatPromoteOptions {}) -> aiogram.methods.PromoteChatMember {
     aiogram.methods.PromoteChatMember {
         user_id: move user_id,
+        is_anonymous: move extra.is_anonymous,
+        can_manage_chat: move extra.can_manage_chat,
+        can_delete_messages: move extra.can_delete_messages,
+        can_manage_video_chats: move extra.can_manage_video_chats,
+        can_restrict_members: move extra.can_restrict_members,
+        can_promote_members: move extra.can_promote_members,
+        can_change_info: move extra.can_change_info,
+        can_invite_users: move extra.can_invite_users,
+        can_post_stories: move extra.can_post_stories,
+        can_edit_stories: move extra.can_edit_stories,
+        can_delete_stories: move extra.can_delete_stories,
+        can_post_messages: move extra.can_post_messages,
+        can_edit_messages: move extra.can_edit_messages,
+        can_pin_messages: move extra.can_pin_messages,
+        can_manage_topics: move extra.can_manage_topics,
+        can_manage_direct_messages: move extra.can_manage_direct_messages,
+        can_manage_tags: move extra.can_manage_tags,
+        can_send_welcome_messages: move extra.can_send_welcome_messages,
         chat_id: ChatIdUnion.Id(m.id),
     }
+}
+
+/// The optional arguments of [[Chat.restrict]].
+@derive(Eq)
+pub struct ChatRestrictOptions {
+    /// Pass :code:`True` if chat permissions are set independently. Otherwise, the *can_send_other_messages* and *can_add_web_page_previews* permissions will imply the *can_send_messages*, *can_send_audios*, *can_send_documents*, *can_send_photos*, *can_send_videos*, *can_send_video_notes*, and *can_send_voice_notes* permissions; the *can_send_polls* permission will imply the *can_send_messages* permission
+    pub use_independent_chat_permissions: Option<bool> = .None,
+    /// Date when restrictions will be lifted for the user; Unix time. If user is restricted for more than 366 days or less than 30 seconds from the current time, they are considered to be restricted forever
+    pub until_date: Option<aiogram.types.DateTimeUnion> = .None,
 }
 
 /// Shortcut for [[aiogram.methods.RestrictChatMember]] with `chat_id` filled in.
-pub fn Chat.restrict(m: Chat, move user_id: i64, move permissions: aiogram.types.ChatPermissions) -> aiogram.methods.RestrictChatMember {
+pub fn Chat.restrict(m: Chat, move user_id: i64, move permissions: aiogram.types.ChatPermissions, move extra: ChatRestrictOptions = ChatRestrictOptions {}) -> aiogram.methods.RestrictChatMember {
     aiogram.methods.RestrictChatMember {
         user_id: move user_id,
         permissions: move permissions,
+        use_independent_chat_permissions: move extra.use_independent_chat_permissions,
+        until_date: move extra.until_date,
         chat_id: ChatIdUnion.Id(m.id),
     }
+}
+
+/// The optional arguments of [[Chat.unban]].
+@derive(Eq)
+pub struct ChatUnbanOptions {
+    /// Do nothing if the user is not banned
+    pub only_if_banned: Option<bool> = .None,
 }
 
 /// Shortcut for [[aiogram.methods.UnbanChatMember]] with `chat_id` filled in.
-pub fn Chat.unban(m: Chat, move user_id: i64) -> aiogram.methods.UnbanChatMember {
+pub fn Chat.unban(m: Chat, move user_id: i64, move extra: ChatUnbanOptions = ChatUnbanOptions {}) -> aiogram.methods.UnbanChatMember {
     aiogram.methods.UnbanChatMember {
         user_id: move user_id,
+        only_if_banned: move extra.only_if_banned,
         chat_id: ChatIdUnion.Id(m.id),
     }
+}
+
+/// The optional arguments of [[Chat.ban]].
+@derive(Eq)
+pub struct ChatBanOptions {
+    /// Date when the user will be unbanned; Unix time. If user is banned for more than 366 days or less than 30 seconds from the current time they are considered to be banned forever. Applied for supergroups and channels only
+    pub until_date: Option<aiogram.types.DateTimeUnion> = .None,
+    /// Pass :code:`True` to delete all messages from the chat for the user that is being removed. If :code:`False`, the user will be able to see messages in the group that were sent before the user was removed. Always :code:`True` for supergroups and channels
+    pub revoke_messages: Option<bool> = .None,
 }
 
 /// Shortcut for [[aiogram.methods.BanChatMember]] with `chat_id` filled in.
-pub fn Chat.ban(m: Chat, move user_id: i64) -> aiogram.methods.BanChatMember {
+pub fn Chat.ban(m: Chat, move user_id: i64, move extra: ChatBanOptions = ChatBanOptions {}) -> aiogram.methods.BanChatMember {
     aiogram.methods.BanChatMember {
         user_id: move user_id,
+        until_date: move extra.until_date,
+        revoke_messages: move extra.revoke_messages,
         chat_id: ChatIdUnion.Id(m.id),
     }
 }
 
+/// The optional arguments of [[Chat.set_description]].
+@derive(Eq)
+pub struct ChatSetDescriptionOptions {
+    /// New chat description, 0-255 characters
+    pub description: Option<str> = .None,
+}
+
 /// Shortcut for [[aiogram.methods.SetChatDescription]] with `chat_id` filled in.
-pub fn Chat.set_description(m: Chat) -> aiogram.methods.SetChatDescription {
+pub fn Chat.set_description(m: Chat, move extra: ChatSetDescriptionOptions = ChatSetDescriptionOptions {}) -> aiogram.methods.SetChatDescription {
     aiogram.methods.SetChatDescription {
+        description: move extra.description,
         chat_id: ChatIdUnion.Id(m.id),
     }
 }

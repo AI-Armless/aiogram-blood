@@ -12,6 +12,8 @@ pub fn Ref.view<T>(r: Ref<T>) -> view T from { r } { r.inner.view() }
 pub fn peek<T>(o: Option<Ref<T>>) -> Option<view T> from { o } {
     match o.view_of() { .Some(r) => .Some(Ref.view(r)), .None => .None }
 }
+/// An optional object, the counterpart of [[peek]]: `menu_button: types.some(.WebApp(move menu))`.
+pub fn some<T>(move value: T) -> Option<Ref<T>> { .Some(Ref.new(move value)) }
 /// Takes the object out.
 pub fn Ref.into_inner<T>(move r: Ref<T>) -> T {
     let Ref { inner } = move r

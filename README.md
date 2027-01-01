@@ -15,7 +15,7 @@ layer App.Echo: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
         match name {
             "start" => { let _ = message.answer("Привет!").emit(ctx.bot)? },
             "echo" => { let _ = message.send_copy(.Id(message.chat.id))?.emit(ctx.bot)? },
-            _ => return .Unhandled,
+            _ => fail aiogram.unknown(name),
         }
         .Done
     }
@@ -43,9 +43,19 @@ BOT_TOKEN=... blood run bots.echo.main
 
 - Хендлер регистрируется по имени, а имя превращает в вызов слой `App`. Функцию, которая ходит в сеть, в Blood нельзя
   положить в переменную: нет динамической диспетчеризации и хранимых замыканий с эффектами.
-- Необязательные объекты читаются через `aiogram.types.peek(message.from_user)`.
-- Шорткаты возвращают запрос: `let r = message.answer("x"); r.parse_mode = .Value("HTML"); r.emit(ctx.bot)?`.
+- Необязательные объекты читаются через `aiogram.types.peek(message.from_user)`, а создаются через `aiogram.types.some(x)`.
+- Сокращения берут те же аргументы, что в Python, и возвращают запрос; отправляет его `emit`:
+  `message.answer("x", parse_mode: .Value("HTML"), reply_markup: aiogram.types.markup(keyboard)).emit(ctx.bot)?`.
 - Сессия, хранилище, изоляция, журнал и часы — сервисы: в `main` подставляются настоящие, в тесте любые свои.
+
+## Свой бот
+
+Проще всего завести его в этом же рабочем пространстве: скопируйте `examples/bots` в соседнюю папку, поменяйте `name` и `entry` в
+`package.blood` и оставьте нужный файл. `common.blood` собирает всё, что нужно настоящему боту: TLS, DNS, HTTP и `aiogram.Live`
+(сессия, хранилище в памяти, без изоляции событий). Вместо `aiogram.Live` можно назвать свои слои, например с Redis.
+
+Из другого репозитория пакет подключается через `Dep { name: "aiogram", source: .Git { url: .., rev: .., path: "aiogram" }, caps: [..] }`.
+Права (`caps`) и `grants` возьмите из `examples/bots/package.blood` и `workspace.blood`.
 
 ## Проверка
 

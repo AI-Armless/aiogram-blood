@@ -38,10 +38,12 @@ layer App.Form: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage,
             "name" => {
                 state.put("name", text)?
                 state.set_state(.Some(form().state("like_bots")?))?
-                let reply = message.answer("Nice to meet you, ${aiogram.HTML.quote(text)}!\nDid you like to write bots?")
                 let yes_no = [aiogram.types.KeyboardButton { text: "Yes" }, aiogram.types.KeyboardButton { text: "No" }]
-                reply.reply_markup = aiogram.types.markup(aiogram.types.ReplyKeyboardMarkup { keyboard: [yes_no.to_vec()], resize_keyboard: .Some(true) })
-                let _ = reply.emit(ctx.bot)?
+                let keyboard = aiogram.types.ReplyKeyboardMarkup { keyboard: [yes_no.to_vec()], resize_keyboard: .Some(true) }
+                let _ = message.answer(
+                    "Nice to meet you, ${aiogram.HTML.quote(text)}!\nDid you like to write bots?",
+                    reply_markup: aiogram.types.markup(move keyboard),
+                ).emit(ctx.bot)?
             },
             "dont_like" => {
                 let data = state.get_data()?
@@ -51,9 +53,10 @@ layer App.Form: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage,
             },
             "like" => {
                 state.set_state(.Some(form().state("language")?))?
-                let reply = message.reply("Cool! I'm too!\nWhat programming language did you use for it?")
-                reply.reply_markup = no_keyboard()
-                let _ = reply.emit(ctx.bot)?
+                let _ = message.reply(
+                    "Cool! I'm too!\nWhat programming language did you use for it?",
+                    reply_markup: no_keyboard(),
+                ).emit(ctx.bot)?
             },
             "unknown" => { let _ = message.reply("I don't understand you :(").emit(ctx.bot)? },
             "language" => {
@@ -65,7 +68,7 @@ layer App.Form: aiogram.App needs { aiogram.client.Session, aiogram.fsm.Storage,
                 }
                 summary(ctx, data, true)?
             },
-            _ => return .Unhandled,
+            _ => fail aiogram.unknown(name),
         }
         .Done
     }
@@ -75,9 +78,7 @@ fn no_keyboard() -> Option<aiogram.types.Ref<aiogram.types.ReplyMarkupUnion>> {
     aiogram.types.markup(aiogram.types.ReplyKeyboardRemove {})
 }
 fn say(ctx: aiogram.Context, text: str) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
-    let reply = ctx.message()?.answer(text.clone())
-    reply.reply_markup = no_keyboard()
-    let _ = reply.emit(ctx.bot)?
+    let _ = ctx.message()?.answer(text.clone(), reply_markup: no_keyboard()).emit(ctx.bot)?
 }
 /// Tells what the bot has learned.
 fn summary(ctx: aiogram.Context, data: Map<str, std.json.Value>, positive: bool) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {

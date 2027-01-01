@@ -22,7 +22,7 @@ layer App.Invoices: aiogram.App needs { aiogram.client.Session, std.sys.Clock } 
             "start" => start(ctx)?,
             "pre_checkout" => pre_checkout(ctx)?,
             "paid" => paid(ctx)?,
-            _ => return .Unhandled,
+            _ => fail aiogram.unknown(name),
         }
         .Done
     }
@@ -37,9 +37,8 @@ fn start(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } f
 /// Confirms that we are ready to accept the payment, if the product is available for sale.
 fn pre_checkout(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     let query = ctx.pre_checkout_query()?
-    let answer = query.answer(in_stock(query.invoice_payload) > 0)
-    if !answer.ok { answer.error_message = .Some("The product is out of stock") }
-    let _ = answer.emit(ctx.bot)?
+    let ok = in_stock(query.invoice_payload) > 0
+    let _ = query.answer(ok, error_message: if ok { .None } else { .Some("The product is out of stock") }).emit(ctx.bot)?
 }
 
 fn paid(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {

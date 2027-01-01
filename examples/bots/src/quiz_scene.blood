@@ -52,9 +52,10 @@ fn play(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome
     match name {
         "start" => {
             aiogram.fsm.scenes.close(mut ctx)?
-            let reply = ctx.message()?.answer("Hi! This is a quiz bot. To start the quiz, use the /quiz command.")
-            reply.reply_markup = aiogram.types.markup(aiogram.types.ReplyKeyboardRemove {})
-            let _ = reply.emit(ctx.bot)?
+            let _ = ctx.message()?.answer(
+                "Hi! This is a quiz bot. To start the quiz, use the /quiz command.",
+                reply_markup: aiogram.types.markup(aiogram.types.ReplyKeyboardRemove {}),
+            ).emit(ctx.bot)?
         },
         "quiz.enter" => ask(mut ctx)?,
         "quiz.exit" => summarize(ctx)?,
@@ -62,7 +63,7 @@ fn play(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome
         "quiz.leave" => aiogram.fsm.wizard.exit(mut ctx)?,
         "quiz.answer" => answer(mut ctx)?,
         "quiz.unknown" => { let _ = ctx.message()?.answer("Please select an answer.").emit(ctx.bot)? },
-        _ => return .Unhandled,
+        _ => fail aiogram.unknown(name),
     }
     .Done
 }
@@ -85,9 +86,10 @@ fn ask(mut ctx: aiogram.Context) needs { aiogram.App, aiogram.client.Session, ai
     keyboard.adjust([2])?
 
     ctx.fsm()?.put("step", step)?
-    let question = ctx.message()?.answer(all[step].text.clone())
-    question.reply_markup = aiogram.types.markup(keyboard.as_markup(resize_keyboard: .Some(true)))
-    let _ = question.emit(ctx.bot)?
+    let _ = ctx.message()?.answer(
+        all[step].text.clone(),
+        reply_markup: aiogram.types.markup(keyboard.as_markup(resize_keyboard: .Some(true))),
+    ).emit(ctx.bot)?
 }
 
 /// Remembers the answer and goes on to the next question.
@@ -137,11 +139,12 @@ fn summarize(ctx: aiogram.Context) needs { aiogram.client.Session, aiogram.fsm.S
         ),
     ))?
     let content = summary.as_kwargs()
-    let reply = ctx.message()?.answer(content.text.clone())
-    reply.entities = .Some(content.entities.clone())
-    reply.parse_mode = content.parse_mode.clone()
-    reply.reply_markup = aiogram.types.markup(aiogram.types.ReplyKeyboardRemove {})
-    let _ = reply.emit(ctx.bot)?
+    let _ = ctx.message()?.answer(
+        content.text.clone(),
+        entities: .Some(content.entities.clone()),
+        parse_mode: content.parse_mode.clone(),
+        reply_markup: aiogram.types.markup(aiogram.types.ReplyKeyboardRemove {}),
+    ).emit(ctx.bot)?
 
     ctx.fsm()?.set_data(Map.new())?
 }
@@ -149,7 +152,7 @@ fn summarize(ctx: aiogram.Context) needs { aiogram.client.Session, aiogram.fsm.S
 pub fn main() -> u8 needs { std.sys.Env } {
     provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live } {
         // There should be only one registry of scenes in a program.
-        let scenes = aiogram.fsm.SceneRegistry.new([quiz_scene()]) catch { e => return bots.exit_code(.Err(e)) }
+        let scenes = aiogram.fsm.SceneRegistry.new([quiz_scene()]) catch { e => return aiogram.exit_code(.Err(e)) }
         // `EventIsolation.Simple` handles the messages of a user one after another: fast answers don't get mixed up.
         provide { aiogram.fsm.EventIsolation.Simple, App.Quiz, aiogram.App.Scenes(scenes) } { bots.poll(.None) }
     }

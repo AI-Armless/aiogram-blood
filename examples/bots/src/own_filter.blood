@@ -10,7 +10,7 @@ layer App.OwnFilter: aiogram.App {
     fn check(name: str, mut ctx: aiogram.Context) -> bool fails { aiogram.Error } {
         match name {
             "says hello" => my_filter(ctx, "hello")?,
-            _ => false,
+            _ => fail aiogram.unknown(name),
         }
     }
     fn handle(name: str, mut _ctx: aiogram.Context) -> aiogram.Outcome { if name == "my_handler" { .Done } else { .Unhandled } }

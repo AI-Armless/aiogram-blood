@@ -14,7 +14,7 @@ layer App.Demo: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
             "start" => handlers.start(ctx)?,
             "webview" => handlers.webview(ctx)?,
             "echo_all" => handlers.echo_all(ctx)?,
-            _ => return .Unhandled,
+            _ => fail aiogram.unknown(name),
         }
         .Done
     }
@@ -24,7 +24,7 @@ layer App.Demo: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
             let _ = ctx.bot.set_webhook(url: "$base_url/webhook")?
             // The button beside the field for messages, in every chat with the bot.
             let menu = aiogram.types.MenuButtonWebApp { text: "Open Menu", web_app: demo_at(base_url) }
-            let _ = ctx.bot.set_chat_menu_button(menu_button: .Some(aiogram.types.Ref.new(.WebApp(move menu))))?
+            let _ = ctx.bot.set_chat_menu_button(menu_button: aiogram.types.some(.WebApp(move menu)))?
         }
     }
 }
@@ -32,7 +32,7 @@ layer App.Demo: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
 pub fn demo_at(base_url: str) -> aiogram.types.WebAppInfo { aiogram.types.WebAppInfo { url: "$base_url/demo" } }
 /// A button that opens the Web App.
 pub fn open_button(text: str, move web_app: aiogram.types.WebAppInfo) -> aiogram.types.InlineKeyboardMarkup {
-    let button = aiogram.types.InlineKeyboardButton { text: text.clone(), web_app: .Some(aiogram.types.Ref.new(move web_app)) }
+    let button = aiogram.types.InlineKeyboardButton { text: text.clone(), web_app: aiogram.types.some(move web_app) }
     aiogram.types.InlineKeyboardMarkup { inline_keyboard: [[move button]] }
 }
 
@@ -57,5 +57,5 @@ pub fn main() -> u8 needs { std.sys.Env } {
         std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live,
         // Checks the signatures of what the page sends.
         crypto.awslc.Sys, crypto.awslc.Live,
-    } { bots.exit_code(try serve()) }
+    } { aiogram.exit_code(try serve()) }
 }

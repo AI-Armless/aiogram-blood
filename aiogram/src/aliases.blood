@@ -9,6 +9,25 @@ pub const MD: aiogram.utils.text_decorations.MarkdownDecoration = aiogram.utils.
 pub const VERSION: str = "3.34.0"
 pub const API_VERSION: str = "10.5"
 
+/// What a bot needs besides its [[App]], the network and the clock: requests over HTTP, states in memory, no
+/// isolation of events. Name other layers in its place for Redis, MongoDB or locks.
+pub layer Live = { client.Session.Http, fsm.Storage.Memory, fsm.EventIsolation.Disabled }
+
+/// The error for a name that the program's [[App]] doesn't know: `_ => fail aiogram.unknown(name)`. In Python a
+/// misspelled handler is a `NameError` at the start of the program.
+pub fn unknown(name: str) -> Error {
+    raised("NameError", "name '$name' is not defined")
+}
+
+/// Tells what the program failed with, and gives the exit code for `main`:
+/// `aiogram.exit_code(try dp.run_polling([bot]))`.
+pub fn exit_code(result: Result<(), Error>) -> u8 needs { std.sys.Stdio } {
+    match result {
+        .Ok(_) => 0,
+        .Err(e) => { std.sys.Stdio.eprintln("$e"); 1 },
+    }
+}
+
 /// What to pass where Python takes `**data`: `aiogram.fsm.wizard.retake(mut ctx, aiogram.data("step", 1u64))?`.
 /// [[flags.merge]] joins several.
 pub fn data<T: std.Json>(key: str, value: T) -> Map<str, std.json.Value> { flags.flag(key, value) }

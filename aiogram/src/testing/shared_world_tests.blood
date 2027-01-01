@@ -84,7 +84,7 @@ test "a bot talks to a shared world" {
         assert match (try bot.send_message(chat_id: .Some(.Id(5)), text: "x")).err() { .Some(.Misuse { message }) => message == "Chat 5 is not declared in the blueprint", _ => false }
 
         // Anything else is synthesized, and decodes as what the method returns.
-        assert bot.get_chat_member_count(chat_id: .Id(forum))? > 0 && bot.get_me(aiogram.methods.GetMe {})?.id > 0
+        assert bot.get_chat_member_count(chat_id: .Id(forum))? > 0 && bot.get_me()?.id > 0
 
         Env.with { env => { let _ = env.overrides.block_chat(alice) } }
         assert match (try bot.send_photo(chat_id: .Some(.Id(alice)), photo: aiogram.types.InputFileUnion.Str("f"))).err() { .Some(.Api(e)) => e.kind is .Forbidden && e.message == aiogram.testing.BLOCKED_BY_USER, _ => false }

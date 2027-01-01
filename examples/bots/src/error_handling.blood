@@ -19,7 +19,7 @@ layer App.Errors: aiogram.App needs { aiogram.client.Session, std.sys.Clock, std
             "invalid" => handle_invalid(ctx)?,
             "age" => set_age(ctx)?,
             "name" => set_name(ctx)?,
-            _ => return .Unhandled,
+            _ => fail aiogram.unknown(name),
         }
         .Done
     }

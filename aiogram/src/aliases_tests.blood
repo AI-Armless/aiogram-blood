@@ -1,0 +1,38 @@
+/// The short names and the helpers beside them.
+namespace aiogram.aliases_tests
+
+layer App.Empty: aiogram.App {
+    fn routes(mut dp: aiogram.Router) {}
+    fn handle(name: str, mut _ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } { fail aiogram.unknown(name) }
+}
+
+test "a name that the program doesn't know is an error, not silence" {
+    provide { std.sys.Host, App.Empty } {
+        let ctx = aiogram.engine_tests.message_context()?
+        let refused = (try aiogram.App.handle("strat", mut ctx)).err() ?? aiogram.raised("none")
+        assert refused.is_a("NameError") && "$refused" == "name 'strat' is not defined"
+        assert (try aiogram.App.check("is_admin", mut ctx)).err() is .Some(_)
+        assert (try aiogram.App.magic("double", .Null)).err() is .Some(_)
+    }
+}
+
+test "optional arguments of shortcuts" {
+    let message = aiogram.types.Message {
+        message_id: 7, date: aiogram.types.DateTime { unix: 0 }, chat: aiogram.types.Chat { id: 42, r#type: "private" },
+    }
+    let request = message.reply(
+        "hi", parse_mode: .Value("MarkdownV2"), disable_notification: .Some(true),
+        reply_markup: aiogram.types.markup(aiogram.types.ForceReply {}),
+    )
+    assert request.text == "hi" && request.parse_mode == .Value("MarkdownV2") && request.disable_notification == .Some(true)
+    assert request.reply_markup == aiogram.types.some(.ForceReply(aiogram.types.ForceReply {}))
+    assert request.chat_id == .Some(.Id(42)) && request.protect_content is .Default
+    assert (match aiogram.types.peek(request.reply_parameters) { .Some(r) => r.message_id == .Some(7), .None => false })
+}
+
+test "the exit code tells how the program ended" {
+    provide { std.sys.Host } {
+        assert aiogram.exit_code(.Ok(())) == 0
+        assert aiogram.exit_code(.Err(aiogram.raised("ValueError", "printed by a test"))) == 1
+    }
+}

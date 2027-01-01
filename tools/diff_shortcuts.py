@@ -1,16 +1,37 @@
-"""Shortcuts such as `message.answer`: Python's request against the port's, on random events."""
-import collections, json, os, subprocess, sys
+"""Shortcuts such as `message.answer`: Python's request against the port's, on random events and arguments.
+
+The arguments of the port (names, order, which are required) are compared with Python's signature too."""
+import collections, inspect, json, os, re, subprocess, sys
 sys.argv = [sys.argv[0], "0", *sys.argv[1:]]
 H = os.path.dirname(os.path.abspath(__file__)); src = open(os.path.join(H, "diff_api.py")).read().rsplit("asyncio.run(main())", 1)[0]; exec(src)
 S = json.load(open(os.path.join(H, "shortcuts.json"))); API = {m["api"]: m for m in D["methods"]}
+def signatures():
+    bad = n = 0
+    for owner, al in S.items():
+        src = open(os.path.join(H, "..", "aiogram", "src", "types", re.sub(r"(?<=[a-z])(?=[A-Z])", "_", owner).lower() + "_shortcuts.blood")).read()
+        for name in al:
+            head = re.search(r"^pub fn " + owner + r"\.(?:r#)?" + name + r"\(m: " + owner + r"(.*)\) -> aiogram", src, re.M)[1]
+            got = [(k, False) for k in re.findall(r", move (?:r#)?(\w+): ", head) if k != "extra"]
+            if opts := re.search(r"move extra: (\w+) = ", head): got += [(k, True) for k in re.findall(r"^    pub (?:r#)?(\w+): .* = ", re.search(r"^pub struct " + opts[1] + r" \{\n(.*?)^\}", src, re.M | re.S)[1], re.M)]
+            want = [(k, p.default is not p.empty) for k, p in inspect.signature(getattr(getattr(T, owner), name)).parameters.items() if k != "self" and p.kind is not p.VAR_KEYWORD]
+            n += 1
+            if got != want: bad += 1; print("-- signature", owner, name, [x for x in want if x not in got], [x for x in got if x not in want])
+    print(n, "signatures,", bad, "differ")
+def given(f):
+    if f["d"] is None: return True
+    return not has_file(f["t"]) and R.random() < .35
+def argument(f):
+    if f["d"] is not None and f["t"]["k"] in ("opt", "def") and R.random() < .1: return None
+    return val(f["t"], 3, .3)
 async def main():
+    signatures()
     bot = Bot("42:TEST", default=DefaultBotProperties(parse_mode="HTML", protect_content=True, link_preview_prefer_small_media=True, link_preview_show_above_text=True))
     jobs, want = [], []
     for owner, al in S.items():
         for name, a in al.items():
             m = API[a["method"]]
             for _ in range(int(os.environ.get("N", 30))):
-                o = obj(TY[owner], 0, R.choice([.05, .2, .6, 1])); args = {f["name"]: val(f["t"], 1, .3) for f in m["fields"] if f["d"] is None and f["name"] not in a["fill"]}
+                o = obj(TY[owner], 0, R.choice([.05, .2, .6, 1])); args = {f["name"]: argument(f) for f in m["fields"] if f["name"] not in a["fill"] and f["name"] not in a["ignore"] and given(f)}
                 try:
                     x = getattr(getattr(T, owner).model_validate(o), name)(**args); fs = {}
                     for k, v in x.model_dump(warnings=False).items():

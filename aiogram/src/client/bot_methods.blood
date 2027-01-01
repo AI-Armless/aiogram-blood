@@ -99,7 +99,7 @@ pub fn Bot.ban_chat_sender_chat(bot: Bot, move request: aiogram.methods.BanChatS
 /// Use this method to close the bot instance before moving it from one local server to another. You need to delete the webhook before calling this method to ensure that the bot isn't launched again after server restart. The method will return error 429 in the first 10 minutes after the bot is launched. Returns :code:`True` on success. Requires no parameters.
 ///
 /// Source: https://core.telegram.org/bots/api#close
-pub fn Bot.close(bot: Bot, move request: aiogram.methods.Close) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.close(bot: Bot, move request: aiogram.methods.Close = aiogram.methods.Close {}) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.Close, bool>(bot, move request)?
 }
 
@@ -280,7 +280,7 @@ pub fn Bot.delete_messages(bot: Bot, move request: aiogram.methods.DeleteMessage
 /// Use this method to delete the list of the bot's commands for the given scope and user language. After deletion, `higher level commands <https://core.telegram.org/bots/api#determining-list-of-commands>`_ will be shown to affected users. Returns :code:`True` on success.
 ///
 /// Source: https://core.telegram.org/bots/api#deletemycommands
-pub fn Bot.delete_my_commands(bot: Bot, move request: aiogram.methods.DeleteMyCommands) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.delete_my_commands(bot: Bot, move request: aiogram.methods.DeleteMyCommands = aiogram.methods.DeleteMyCommands {}) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.DeleteMyCommands, bool>(bot, move request)?
 }
 
@@ -308,7 +308,7 @@ pub fn Bot.delete_story(bot: Bot, move request: aiogram.methods.DeleteStory) -> 
 /// Use this method to remove webhook integration if you decide to switch back to :class:`aiogram.methods.get_updates.GetUpdates`. Returns :code:`True` on success.
 ///
 /// Source: https://core.telegram.org/bots/api#deletewebhook
-pub fn Bot.delete_webhook(bot: Bot, move request: aiogram.methods.DeleteWebhook) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.delete_webhook(bot: Bot, move request: aiogram.methods.DeleteWebhook = aiogram.methods.DeleteWebhook {}) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.DeleteWebhook, bool>(bot, move request)?
 }
 
@@ -371,7 +371,7 @@ pub fn Bot.edit_general_forum_topic(bot: Bot, move request: aiogram.methods.Edit
 /// Use this method to edit captions of messages. On success, if the edited message is not an inline message, the edited :class:`aiogram.types.message.Message` is returned, otherwise :code:`True` is returned. Note that business messages that were not sent by the bot and do not contain an inline keyboard can only be edited within **48 hours** from the time they were sent.
 ///
 /// Source: https://core.telegram.org/bots/api#editmessagecaption
-pub fn Bot.edit_message_caption(bot: Bot, move request: aiogram.methods.EditMessageCaption) -> aiogram.types.MessageOrBoolUnion needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.edit_message_caption(bot: Bot, move request: aiogram.methods.EditMessageCaption = aiogram.methods.EditMessageCaption {}) -> aiogram.types.MessageOrBoolUnion needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.EditMessageCaption, aiogram.types.MessageOrBoolUnion>(bot, move request)?
 }
 
@@ -399,21 +399,21 @@ pub fn Bot.edit_message_media(bot: Bot, move request: aiogram.methods.EditMessag
 /// Use this method to edit only the reply markup of messages. On success, if the edited message is not an inline message, the edited :class:`aiogram.types.message.Message` is returned, otherwise :code:`True` is returned. Note that business messages that were not sent by the bot and do not contain an inline keyboard can only be edited within **48 hours** from the time they were sent.
 ///
 /// Source: https://core.telegram.org/bots/api#editmessagereplymarkup
-pub fn Bot.edit_message_reply_markup(bot: Bot, move request: aiogram.methods.EditMessageReplyMarkup) -> aiogram.types.MessageOrBoolUnion needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.edit_message_reply_markup(bot: Bot, move request: aiogram.methods.EditMessageReplyMarkup = aiogram.methods.EditMessageReplyMarkup {}) -> aiogram.types.MessageOrBoolUnion needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.EditMessageReplyMarkup, aiogram.types.MessageOrBoolUnion>(bot, move request)?
 }
 
 /// Use this method to edit text, rich and `game <https://core.telegram.org/bots/api#games>`_ messages. On success, if the edited message is not an inline message, the edited :class:`aiogram.types.message.Message` is returned, otherwise :code:`True` is returned. Note that business messages that were not sent by the bot and do not contain an inline keyboard can only be edited within **48 hours** from the time they were sent.
 ///
 /// Source: https://core.telegram.org/bots/api#editmessagetext
-pub fn Bot.edit_message_text(bot: Bot, move request: aiogram.methods.EditMessageText) -> aiogram.types.MessageOrBoolUnion needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.edit_message_text(bot: Bot, move request: aiogram.methods.EditMessageText = aiogram.methods.EditMessageText {}) -> aiogram.types.MessageOrBoolUnion needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.EditMessageText, aiogram.types.MessageOrBoolUnion>(bot, move request)?
 }
 
 /// Use this method to edit data of a widget in a message sent by the bot or via the bot (for inline bots). Public data of a shared widget can be changed at most once per second. On success, :code:`True` is returned.
 ///
 /// Source: https://core.telegram.org/bots/api#editmessagewidgetdata
-pub fn Bot.edit_message_widget_data(bot: Bot, move request: aiogram.methods.EditMessageWidgetData) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.edit_message_widget_data(bot: Bot, move request: aiogram.methods.EditMessageWidgetData = aiogram.methods.EditMessageWidgetData {}) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.EditMessageWidgetData, bool>(bot, move request)?
 }
 
@@ -464,7 +464,7 @@ pub fn Bot.forward_messages(bot: Bot, move request: aiogram.methods.ForwardMessa
 /// Returns the list of gifts that can be sent by the bot to users and channel chats. Requires no parameters. Returns a :class:`aiogram.types.gifts.Gifts` object.
 ///
 /// Source: https://core.telegram.org/bots/api#getavailablegifts
-pub fn Bot.get_available_gifts(bot: Bot, move request: aiogram.methods.GetAvailableGifts) -> aiogram.types.Gifts needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.get_available_gifts(bot: Bot, move request: aiogram.methods.GetAvailableGifts = aiogram.methods.GetAvailableGifts {}) -> aiogram.types.Gifts needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.GetAvailableGifts, aiogram.types.Gifts>(bot, move request)?
 }
 
@@ -527,14 +527,14 @@ pub fn Bot.get_chat_member_count(bot: Bot, move request: aiogram.methods.GetChat
 /// Use this method to get the current value of the bot's menu button in a private chat, or the default menu button. Returns :class:`aiogram.types.menu_button.MenuButton` on success.
 ///
 /// Source: https://core.telegram.org/bots/api#getchatmenubutton
-pub fn Bot.get_chat_menu_button(bot: Bot, move request: aiogram.methods.GetChatMenuButton) -> aiogram.types.MenuButtonUnion needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.get_chat_menu_button(bot: Bot, move request: aiogram.methods.GetChatMenuButton = aiogram.methods.GetChatMenuButton {}) -> aiogram.types.MenuButtonUnion needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.GetChatMenuButton, aiogram.types.MenuButtonUnion>(bot, move request)?
 }
 
 /// Use this method to get the list of backdrops, which can be used as the background of a theme of the screen for sharing a link to a user or a chat. Requires no parameters. Returns a :class:`aiogram.types.chat_share_theme_backdrops.ChatShareThemeBackdrops` object.
 ///
 /// Source: https://core.telegram.org/bots/api#getchatsharethemebackdrops
-pub fn Bot.get_chat_share_theme_backdrops(bot: Bot, move request: aiogram.methods.GetChatShareThemeBackdrops) -> aiogram.types.ChatShareThemeBackdrops needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.get_chat_share_theme_backdrops(bot: Bot, move request: aiogram.methods.GetChatShareThemeBackdrops = aiogram.methods.GetChatShareThemeBackdrops {}) -> aiogram.types.ChatShareThemeBackdrops needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.GetChatShareThemeBackdrops, aiogram.types.ChatShareThemeBackdrops>(bot, move request)?
 }
 
@@ -556,7 +556,7 @@ pub fn Bot.get_file(bot: Bot, move request: aiogram.methods.GetFile) -> aiogram.
 /// Use this method to get custom emoji stickers, which can be used as a forum topic icon by any user. Requires no parameters. Returns an Array of :class:`aiogram.types.sticker.Sticker` objects.
 ///
 /// Source: https://core.telegram.org/bots/api#getforumtopiciconstickers
-pub fn Bot.get_forum_topic_icon_stickers(bot: Bot, move request: aiogram.methods.GetForumTopicIconStickers) -> Vec<aiogram.types.Sticker> needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.get_forum_topic_icon_stickers(bot: Bot, move request: aiogram.methods.GetForumTopicIconStickers = aiogram.methods.GetForumTopicIconStickers {}) -> Vec<aiogram.types.Sticker> needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.GetForumTopicIconStickers, Vec<aiogram.types.Sticker>>(bot, move request)?
 }
 
@@ -586,56 +586,56 @@ pub fn Bot.get_managed_bot_token(bot: Bot, move request: aiogram.methods.GetMana
 /// A simple method for testing your bot's authentication token. Requires no parameters. Returns information about the bot in form of a :class:`aiogram.types.bot_full_info.BotFullInfo` object.
 ///
 /// Source: https://core.telegram.org/bots/api#getme
-pub fn Bot.get_me(bot: Bot, move request: aiogram.methods.GetMe) -> aiogram.types.BotFullInfo needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.get_me(bot: Bot, move request: aiogram.methods.GetMe = aiogram.methods.GetMe {}) -> aiogram.types.BotFullInfo needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.GetMe, aiogram.types.BotFullInfo>(bot, move request)?
 }
 
 /// Use this method to get the current list of the bot's commands for the given scope and user language. Returns an Array of :class:`aiogram.types.bot_command.BotCommand` objects. If commands aren't set, an empty list is returned.
 ///
 /// Source: https://core.telegram.org/bots/api#getmycommands
-pub fn Bot.get_my_commands(bot: Bot, move request: aiogram.methods.GetMyCommands) -> Vec<aiogram.types.BotCommand> needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.get_my_commands(bot: Bot, move request: aiogram.methods.GetMyCommands = aiogram.methods.GetMyCommands {}) -> Vec<aiogram.types.BotCommand> needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.GetMyCommands, Vec<aiogram.types.BotCommand>>(bot, move request)?
 }
 
 /// Use this method to get the current default administrator rights of the bot. Returns :class:`aiogram.types.chat_administrator_rights.ChatAdministratorRights` on success.
 ///
 /// Source: https://core.telegram.org/bots/api#getmydefaultadministratorrights
-pub fn Bot.get_my_default_administrator_rights(bot: Bot, move request: aiogram.methods.GetMyDefaultAdministratorRights) -> aiogram.types.ChatAdministratorRights needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.get_my_default_administrator_rights(bot: Bot, move request: aiogram.methods.GetMyDefaultAdministratorRights = aiogram.methods.GetMyDefaultAdministratorRights {}) -> aiogram.types.ChatAdministratorRights needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.GetMyDefaultAdministratorRights, aiogram.types.ChatAdministratorRights>(bot, move request)?
 }
 
 /// Use this method to get the current bot description for the given user language. Returns :class:`aiogram.types.bot_description.BotDescription` on success.
 ///
 /// Source: https://core.telegram.org/bots/api#getmydescription
-pub fn Bot.get_my_description(bot: Bot, move request: aiogram.methods.GetMyDescription) -> aiogram.types.BotDescription needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.get_my_description(bot: Bot, move request: aiogram.methods.GetMyDescription = aiogram.methods.GetMyDescription {}) -> aiogram.types.BotDescription needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.GetMyDescription, aiogram.types.BotDescription>(bot, move request)?
 }
 
 /// Use this method to get the current bot name for the given user language. Returns :class:`aiogram.types.bot_name.BotName` on success.
 ///
 /// Source: https://core.telegram.org/bots/api#getmyname
-pub fn Bot.get_my_name(bot: Bot, move request: aiogram.methods.GetMyName) -> aiogram.types.BotName needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.get_my_name(bot: Bot, move request: aiogram.methods.GetMyName = aiogram.methods.GetMyName {}) -> aiogram.types.BotName needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.GetMyName, aiogram.types.BotName>(bot, move request)?
 }
 
 /// Use this method to get the current bot short description for the given user language. Returns :class:`aiogram.types.bot_short_description.BotShortDescription` on success.
 ///
 /// Source: https://core.telegram.org/bots/api#getmyshortdescription
-pub fn Bot.get_my_short_description(bot: Bot, move request: aiogram.methods.GetMyShortDescription) -> aiogram.types.BotShortDescription needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.get_my_short_description(bot: Bot, move request: aiogram.methods.GetMyShortDescription = aiogram.methods.GetMyShortDescription {}) -> aiogram.types.BotShortDescription needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.GetMyShortDescription, aiogram.types.BotShortDescription>(bot, move request)?
 }
 
 /// A method to get the current Telegram Stars balance of the bot. Requires no parameters. On success, returns a :class:`aiogram.types.star_amount.StarAmount` object.
 ///
 /// Source: https://core.telegram.org/bots/api#getmystarbalance
-pub fn Bot.get_my_star_balance(bot: Bot, move request: aiogram.methods.GetMyStarBalance) -> aiogram.types.StarAmount needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.get_my_star_balance(bot: Bot, move request: aiogram.methods.GetMyStarBalance = aiogram.methods.GetMyStarBalance {}) -> aiogram.types.StarAmount needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.GetMyStarBalance, aiogram.types.StarAmount>(bot, move request)?
 }
 
 /// Returns the bot's Telegram Star transactions in chronological order. On success, returns a :class:`aiogram.types.star_transactions.StarTransactions` object.
 ///
 /// Source: https://core.telegram.org/bots/api#getstartransactions
-pub fn Bot.get_star_transactions(bot: Bot, move request: aiogram.methods.GetStarTransactions) -> aiogram.types.StarTransactions needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.get_star_transactions(bot: Bot, move request: aiogram.methods.GetStarTransactions = aiogram.methods.GetStarTransactions {}) -> aiogram.types.StarTransactions needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.GetStarTransactions, aiogram.types.StarTransactions>(bot, move request)?
 }
 
@@ -662,7 +662,7 @@ pub fn Bot.get_unique_gift(bot: Bot, move request: aiogram.methods.GetUniqueGift
 ///  **2.** In order to avoid getting duplicate updates, recalculate *offset* after each server response.
 ///
 /// Source: https://core.telegram.org/bots/api#getupdates
-pub fn Bot.get_updates(bot: Bot, move request: aiogram.methods.GetUpdates) -> Vec<aiogram.types.Update> needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.get_updates(bot: Bot, move request: aiogram.methods.GetUpdates = aiogram.methods.GetUpdates {}) -> Vec<aiogram.types.Update> needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.GetUpdates, Vec<aiogram.types.Update>>(bot, move request)?
 }
 
@@ -704,7 +704,7 @@ pub fn Bot.get_user_profile_photos(bot: Bot, move request: aiogram.methods.GetUs
 /// Use this method to get current webhook status. Requires no parameters. On success, returns a :class:`aiogram.types.webhook_info.WebhookInfo` object. If the bot is using :class:`aiogram.methods.get_updates.GetUpdates`, will return an object with the *url* field empty.
 ///
 /// Source: https://core.telegram.org/bots/api#getwebhookinfo
-pub fn Bot.get_webhook_info(bot: Bot, move request: aiogram.methods.GetWebhookInfo) -> aiogram.types.WebhookInfo needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.get_webhook_info(bot: Bot, move request: aiogram.methods.GetWebhookInfo = aiogram.methods.GetWebhookInfo {}) -> aiogram.types.WebhookInfo needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.GetWebhookInfo, aiogram.types.WebhookInfo>(bot, move request)?
 }
 
@@ -732,7 +732,7 @@ pub fn Bot.leave_chat(bot: Bot, move request: aiogram.methods.LeaveChat) -> bool
 /// Use this method to log out from the cloud Bot API server before launching the bot locally. You **must** log out the bot before running it locally, otherwise there is no guarantee that the bot will receive updates. After a successful call, you can immediately log in on a local server, but will not be able to log in back to the cloud Bot API server for 10 minutes. Returns :code:`True` on success. Requires no parameters.
 ///
 /// Source: https://core.telegram.org/bots/api#logout
-pub fn Bot.log_out(bot: Bot, move request: aiogram.methods.LogOut) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.log_out(bot: Bot, move request: aiogram.methods.LogOut = aiogram.methods.LogOut {}) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.LogOut, bool>(bot, move request)?
 }
 
@@ -788,7 +788,7 @@ pub fn Bot.remove_chat_verification(bot: Bot, move request: aiogram.methods.Remo
 /// Removes the profile photo of the bot. Requires no parameters. Returns :code:`True` on success.
 ///
 /// Source: https://core.telegram.org/bots/api#removemyprofilephoto
-pub fn Bot.remove_my_profile_photo(bot: Bot, move request: aiogram.methods.RemoveMyProfilePhoto) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.remove_my_profile_photo(bot: Bot, move request: aiogram.methods.RemoveMyProfilePhoto = aiogram.methods.RemoveMyProfilePhoto {}) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.RemoveMyProfilePhoto, bool>(bot, move request)?
 }
 
@@ -1122,7 +1122,7 @@ pub fn Bot.set_chat_member_tag(bot: Bot, move request: aiogram.methods.SetChatMe
 /// Use this method to change the bot's menu button in a private chat, or the default menu button. Returns :code:`True` on success.
 ///
 /// Source: https://core.telegram.org/bots/api#setchatmenubutton
-pub fn Bot.set_chat_menu_button(bot: Bot, move request: aiogram.methods.SetChatMenuButton) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.set_chat_menu_button(bot: Bot, move request: aiogram.methods.SetChatMenuButton = aiogram.methods.SetChatMenuButton {}) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.SetChatMenuButton, bool>(bot, move request)?
 }
 
@@ -1192,21 +1192,21 @@ pub fn Bot.set_my_commands(bot: Bot, move request: aiogram.methods.SetMyCommands
 /// Use this method to change the default administrator rights requested by the bot when it's added as an administrator to groups or channels. These rights will be suggested to users, but they are free to modify the list before adding the bot. Returns :code:`True` on success.
 ///
 /// Source: https://core.telegram.org/bots/api#setmydefaultadministratorrights
-pub fn Bot.set_my_default_administrator_rights(bot: Bot, move request: aiogram.methods.SetMyDefaultAdministratorRights) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.set_my_default_administrator_rights(bot: Bot, move request: aiogram.methods.SetMyDefaultAdministratorRights = aiogram.methods.SetMyDefaultAdministratorRights {}) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.SetMyDefaultAdministratorRights, bool>(bot, move request)?
 }
 
 /// Use this method to change the bot's description, which is shown in the chat with the bot if the chat is empty. Returns :code:`True` on success.
 ///
 /// Source: https://core.telegram.org/bots/api#setmydescription
-pub fn Bot.set_my_description(bot: Bot, move request: aiogram.methods.SetMyDescription) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.set_my_description(bot: Bot, move request: aiogram.methods.SetMyDescription = aiogram.methods.SetMyDescription {}) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.SetMyDescription, bool>(bot, move request)?
 }
 
 /// Use this method to change the bot's name. Returns :code:`True` on success.
 ///
 /// Source: https://core.telegram.org/bots/api#setmyname
-pub fn Bot.set_my_name(bot: Bot, move request: aiogram.methods.SetMyName) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.set_my_name(bot: Bot, move request: aiogram.methods.SetMyName = aiogram.methods.SetMyName {}) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.SetMyName, bool>(bot, move request)?
 }
 
@@ -1220,14 +1220,14 @@ pub fn Bot.set_my_profile_photo(bot: Bot, move request: aiogram.methods.SetMyPro
 /// Use this method to change settings of the bot. Settings that aren't specified remain unchanged. Returns :code:`True` on success.
 ///
 /// Source: https://core.telegram.org/bots/api#setmysettings
-pub fn Bot.set_my_settings(bot: Bot, move request: aiogram.methods.SetMySettings) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.set_my_settings(bot: Bot, move request: aiogram.methods.SetMySettings = aiogram.methods.SetMySettings {}) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.SetMySettings, bool>(bot, move request)?
 }
 
 /// Use this method to change the bot's short description, which is shown on the bot's profile page and is sent together with the link when users share the bot. Returns :code:`True` on success.
 ///
 /// Source: https://core.telegram.org/bots/api#setmyshortdescription
-pub fn Bot.set_my_short_description(bot: Bot, move request: aiogram.methods.SetMyShortDescription) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.set_my_short_description(bot: Bot, move request: aiogram.methods.SetMyShortDescription = aiogram.methods.SetMyShortDescription {}) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.SetMyShortDescription, bool>(bot, move request)?
 }
 
@@ -1308,7 +1308,7 @@ pub fn Bot.set_webhook(bot: Bot, move request: aiogram.methods.SetWebhook) -> bo
 /// Use this method to stop updating a live location message before *live_period* expires. On success, if the message is not an inline message, the edited :class:`aiogram.types.message.Message` is returned, otherwise :code:`True` is returned.
 ///
 /// Source: https://core.telegram.org/bots/api#stopmessagelivelocation
-pub fn Bot.stop_message_live_location(bot: Bot, move request: aiogram.methods.StopMessageLiveLocation) -> aiogram.types.MessageOrBoolUnion needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+pub fn Bot.stop_message_live_location(bot: Bot, move request: aiogram.methods.StopMessageLiveLocation = aiogram.methods.StopMessageLiveLocation {}) -> aiogram.types.MessageOrBoolUnion needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     Bot.call<aiogram.methods.StopMessageLiveLocation, aiogram.types.MessageOrBoolUnion>(bot, move request)?
 }
 

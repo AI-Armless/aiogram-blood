@@ -70,13 +70,13 @@ pub fn Bot.build_request<M: methods.TelegramMethod + std.Json>(bot: Bot, move me
 pub fn Bot.me(bot: Bot) -> types.BotFullInfo needs { client.Session, std.sys.Clock } fails { Error } {
     match bot.me {
         .Some(me) => types.Ref.view(me).to_owned(),
-        .None => bot.get_me(methods.GetMe {})?,
+        .None => bot.get_me()?,
     }
 }
 /// Asks `getMe` once and remembers the answer, so that [[Bot.me]] and [[Bot.usernames]] stop
 /// making requests.
 pub fn Bot.connected(move bot: Bot) -> Bot needs { client.Session, std.sys.Clock } fails { Error } {
-    if bot.me is .None { bot.me = .Some(types.Ref.new(bot.get_me(methods.GetMe {})?)) }
+    if bot.me is .None { bot.me = .Some(types.Ref.new(bot.get_me()?)) }
     move bot
 }
 /// The bot with a known `getMe` answer.

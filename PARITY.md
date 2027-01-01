@@ -5,6 +5,9 @@ One section per module: what maps to what, and every difference. Filled in by wh
 ## types, methods, enums, client.bot (generated)
 - All 428 types, 194 methods, 38 unions, 38 enums and 189 shortcuts are generated from the live Python models.
 - Checked against Python by `tools/diff_api.py` (random objects: decode + encode of types, form fields of methods).
+- Shortcuts take the arguments of Python's in the same order (`tools/diff_shortcuts.py` compares the signatures, and the requests made with random
+  arguments). Required ones are positional, optional ones are named: `query.answer(text: .Some("ok"))`. Extra `**kwargs` don't exist: change the
+  returned request, or add fields as described below.
 - `extra="allow"`: unknown fields of an update stay available in `ctx.raw`, but typed objects don't keep them.
 - Enum members are constants (`aiogram.enums.ParseMode.HTML`) because the models store plain values (`use_enum_values`).
 - `attach://` names are `file0`, `file1`, ... instead of random tokens.

@@ -16,7 +16,7 @@ fn demo(ctx: aiogram.Context) -> aiogram.types.WebAppInfo { bots.web_app.demo_at
 pub fn start(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
     let message = ctx.message()?
     let menu = aiogram.types.MenuButtonWebApp { text: "Open Menu", web_app: demo(ctx) }
-    let _ = ctx.bot.set_chat_menu_button(chat_id: .Some(message.chat.id), menu_button: .Some(aiogram.types.Ref.new(.WebApp(move menu))))?
+    let _ = ctx.bot.set_chat_menu_button(chat_id: .Some(message.chat.id), menu_button: aiogram.types.some(.WebApp(move menu)))?
     let _ = message.answer("Hi!\nSend me any type of message to start.\nOr just send /webview").emit(ctx.bot)?
 }
 
@@ -28,7 +28,6 @@ pub fn echo_all(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Cl
 }
 
 fn answer_with_button(ctx: aiogram.Context, text: str, button: str) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
-    let reply = ctx.message()?.answer(text.clone())
-    reply.reply_markup = aiogram.types.markup(bots.web_app.open_button(button, demo(ctx)))
-    let _ = reply.emit(ctx.bot)?
+    let keyboard = aiogram.types.markup(bots.web_app.open_button(button, demo(ctx)))
+    let _ = ctx.message()?.answer(text.clone(), reply_markup: move keyboard).emit(ctx.bot)?
 }

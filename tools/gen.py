@@ -68,14 +68,7 @@ def field(f, owner, ns):
     if f["wire"] != f["name"]: at.append(f"rename: {s(f['wire'])}")
     if t["k"] == "opt": at.append("omit_empty: true")
     out = doc(f["doc"], "    ") + (f"    @std.Json({', '.join(at)})\n" if at else "") + f"    pub {ident(f['name'])}: {ty(t, owner, ns)}"
-    if d is not None:
-        if "default" in d: out += " = .Default"
-        elif t["k"] == "opt":
-            out += " = .None" if d["v"] is None else f" = .Some({lit(d['v'])})"
-        elif t["k"] == "def": out += " = .None" if d["v"] is None else " = .Default"
-        elif d["v"] is None: raise ValueError((owner, f))
-        else: out += " = " + lit(d["v"])
-    return out + ",\n"
+    return out + default(f) + ",\n"
 def lit(v):
     if isinstance(v, bool): return "true" if v else "false"
     return str(v) if isinstance(v, (int, float)) else s(v)
@@ -211,13 +204,31 @@ def filled(f, e, owner):
     elif k == "str": x += ".clone()"
     if optional: assert opt, (f, e); return x
     return f".Some({x})" if opt else x
+def default(f):
+    """` = ..` of a field or an argument with a default, in Python's words."""
+    t, d = f["t"], f["d"]
+    if d is None: return ""
+    if "default" in d: return " = .Default"
+    if t["k"] == "opt": return " = .None" if d["v"] is None else f" = .Some({lit(d['v'])})"
+    if t["k"] == "def": return " = .None" if d["v"] is None else " = .Default"
+    if d["v"] is None: raise ValueError(f)
+    return " = " + lit(d["v"])
+def options_name(owner, name): return owner + "".join(w.capitalize() for w in name.split("_")) + "Options"
+def parameters(a):
+    """Required and optional arguments of a shortcut: those of the method, without the filled and the ignored ones."""
+    fs = [f for f in API[a["method"]]["fields"] if f["name"] not in a["fill"] and f["name"] not in a["ignore"]]
+    return [f for f in fs if f["d"] is None], [f for f in fs if f["d"] is not None]
 def shortcut(owner, name, a):
-    m = API[a["method"]]; g = guards(a["code"])
-    rest = [f for f in m["fields"] if f["d"] is None and f["name"] not in a["fill"]]
-    args = "".join(f", move {ident(f['name'])}: {ty(f['t'], m['name'])}" for f in rest)
-    o = f"/// Shortcut for [[aiogram.methods.{m['name']}]] with {', '.join('`'+k+'`' for k in a['fill'])} filled in.\n"
+    """Python's keyword arguments are the fields of a last argument, which Blood lets a caller name one by one."""
+    m = API[a["method"]]; g = guards(a["code"]); need, opt = parameters(a); opts = options_name(owner, name); o = ""
+    if opt:
+        o = f"/// The optional arguments of [[{owner}.{name}]].\n@derive(Eq)\npub struct {opts} {{\n"
+        o += "".join(doc(f["doc"], "    ") + f"    pub {ident(f['name'])}: {ty(f['t'], m['name'])}{default(f)},\n" for f in opt) + "}\n\n"
+    args = "".join(f", move {ident(f['name'])}: {ty(f['t'], m['name'])}" for f in need) + (f", move extra: {opts} = {opts} {{}}" if opt else "")
+    o += f"/// Shortcut for [[aiogram.methods.{m['name']}]] with {', '.join('`'+k+'`' for k in a['fill'])} filled in.\n"
     o += f"pub fn {owner}.{ident(name)}(m: {owner}{args}) -> aiogram.methods.{m['name']}" + (" fails { aiogram.Error }" if g else "") + " {\n" + g
-    o += f"    aiogram.methods.{m['name']} {{\n" + "".join(f"        {ident(f['name'])}: move {ident(f['name'])},\n" for f in rest)
+    o += f"    aiogram.methods.{m['name']} {{\n" + "".join(f"        {ident(f['name'])}: move {ident(f['name'])},\n" for f in need)
+    o += "".join(f"        {ident(f['name'])}: move extra.{ident(f['name'])},\n" for f in opt)
     byname = {f["name"]: f for f in m["fields"]}
     o += "".join(f"        {ident(k)}: {filled(byname[k], str(v), owner)},\n" for k, v in a["fill"].items()) + "    }\n}\n\n"
     return o
@@ -274,7 +285,7 @@ def main():
         b += f"\nimpl aiogram.methods.TelegramMethod for {n} {{\n    fn api_method(_x: Self) -> str {{ {s(m['api'])} }}\n    fn prepared(move x: Self, mut p: aiogram.types.Prepare) -> Self {{ {n}.prepare(move x, mut p) }}\n}}\n"
         b += f"\n/// Sends this request through `bot`, the counterpart of `await method` in Python.\npub fn {n}.emit(move x: {n}, bot: aiogram.Bot) -> {ret} needs {{ aiogram.client.Session, std.sys.Clock }} fails {{ aiogram.Error }} {{\n    aiogram.Bot.call<{n}, {ret}>(bot, move x)?\n}}\n"
         write(f"methods/{snake(n)}.blood", "aiogram.methods", b)
-        bot += doc(m["doc"]) + f"pub fn Bot.{snake(n)}(bot: Bot, move request: aiogram.methods.{n}) -> {ret} needs {{ aiogram.client.Session, std.sys.Clock }} fails {{ aiogram.Error }} {{\n    Bot.call<aiogram.methods.{n}, {ret}>(bot, move request)?\n}}\n\n"
+        bot += doc(m["doc"]) + f"pub fn Bot.{snake(n)}(bot: Bot, move request: aiogram.methods.{n}{" = aiogram.methods." + n + " {}" if all(f["d"] is not None for f in m["fields"]) else ""}) -> {ret} needs {{ aiogram.client.Session, std.sys.Clock }} fails {{ aiogram.Error }} {{\n    Bot.call<aiogram.methods.{n}, {ret}>(bot, move request)?\n}}\n\n"
     write("client/bot_methods.blood", "aiogram", bot)
     eb = ""
     for e in D["enums"]:

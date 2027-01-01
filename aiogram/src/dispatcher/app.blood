@@ -13,7 +13,7 @@
 ///     fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
 ///         match name {
 ///             "start" => { ctx.message()?.answer("Hello!").emit(ctx.bot)?; .Done },
-///             _ => .Unhandled,
+///             _ => fail aiogram.unknown(name),
 ///         }
 ///     }
 /// }
@@ -27,11 +27,11 @@ pub shareable service App {
     fn handle(name: str, mut ctx: Context) -> Outcome fails { Error }
     /// Runs the custom filter [[Filter.Custom]] `name`. What it puts into `ctx.data` reaches the
     /// handler only if it returns `true`.
-    fn check(name: str, mut ctx: Context) -> bool fails { Error } { false }
+    fn check(name: str, mut ctx: Context) -> bool fails { Error } { fail unknown(name) }
     /// The function `name` of a magic filter: what Python passes to `F.func` or `F.cast`. It gets the
     /// value as JSON; failing with a `TypeError` or `ValueError` rejects the chain.
     fn magic(name: str, _value: std.json.Value) -> std.json.Value fails { Error } {
-        fail .Misuse { message: "no magic function is called `$name`" }
+        fail unknown(name)
     }
     /// Runs the middleware `name` around `next`. Return `next(mut ctx)` to go on, or any other
     /// outcome to stop there.

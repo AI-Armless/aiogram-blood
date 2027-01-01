@@ -118,7 +118,7 @@ fn handle_message(name: str, ctx: aiogram.Context, message: aiogram.types.Messag
             show_results(ctx, message, text)?
         },
         "language.input" => show_results(ctx, message, text)?,
-        _ => return .Unhandled,
+        _ => fail aiogram.unknown(name),
     }
     .Done
 }
@@ -133,9 +133,7 @@ fn button_message(ctx: aiogram.Context) -> aiogram.types.Message fails { aiogram
 }
 
 fn start_form(ctx: aiogram.Context) needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
-    let answer = ctx.callback_query()?.answer()
-    answer.cache_time = .Some(0)
-    let _ = answer.emit(ctx.bot)?
+    let _ = ctx.callback_query()?.answer(cache_time: .Some(0)).emit(ctx.bot)?
     let _ = button_message(ctx)?.delete_reply_markup().emit(ctx.bot)?
 }
 
@@ -154,9 +152,7 @@ fn show_results(ctx: aiogram.Context, message: aiogram.types.Message, language: 
 fn say(ctx: aiogram.Context, message: aiogram.types.Message, text: str, move markup: Option<aiogram.types.Ref<aiogram.types.ReplyMarkupUnion>> = .None)
     needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error }
 {
-    let reply = message.answer(text.clone())
-    reply.reply_markup = move markup
-    let _ = reply.emit(ctx.bot)?
+    let _ = message.answer(text.clone(), reply_markup: move markup).emit(ctx.bot)?
 }
 
 /// Rows of buttons under the field for messages.
@@ -169,7 +165,7 @@ fn no_keyboard() -> Option<aiogram.types.Ref<aiogram.types.ReplyMarkupUnion>> { 
 pub fn main() -> u8 needs { std.sys.Env } {
     provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live } {
         // There should be only one registry of scenes in a program.
-        let scenes = aiogram.fsm.SceneRegistry.new([default_scene(), name_scene(), like_bots_scene(), language_scene()]) catch { e => return bots.exit_code(.Err(e)) }
+        let scenes = aiogram.fsm.SceneRegistry.new([default_scene(), name_scene(), like_bots_scene(), language_scene()]) catch { e => return aiogram.exit_code(.Err(e)) }
         provide { App.Form, aiogram.App.Scenes(scenes) } { bots.poll(.None) }
     }
 }

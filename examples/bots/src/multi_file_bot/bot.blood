@@ -11,7 +11,7 @@ layer App.Bot: aiogram.App needs { aiogram.client.Session, std.sys.Clock } {
         match name {
             "start" => handlers.start.start(ctx)?,
             "echo" => handlers.echo.echo(ctx)?,
-            _ => return .Unhandled,
+            _ => fail aiogram.unknown(name),
         }
         .Done
     }

@@ -3,8 +3,7 @@ namespace bots
 
 /// A bot on the real network: AWS-LC for TLS, state in memory.
 pub layer Live = {
-    std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, aiogram.client.Session.Http,
-    aiogram.fsm.Storage.Memory, aiogram.fsm.EventIsolation.Disabled,
+    std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, aiogram.Live,
 }
 
 /// The bot of the token in `BOT_TOKEN`.
@@ -33,14 +32,6 @@ pub fn poll(parse_mode: Option<str> = .Some(aiogram.enums.ParseMode.HTML)) -> u8
     aiogram.App, aiogram.client.Session, aiogram.fsm.Storage, aiogram.fsm.EventIsolation,
     std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Log,
 } {
-    let bot = bot(parse_mode) catch { e => return exit_code(.Err(e)) }
-    exit_code(try aiogram.Dispatcher.new().run_polling([bot]))
-}
-
-/// Tells what the program failed with, and gives the exit code for `main`: `bots.exit_code(try serve())`.
-pub fn exit_code(result: Result<(), aiogram.Error>) -> u8 needs { std.sys.Stdio } {
-    match result {
-        .Ok(_) => 0,
-        .Err(e) => { std.sys.Stdio.eprintln("$e"); 1 },
-    }
+    let bot = bot(parse_mode) catch { e => return aiogram.exit_code(.Err(e)) }
+    aiogram.exit_code(try aiogram.Dispatcher.new().run_polling([bot]))
 }

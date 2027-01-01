@@ -25,7 +25,7 @@ layer App.EchoWebhook: aiogram.App needs { aiogram.client.Session, std.sys.Clock
             "start" => start(ctx)?,
             // The same handler as in `echo.blood`: it doesn't matter to it how the updates arrive.
             "echo" => bots.echo.echo(ctx)?,
-            _ => return .Unhandled,
+            _ => fail aiogram.unknown(name),
         }
         .Done
     }
@@ -53,5 +53,5 @@ fn serve() needs {
 }
 
 pub fn main() -> u8 needs { std.sys.Env } {
-    provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live, App.EchoWebhook } { bots.exit_code(try serve()) }
+    provide { std.sys.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}), http.Client.Reactor(bots.client_config()), bots.Live, App.EchoWebhook } { aiogram.exit_code(try serve()) }
 }

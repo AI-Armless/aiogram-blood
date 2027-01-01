@@ -25,7 +25,7 @@ priv fn scene(defaults: aiogram.client.DefaultBotProperties = aiogram.client.Def
 test "a bot is answered from the world" {
     let s = scene()?
     provide { std.sys.Clock.Fixed, Env.Of(move s.e), Conditions.None, Session.Fake, Clock.OfWorld } {
-        let me = s.bot.get_me(aiogram.methods.GetMe {})?
+        let me = s.bot.get_me()?
         assert me.id == 42 && me.is_bot
         let sent = s.bot.send_message(chat_id: id(s.alice), text: "hi")?
         assert sent.chat.id == s.alice && texts_in(s.alice) == "hi"

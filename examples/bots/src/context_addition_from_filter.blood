@@ -16,7 +16,7 @@ layer App.Hello: aiogram.App needs { std.sys.Clock } {
     fn check(name: str, mut ctx: aiogram.Context) -> bool fails { aiogram.Error } {
         match name {
             "hello" => hello_filter(mut ctx)?,
-            _ => false,
+            _ => fail aiogram.unknown(name),
         }
     }
     fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
@@ -26,7 +26,7 @@ layer App.Hello: aiogram.App needs { std.sys.Clock } {
                 // Python's `return message.answer(..)`: the request is made after the handler.
                 ctx.reply_with(ctx.message()?.answer("Hello, $user!"))?
             },
-            _ => .Unhandled,
+            _ => fail aiogram.unknown(name),
         }
     }
 }

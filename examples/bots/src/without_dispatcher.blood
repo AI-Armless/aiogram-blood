@@ -21,6 +21,6 @@ fn send(args: Args) needs { aiogram.client.Session, std.sys.Clock, std.sys.Env }
 pub fn main() -> u8 needs { std.sys.Env } {
     provide { std.sys.Host, http.Client.Reactor(bots.client_config()), bots.Live } {
         let args: Args = cli.parse_self<Args>() catch { u => return cli.report(u) }
-        bots.exit_code(try send(args))
+        aiogram.exit_code(try send(args))
     }
 }
