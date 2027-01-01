@@ -56,7 +56,7 @@ priv fn log() -> str needs { std.sim.Log } {
 
 /// What a request got.
 priv fn shown(r: Result<Option<aiogram.client.Request>, aiogram.Error>) -> str {
-    match r { .Ok(.Some(request)) => request.method.clone(), .Ok(.None) => "nothing", .Err(e) => "failed: ${e.to_text()}" }
+    match r { .Ok(.Some(request)) => request.method.clone(), .Ok(.None) => "nothing", .Err(e) => "failed: ${e.class_name()}: ${e.to_text()}" }
 }
 priv fn bot() -> aiogram.Bot fails { aiogram.Error } { aiogram.Bot.new("42:TEST")? }
 
@@ -110,7 +110,7 @@ test "a failure comes back while the request waits, and is logged in any case" {
             let _ = pause(20)
             move all
         }
-        assert got == ["failed: Kaboom", "failed: CancelHandler", "nothing"]
+        assert got == ["failed: RuntimeError: Kaboom", "failed: CancelHandler: ", "nothing"]
         let causes: u64 = 0
         for line in log().split("\n") { if line.starts_with("Cause exception while process update id=1 by bot id=42") { causes += 1 } }
         assert causes == 3
@@ -167,7 +167,7 @@ test "or cancelled, and a closed queue takes nothing" {
             q.close()
             "${shown(try q.feed(b, text_update("late")))}, ${(try q.feed_in_background(b, text_update("late"))).is_err()}"
         }
-        assert got == "failed: The webhook is shutting down, true"
+        assert got == "failed: AssertionError: The webhook is shutting down, true"
         assert log() == "start slow\ncancelled at 1000" && now() == 1000
     }
 }

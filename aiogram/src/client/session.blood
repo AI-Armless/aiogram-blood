@@ -47,7 +47,7 @@ pub shareable service Session {
 /// Refuses every request: for tests and programs that must not touch the network.
 pub layer Session.Offline: Session {
     fn send(_bot: aiogram.Bot, request: Request, _timeout: std.time.Duration) -> RawResponse fails { aiogram.Error } {
-        fail .Api(aiogram.ApiError { kind: .Network, method: request.method.clone(), message: "the session is offline" })
+        fail .Api(aiogram.ApiError { kind: .Network, method: request.method.clone(), message: "the session is offline", fields: request.fields.clone() })
     }
     fn stream(url: str, _headers: [(str, str)], _timeout: std.time.Duration, _chunk_size: u64, _on_chunk: ([u8]) -> bool) fails { aiogram.Error } {
         fail .Api(aiogram.ApiError { kind: .Network, method: "GET", message: "the session is offline: $url" })

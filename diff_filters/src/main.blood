@@ -92,7 +92,7 @@ fn show(p: aiogram.magic.Py) -> str {
         .Delta(us) => "{\"td\":$us}",
         .Match(m) => show_match(m),
         .Default(name) => "{\"default\":\"$name\"}",
-        .Error { text, .. } => "{\"error\":${show_str(text)}}",
+        .Instance(_) => "{\"instance\":${show_str(p.type_name())}}",
     }
 }
 fn show_match(m: aiogram.magic.Match) -> str {

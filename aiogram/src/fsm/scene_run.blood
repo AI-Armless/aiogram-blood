@@ -213,15 +213,12 @@ priv fn act(mut ctx: aiogram.Context, w: Wizard, action: SceneAction, data: Map<
     let result = with_wizard(mut ctx, w, merged(w.data, data), name)
     match move result {
         .Failed(e) => fail e,
-        // These are exceptions in Python. They travel as errors up to the handler, where
-        // `App.Scenes` turns them back.
-        .Skip => fail .Raised { class: SKIP.clone(), message: "" },
-        .Cancel => fail .Raised { class: CANCEL.clone(), message: "" },
+        // These are exceptions in Python.
+        .Skip => fail aiogram.skip(""),
+        .Cancel => fail aiogram.cancel(),
         _ => {},
     }
 }
-priv const SKIP: str = "SkipHandler"
-priv const CANCEL: str = "CancelHandler"
 
 /// Runs the handler `name` as a part of the scene, with `data` as its `ctx.data`.
 priv fn with_wizard(mut ctx: aiogram.Context, w: Wizard, move data: Map<str, std.json.Value>, name: str) -> aiogram.Outcome needs { aiogram.App } {
@@ -340,11 +337,12 @@ priv const MIDDLEWARE: str = "SceneRegistry"
 priv fn attach_scenes(r: SceneRegistry, mut dp: aiogram.Router) {
     for event_type in aiogram.event_types() {
         // First of all: Python does this around the whole update.
-        let _ = on_observer(mut dp, event_type, { mut o =>
+        if event_type == "error" { continue }
+        dp.observe(event_type) { mut o =>
             let all: Vec<str> = [MIDDLEWARE.clone()]
             for m in o.outer_middlewares { all.push(m.clone()) }
             o.outer_middlewares = move all
-        })
+        }
     }
     for s in r.scenes { if s.router is .Some(router) { dp.include_router(router.clone()) } }
 }
@@ -364,13 +362,7 @@ priv fn check_scene_state(name: str, ctx: aiogram.Context) -> Option<bool> {
 
 /// `App.handle` of [[aiogram.App.Scenes]].
 priv fn handle_scene(r: SceneRegistry, name: str, mut ctx: aiogram.Context) -> aiogram.Outcome needs { aiogram.App, Storage, std.Log } {
-    let result = handle_scene_or_fail(r, name, mut ctx) catch { e => .Failed(e) }
-    // What an action returned to stop the handler that ran it, see `act`.
-    match result {
-        .Failed(.Raised { class, .. }) if class == SKIP => .Skip,
-        .Failed(.Raised { class, .. }) if class == CANCEL => .Cancel,
-        _ => move result,
-    }
+    handle_scene_or_fail(r, name, mut ctx) catch { e => .Failed(e) }
 }
 priv fn handle_scene_or_fail(r: SceneRegistry, name: str, mut ctx: aiogram.Context) -> aiogram.Outcome needs { aiogram.App, Storage, std.Log } fails { aiogram.Error } {
     if name.starts_with(ENTER) {

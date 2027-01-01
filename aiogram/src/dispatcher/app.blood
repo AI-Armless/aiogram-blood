@@ -58,14 +58,18 @@ pub enum Outcome {
     Unhandled,
     /// The handler refused it: other routers of this branch aren't asked (`REJECTED`).
     Rejected,
-    /// Try the next handler (`raise SkipHandler`).
+    /// Try the next handler (`raise SkipHandler`). Code that can't return an outcome fails with [[skip]].
     Skip,
-    /// Stop processing (`raise CancelHandler`).
+    /// Stop processing (`raise CancelHandler`), see also [[cancel]].
     Cancel,
     /// A handler, filter or middleware failed. Middlewares see it; error handlers get it last.
     Failed(Error),
 }
 pub fn Outcome.is_handled(o: Outcome) -> bool { !(o is .Unhandled) }
+/// Whether it is `raise SkipHandler`: [[Outcome.Skip]] or a failure of that class ([[skip]]).
+pub fn Outcome.is_skip(o: Outcome) -> bool { match o { .Skip => true, .Failed(e) => e.is_a("SkipHandler"), _ => false } }
+/// Whether it is `raise CancelHandler`: [[Outcome.Cancel]] or a failure of that class ([[cancel]]).
+pub fn Outcome.is_cancel(o: Outcome) -> bool { match o { .Cancel => true, .Failed(e) => e.is_a("CancelHandler"), _ => false } }
 
 /// The chat, user and topic an update belongs to (`EventContext`).
 pub struct EventContext {
@@ -79,12 +83,24 @@ pub struct EventContext {
 pub fn EventContext.user_id(c: EventContext) -> Option<i64> { match c.user { .Some(u) => .Some(types.Ref.view(u).id), .None => .None } }
 pub fn EventContext.chat_id(c: EventContext) -> Option<i64> { match c.chat { .Some(u) => .Some(types.Ref.view(u).id), .None => .None } }
 
+/// What an update knows of the dispatcher it goes through (`data["dispatcher"]`).
+pub struct DispatcherInfo {
+    pub name: str,
+    pub fsm: FsmConfig = FsmConfig {},
+    /// `dispatcher["key"]`: the workflow data without what this update added.
+    pub workflow_data: Map<str, std.json.Value> = Map.new(),
+}
+
 /// The handler an inner middleware or filter runs for.
 pub struct HandlerInfo { pub name: str, pub flags: Map<str, std.json.Value> }
 
 /// One update on its way through the routers: Python's `event` and `data` together.
 pub struct Context {
     pub bot: Bot,
+    /// All bots of this polling (`bots`); empty when the update came another way.
+    pub bots: Vec<Bot> = [],
+    /// `.None` when the event doesn't come from a dispatcher.
+    pub dispatcher: Option<DispatcherInfo> = .None,
     pub update: types.Update,
     /// The update as Telegram sent it, unknown fields included.
     pub raw: std.json.Value,
@@ -122,6 +138,17 @@ pub fn Context.stop_polling(mut c: Context) fails { Error } {
     c.polling = .Requested
 }
 
+/// The FSM context of another user or chat, by the strategy of the dispatcher
+/// (`dispatcher.fsm.resolve_context(bot, chat_id, user_id)`); `.None` when neither is given.
+pub fn Context.fsm_of(
+    c: Context, chat_id: Option<i64>, user_id: Option<i64>, thread_id: Option<i64> = .None, business_connection_id: Option<str> = .None,
+    destiny: str = fsm.DEFAULT_DESTINY, is_guest: bool = false,
+) -> Option<fsm.FSMContext> {
+    let config = match c.dispatcher { .Some(d) => d.fsm.clone(), .None => FsmConfig {} }
+    let key = config.resolve_key(c.bot.id(), chat_id, user_id, thread_id, business_connection_id, destiny, is_guest)
+    match move key { .Some(k) => .Some(fsm.FSMContext { key: move k }), .None => .None }
+}
+
 /// Changes the answer that [[utils.callback_answer.CallbackAnswerMiddleware]] sends, as
 /// `ctx.edit_callback_answer() { mut a => a.set_text(.Some("Saved"))? }?`. Fails with `.Misuse` when
 /// there is no such middleware around, or the query is answered already.
@@ -152,6 +179,11 @@ pub fn Context.reply_with<M: methods.TelegramMethod + std.Json>(c: Context, move
 pub fn Context.event_value(c: Context) -> view std.json.Value from { c } {
     if c.event_type == "update" || c.event_type == "error" { return c.raw }
     match c.raw.get_view(c.event_type) { .Some(v) => v, .None => c.raw }
+}
+
+/// The event as a `T`, meant for events of your own; fails with a `ValidationError` when it isn't one.
+pub fn Context.event_as<T: std.Json>(c: Context) -> T fails { Error } {
+    std.json.decode<T>(std.json.encode(c.event_value())) catch { bad => fail .Raised { class: "ValidationError", message: bad.format() } }
 }
 
 /// What startup and shutdown callbacks get.

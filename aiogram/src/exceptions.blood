@@ -17,7 +17,9 @@ pub enum Error {
     /// Any other exception, named as in Python: one of your own, or `ValueError` and the like raised
     /// by the library ([[raised]], [[skip]], [[cancel]]). `bases` are the classes it inherits from, for
     /// [[filters.ExceptionTypeFilter]]; those of Python's and aiogram's own classes are known.
-    Raised { class: str, message: str, bases: Vec<str> = [] },
+    /// `data` are attributes of the exception, for the error handler and for magic filters
+    /// (`F.exception.code`).
+    Raised { class: str, message: str, bases: Vec<str> = [], data: Map<str, std.json.Value> = Map.new() },
 }
 
 /// The subclass of `TelegramAPIError` that Python would raise.
@@ -42,6 +44,8 @@ pub struct ApiError {
     /// The Bot API method, such as `sendMessage`.
     pub method: str,
     pub message: str,
+    /// The parameters of the request that failed, as they were sent; files aren't among them.
+    pub fields: Vec<(str, std.json.Value)> = [],
 }
 
 /// Python class name of the error.
@@ -61,7 +65,8 @@ pub fn ApiErrorKind.class_name(k: ApiErrorKind) -> str {
         .EntityTooLarge => "TelegramEntityTooLarge",
     }
 }
-priv fn ApiErrorKind.url(k: ApiErrorKind) -> Option<str> {
+/// Where Telegram explains the error (`TelegramAPIError.url`).
+pub fn ApiErrorKind.url(k: ApiErrorKind) -> Option<str> {
     match k {
         .RetryAfter { .. } => .Some("https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this"),
         .MigrateToChat { .. } => .Some("https://core.telegram.org/bots/api#responseparameters"),
@@ -113,14 +118,20 @@ pub fn Error.class_name(e: Error) -> str {
     }
 }
 
+/// `isinstance(error, class)`, by the name of the class: a `TelegramRetryAfter` is a
+/// `TelegramAPIError`, and everything is an `Exception`.
+pub fn Error.is_a(e: Error, class: str) -> bool { filters.class_names(e).contains(class) }
+
 /// The text Python's `str(error)` gives.
 pub fn ApiError.to_text(e: ApiError) -> str {
-    let label = if e.kind is .Network | .EntityTooLarge { "HTTP Client says" } else { "Telegram server says" }
+    let label = e.label()
     match e.kind.url() {
         .Some(url) => "$label - ${e.message}\n(background on this error at: $url)",
         .None => "$label - ${e.message}",
     }
 }
+/// `TelegramAPIError.label`: who refused.
+pub fn ApiError.label(e: ApiError) -> str { if e.kind is .Network | .EntityTooLarge { "HTTP Client says" } else { "Telegram server says" } }
 pub fn Error.to_text(e: Error) -> str {
     match e {
         .Api(a) => a.to_text(),

@@ -98,6 +98,8 @@ priv fn Dispatcher.workflow(dp: Dispatcher, extra: Map<str, std.json.Value>) -> 
     move all
 }
 
+priv fn Dispatcher.info(dp: Dispatcher) -> DispatcherInfo { DispatcherInfo { name: dp.router.name.clone(), fsm: dp.fsm.clone(), workflow_data: dp.data.clone() } }
+
 // Updates
 
 /// Handles one update. `data` is added to the workflow data. An error that no error handler took
@@ -130,11 +132,13 @@ pub fn Dispatcher.feed_raw_update(
 
 priv fn run_update(
     dp: Dispatcher, bot: Bot, move update: types.Update, move raw: std.json.Value, data: Map<str, std.json.Value>, polling: PollingStop,
+    bots: [Bot] = [],
 ) -> (Outcome, PollingStop) needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log } {
     let timer = std.time.Timer.start()
     let id = update.update_id
     let ctx = Context {
         bot: bot.clone(), update: move update, raw: move raw, event_type: "update", data: dp.workflow(data), polling,
+        bots: bots.to_vec(), dispatcher: .Some(dp.info()),
     }
     let outcome = dp.through_errors(mut ctx)
     let word = if outcome is .Unhandled | .Failed(_) | .Skip | .Cancel { "not handled" } else { "handled" }
@@ -144,7 +148,7 @@ priv fn run_update(
 
 /// The update and its JSON, or `.None` after reporting one that can't be read.
 priv fn validate_update(
-    dp: Dispatcher, bot: Bot, text: str, data: Map<str, std.json.Value>,
+    dp: Dispatcher, bot: Bot, text: str, data: Map<str, std.json.Value>, bots: [Bot] = [],
 ) -> Option<(types.Update, std.json.Value)> needs { App, client.Session, std.sys.Clock, std.Log } {
     let raw: std.json.Value = std.json.Value.parse(text) ?? .Null
     let reason = ""
@@ -166,7 +170,7 @@ priv fn validate_update(
     let .Some(update_id) = id else { return .None }
     let ctx = Context {
         bot: bot.clone(), update: types.Update { update_id }, raw: move raw, event_type: "error",
-        error: .Some(types.Ref.new(move failure)), data: dp.workflow(data),
+        error: .Some(types.Ref.new(move failure)), data: dp.workflow(data), bots: bots.to_vec(), dispatcher: .Some(dp.info()),
     }
     let answer = dp.router.propagate_event("error", [], mut ctx)
     // The update is skipped anyway: a failing error handler must not make Telegram send it again.
@@ -182,7 +186,8 @@ priv fn Dispatcher.through_errors(dp: Dispatcher, mut ctx: Context) -> Outcome
     needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log }
 {
     let result = dp.through_user_context(mut ctx)
-    if result is .Failed(e) {
+    // Like the exceptions of Python, these two go past the error handlers.
+    if result is .Failed(e) && !result.is_skip() && !result.is_cancel() {
         ctx.error = .Some(types.Ref.new(e.clone()))
         ctx.event_type = "error"
         let answer = dp.router.propagate_event("error", [], mut ctx)

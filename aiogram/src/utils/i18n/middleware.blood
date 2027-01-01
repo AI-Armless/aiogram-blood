@@ -91,46 +91,11 @@ pub fn FSMI18nMiddleware.set_locale(m: FSMI18nMiddleware, i18n: I18n, mut ctx: a
 /// Registers the middleware `name` around every event type of `router` but those in `exclude`. The
 /// program's `App.around` has to run one of the middlewares above for that name.
 pub fn setup(mut router: aiogram.Router, name: str, exclude: [str] = []) {
-    for event in aiogram.event_types() {
+    let all = aiogram.event_types()
+    for own in router.custom.keys_view() { all.push(own.clone()) }
+    for event in all {
         let skip = false
         for e in exclude { if e == event { skip = true } }
-        if !skip { let _ = add_outer(mut router, event, name) }
+        if !skip { router.observe(event) { mut o => o.outer_middleware(name) } }
     }
-}
-/// Returns whether the router has such an event type.
-priv fn add_outer(mut r: aiogram.Router, event: str, name: str) -> bool {
-    match event {
-        "message" => r.message.outer_middleware(name),
-        "edited_message" => r.edited_message.outer_middleware(name),
-        "channel_post" => r.channel_post.outer_middleware(name),
-        "edited_channel_post" => r.edited_channel_post.outer_middleware(name),
-        "inline_query" => r.inline_query.outer_middleware(name),
-        "chosen_inline_result" => r.chosen_inline_result.outer_middleware(name),
-        "callback_query" => r.callback_query.outer_middleware(name),
-        "shipping_query" => r.shipping_query.outer_middleware(name),
-        "pre_checkout_query" => r.pre_checkout_query.outer_middleware(name),
-        "poll" => r.poll.outer_middleware(name),
-        "poll_answer" => r.poll_answer.outer_middleware(name),
-        "my_chat_member" => r.my_chat_member.outer_middleware(name),
-        "chat_member" => r.chat_member.outer_middleware(name),
-        "chat_join_request" => r.chat_join_request.outer_middleware(name),
-        "message_reaction" => r.message_reaction.outer_middleware(name),
-        "message_reaction_count" => r.message_reaction_count.outer_middleware(name),
-        "chat_boost" => r.chat_boost.outer_middleware(name),
-        "removed_chat_boost" => r.removed_chat_boost.outer_middleware(name),
-        "deleted_business_messages" => r.deleted_business_messages.outer_middleware(name),
-        "business_connection" => r.business_connection.outer_middleware(name),
-        "edited_business_message" => r.edited_business_message.outer_middleware(name),
-        "business_message" => r.business_message.outer_middleware(name),
-        "purchased_paid_media" => r.purchased_paid_media.outer_middleware(name),
-        "guest_message" => r.guest_message.outer_middleware(name),
-        "managed_bot" => r.managed_bot.outer_middleware(name),
-        "subscription" => r.subscription.outer_middleware(name),
-        "stopped_message_generation" => r.stopped_message_generation.outer_middleware(name),
-        "widget_query" => r.widget_query.outer_middleware(name),
-        "shared_widget_query" => r.shared_widget_query.outer_middleware(name),
-        "error" => r.error.outer_middleware(name),
-        _ => return false,
-    }
-    true
 }

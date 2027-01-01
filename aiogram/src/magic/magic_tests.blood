@@ -139,6 +139,20 @@ test "error handlers see the update and the exception" {
         assert aiogram.Filter.check(.Magic(aiogram.magic.F.path("update.message.text").eq("ab")), mut ctx)?
         assert aiogram.Filter.check(.Magic(aiogram.magic.F.path("exception.retry_after").eq(3i64)), mut ctx)?
         assert aiogram.Filter.check(.Magic(aiogram.magic.F.path("exception").cast(.Str).contains("slow down")), mut ctx)?
+        let asked = [("label", "Telegram server says"), ("message", "slow down"), ("method.__api_method__", "sendMessage")]
+        for a in asked { assert aiogram.Filter.check(.Magic(aiogram.magic.F.path("exception.${a.0}").eq(a.1.clone())), mut ctx)? }
+        assert aiogram.Filter.check(.Magic(aiogram.magic.F.path("exception.url").startswith("https://core.telegram.org/bots/faq")), mut ctx)?
+        ctx.error = .Some(aiogram.types.Ref.new(aiogram.Error.Api(aiogram.ApiError { kind: .BadRequest, method: "sendMessage", message: "no", fields: [("chat_id", std.json.Value.from_i64(7))] })))
+        assert aiogram.Filter.check(.Magic(aiogram.magic.F.path("exception.method.chat_id").eq(7i64)), mut ctx)?
+        assert aiogram.Filter.check(.Magic(aiogram.magic.F.path("exception.method.message_thread_id").is_none()), mut ctx)?
+        assert !aiogram.Filter.check(.Magic(aiogram.magic.F.path("exception.method.nope").is_none()), mut ctx)?
+        assert !aiogram.Filter.check(.Magic(aiogram.magic.F.path("exception.retry_after")), mut ctx)?
+        assert (try aiogram.Filter.check(.Magic(aiogram.magic.F.path("exception.args")), mut ctx)) is .Err(.Raised { class: "NotImplementedError", .. })
+        // Attributes of an exception of one's own.
+        let data: Map<str, std.json.Value> = Map.new()
+        data.insert("code", std.json.Value.from_i64(5))
+        ctx.error = .Some(aiogram.types.Ref.new(aiogram.Error.Raised { class: "PaymentError", message: "too little", data: move data }))
+        assert aiogram.Filter.check(.Magic(aiogram.magic.F.path("exception.code").eq(5i64)), mut ctx)?
     }
 }
 

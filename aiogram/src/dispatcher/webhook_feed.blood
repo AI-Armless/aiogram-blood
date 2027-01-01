@@ -132,8 +132,8 @@ priv fn Dispatcher.handle_webhook_job(dp: Dispatcher, q: WebhookQueue)
     let answer: WebhookAnswer = match move outcome {
         .Reply(request) => .Ready(.Some(request)),
         .Failed(e) => .Broken(e),
-        .Skip => .Broken(.Misuse { message: "SkipHandler" }),
-        .Cancel => .Broken(.Misuse { message: "CancelHandler" }),
+        .Skip => .Broken(skip("")),
+        .Cancel => .Broken(cancel()),
         _ => .Ready(.None),
     }
     let late: Option<WebhookAnswer> = match move reply {

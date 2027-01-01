@@ -114,7 +114,7 @@ pub fn Dispatcher.start_polling(dp: Dispatcher, bots: [Bot], options: PollingOpt
         let _ = dp.polling.runs.fetch_add(1, .AcqRel)
     }
     let watched: Vec<std.sys.Signal> = if options.handle_signals { [.Term, .Int] } else { [] }
-    let signals: std.sys.SignalWatcher = std.sys.Signals.open(watched) catch { e => fail .Misuse { message: "Can't watch signals: $e" } }
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open(watched) catch { e => fail .Raised { class: "RuntimeError", message: "Can't watch signals: $e" } }
     defer close_signals(move signals)
     dp.emit_startup(bots, options.data)?
     std.Log.log(.Info, loggers.DISPATCHER, "Start polling")
@@ -187,7 +187,7 @@ priv fn Dispatcher.poll_bots(dp: Dispatcher, bots: [Bot], options: PollingOption
     }
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for i in 0..bots.len() { tasks.push_linear(fork { dp.poll_bot(bots[i], i, options, allowed, run) }) }
+        for i in 0..bots.len() { tasks.push_linear(fork { dp.poll_bot(bots, i, options, allowed, run) }) }
         let failure: Option<Error> = .None
         loop {
             let one = run.ended.recv_timeout(std.time.millis(GLANCE_MS).ns.to_u64())
@@ -210,16 +210,17 @@ priv fn Dispatcher.poll_bots(dp: Dispatcher, bots: [Bot], options: PollingOption
     }
 }
 
-priv fn Dispatcher.poll_bot(dp: Dispatcher, bot: Bot, index: u64, options: PollingOptions, allowed: Option<Vec<str>>, run: Run)
+priv fn Dispatcher.poll_bot(dp: Dispatcher, bots: [Bot], index: u64, options: PollingOptions, allowed: Option<Vec<str>>, run: Run)
     needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log, std.tasks.Tasks }
 {
-    let failure: Option<Error> = try { dp.listen(bot, index, options, allowed, run)?; .None } catch { e => .Some(e) }
+    let failure: Option<Error> = try { dp.listen(bots, index, options, allowed, run)?; .None } catch { e => .Some(e) }
     let _ = run.ended.try_send(Ended { failure: move failure })
 }
 
-priv fn Dispatcher.listen(dp: Dispatcher, bot: Bot, index: u64, options: PollingOptions, allowed: Option<Vec<str>>, run: Run)
+priv fn Dispatcher.listen(dp: Dispatcher, bots: [Bot], index: u64, options: PollingOptions, allowed: Option<Vec<str>>, run: Run)
     needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log, std.tasks.Tasks } fails { Error }
 {
+    let bot = bots[index]
     let me = bot.me()?
     let who = "@${me.username ?? "None"} id=${bot.id()} - ${utils.quoted(me.first_name)}"
     std.Log.log(.Info, loggers.DISPATCHER, "Run polling for bot $who")
@@ -245,7 +246,7 @@ priv fn Dispatcher.listen(dp: Dispatcher, bot: Bot, index: u64, options: Polling
         }
         for polled in move batch {
             let Polled { update_id, text } = move polled
-            if !dp.take(bot, index, move text, options, run) { return }
+            if !dp.take(bots, index, move text, options, run) { return }
             // Asking for updates from here on tells Telegram that the earlier ones have arrived.
             offset = .Some(update_id + 1)
         }
@@ -264,11 +265,11 @@ priv fn get_updates(bot: Bot, offset: Option<i64>, polling_timeout: i64, allowed
 priv fn told_to_end() -> bool needs { std.tasks.Tasks } { (try std.tasks.sleep(std.time.nanos(0))) is .Err(_) }
 
 /// Starts handling an update, or handles it. `false` when polling stopped first.
-priv fn Dispatcher.take(dp: Dispatcher, bot: Bot, index: u64, move text: str, options: PollingOptions, run: Run) -> bool
+priv fn Dispatcher.take(dp: Dispatcher, bots: [Bot], index: u64, move text: str, options: PollingOptions, run: Run) -> bool
     needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log, std.tasks.Tasks }
 {
     if !options.handle_as_tasks {
-        dp.process(bot, text, options.data)
+        dp.process(bots, index, text, options.data)
         return !told_to_end()
     }
     if options.tasks_concurrency_limit is .Some(_) {
@@ -318,18 +319,19 @@ priv fn Dispatcher.handle_job(dp: Dispatcher, bots: [Bot], options: PollingOptio
 {
     let .Ok(job) = run.inbox.try_recv() else { return }
     let bot = job.bot
-    dp.process(bots[bot], job.text, options.data)
+    dp.process(bots, bot, job.text, options.data)
     if options.tasks_concurrency_limit is .Some(_) { run.permits[bot].release(1) }
     let _ = run.active.fetch_sub(1, .AcqRel)
 }
 
 /// Handles an update and makes the request its handler returned (`_process_update`).
-priv fn Dispatcher.process(dp: Dispatcher, bot: Bot, text: str, data: Map<str, std.json.Value>)
+priv fn Dispatcher.process(dp: Dispatcher, bots: [Bot], index: u64, text: str, data: Map<str, std.json.Value>)
     needs { App, client.Session, std.sys.Clock, fsm.Storage, fsm.EventIsolation, std.Log }
 {
-    let .Some((update, raw)) = validate_update(dp, bot, text, data) else { return }
+    let bot = bots[index]
+    let .Some((update, raw)) = validate_update(dp, bot, text, data, bots) else { return }
     let id = update.update_id
-    let (outcome, asked) = run_update(dp, bot, move update, move raw, data, .Running)
+    let (outcome, asked) = run_update(dp, bot, move update, move raw, data, .Running, bots)
     log_failure(outcome, id, bot)
     if outcome is .Reply(request) {
         silent_call_request(bot, request) catch { e => log_failure(.Failed(e), id, bot) }

@@ -19,6 +19,7 @@ pub struct FilterSpec {
     pub kind: str,
     pub name: str = "",
     pub of: Vec<FilterSpec> = [],
+    pub value: std.json.Value = .Null,
 }
 @derive(std.Json)
 pub struct HandlerSpec { pub name: str, pub filters: Vec<FilterSpec> = [], pub flags: Map<str, std.json.Value> = Map.new() }
@@ -52,6 +53,9 @@ pub struct Case {
     pub isolation: Act = Act {},
     /// The update as text, invalid ones included.
     pub update: str = "",
+    /// An event of one's own for `custom`, and its name.
+    pub event: std.json.Value = .Null,
+    pub event_type: str = "",
     pub skip_events: Vec<str> = [],
     /// What an IP filter allows, and what is asked.
     pub allow: Vec<str> = [],
@@ -79,7 +83,7 @@ priv fn context_text(e: aiogram.EventContext) -> str {
 priv fn seen(ctx: aiogram.Context) -> str {
     let handler = match ctx.handler { .Some(h) => "${h.name}{${sorted_json(h.flags)}}", .None => "None" }
     let state = match ctx.state { .Some(s) => key_text(s.key), .None => "None" }
-    let error = match aiogram.types.peek(ctx.error) { .Some(e) => e.to_text(), .None => "None" }
+    let error = match aiogram.types.peek(ctx.error) { .Some(e) => "${e.class_name()}: ${e.to_text()}", .None => "None" }
     "${ctx.event_type} [${sorted_json(ctx.data)}] router=${ctx.router} handler=$handler state=$state raw=${show_text(ctx.raw_state)} ctx=${context_text(ctx.event_context)} error=$error"
 }
 priv fn shown(o: aiogram.Outcome) -> str {
@@ -89,9 +93,9 @@ priv fn shown(o: aiogram.Outcome) -> str {
         .Value(v) => "value ${std.json.encode(v)}",
         .Unhandled => "unhandled",
         .Rejected => "rejected",
-        .Skip => "raise skip",
-        .Cancel => "raise cancel",
-        .Failed(e) => "raise ${e.to_text()}",
+        .Skip => "raise SkipHandler: ",
+        .Cancel => "raise CancelHandler: ",
+        .Failed(e) => "raise ${e.class_name()}: ${e.to_text()}",
     }
 }
 priv fn note(line: str) needs { std.Log } { std.Log.log(.Info, "trace", line) }
@@ -109,6 +113,9 @@ priv fn produce(out: str, name: str, ctx: aiogram.Context) -> aiogram.Outcome ne
         "rejected" => .Rejected,
         "skip" => .Skip,
         "cancel" => .Cancel,
+        "fail_skip" => { fail aiogram.skip("$name") },
+        "fail_cancel" => { fail aiogram.cancel("$name") },
+        "value_error" => { fail aiogram.raised("ValueError", "bad $name") },
         _ => { fail .Raised { class: "RuntimeError", message: "boom $name" } },
     }
 }
@@ -140,7 +147,7 @@ layer App.Tree(move c: Case): aiogram.App needs { std.Log, std.sys.Clock } {
         note("filter $name ${seen(ctx)}")
         let a = act_of(c, name)
         match a.r#do {
-            "raise" => { fail .Raised { class: "RuntimeError", message: "boom $name" } },
+            "raise" => { let _ = produce(a.out, name, ctx)?; true },
             "fail" => { change(a, mut ctx); false },
             "has" => ctx.data.contains(a.key),
             "raw_state" => ctx.raw_state is .Some(s) && s == a.key,
@@ -189,6 +196,8 @@ priv fn filter_of(f: FilterSpec) -> aiogram.Filter {
         "and" => .And([filter_of(x) for x in f.of]),
         "or" => .Or([filter_of(x) for x in f.of]),
         "not" => aiogram.invert_f(filter_of(f.of[0])),
+        "data" => .MagicData(aiogram.magic.F.path(f.name).eq(f.value.clone())),
+        "error" => aiogram.filters.exception_type(f.name),
         _ => .Custom(f.name.clone()),
     }
 }
@@ -201,14 +210,7 @@ priv fn fill_observer(s: ObserverSpec, mut o: aiogram.Observer) {
 priv fn fill(s: RouterSpec, mut r: aiogram.Router) {
     for event in s.observers.keys_view() {
         let .Some(o) = s.observers.get_view(event) else { continue }
-        match event {
-            "message" => fill_observer(o, mut r.message),
-            "edited_message" => fill_observer(o, mut r.edited_message),
-            "callback_query" => fill_observer(o, mut r.callback_query),
-            "poll" => fill_observer(o, mut r.poll),
-            "error" => fill_observer(o, mut r.error),
-            _ => {},
-        }
+        r.observe(event) { mut own => fill_observer(o, mut own) }
     }
     for n in s.startup { r.startup.push(n.clone()) }
     for n in s.shutdown { r.shutdown.push(n.clone()) }
@@ -273,8 +275,13 @@ priv fn run_case(c: Case, bot: aiogram.Bot) -> Vec<str> needs { std.sys.Clock } 
                 let result = dp.feed_raw_update(bot, c.update, c.kwargs)
                 note("result ${shown(result)}")
             },
-            "startup" => try { dp.emit_startup([bot.clone(), bot.clone()], c.kwargs)?; note("result ok") } catch { e => note("result raise ${e.to_text()}") },
-            "shutdown" => try { dp.emit_shutdown([bot.clone()], c.kwargs)?; note("result ok") } catch { e => note("result raise ${e.to_text()}") },
+            "custom" => {
+                let ctx = aiogram.Context { bot: bot.clone(), update: aiogram.types.Update { update_id: 1 }, raw: .Null, event_type: "", data: c.kwargs.clone() }
+                let result = dp.router.propagate_custom_event(c.event_type, c.event, mut ctx)
+                note("result ${shown(result)}")
+            },
+            "startup" => try { dp.emit_startup([bot.clone(), bot.clone()], c.kwargs)?; note("result ok") } catch { e => note("result raise ${e.class_name()}: ${e.to_text()}") },
+            "shutdown" => try { dp.emit_shutdown([bot.clone()], c.kwargs)?; note("result ok") } catch { e => note("result raise ${e.class_name()}: ${e.to_text()}") },
             "context" => {
                 let event = aiogram.EventContext.of_update(std.json.decode<aiogram.types.Update>(c.update)?)
                 let user = match aiogram.types.peek(event.user) { .Some(u) => std.json.encode(u), .None => "None" }

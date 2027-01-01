@@ -23,7 +23,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.sys
                 aiogram.Error.Token { message } => told(.Token { message: message.clone() }),
                 aiogram.Error.File { path, message, class } => told(.File { path: path.clone(), message: message.clone(), class: class.clone() }),
                 aiogram.Error.Misuse { message } => told(.Misuse { message: message.clone() }),
-                aiogram.Error.Raised { class, message, bases } => told(.Raised { class: class.clone(), message: message.clone(), bases: bases.clone() }),
+                aiogram.Error.Raised { class, message, bases, .. } => told(.Raised { class: class.clone(), message: message.clone(), bases: bases.clone() }),
             }
             out.push_str(std.json.encode(answer))
             out.push_byte('\n')

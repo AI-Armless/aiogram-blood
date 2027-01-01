@@ -281,6 +281,45 @@ test "handlers get the state, and no lock is taken without FSM" {
     }
 }
 
+test "skipping from a filter leaves the routers, and no error handler sees it" {
+    let r = one_handler("text.1")
+    r.message.filter(.Custom("skipping.1"))
+    r.error.register("error.1")
+    provide { World, Storage.Same(.None), aiogram.engine_tests.App.Named(move r) } {
+        let dp = aiogram.Dispatcher.new()
+        assert dp.feed_update(bot()?, aiogram.engine_tests.message_update("test")?) is .Unhandled
+        // A handler of the dispatcher itself is next.
+        dp.update.register("cancelling.1")
+        assert dp.feed_raw_update(bot()?, TEXT).is_cancel()
+        assert records().ends_with("error aiogram.event: Cause exception while process update id=42 by bot id=42\nCancelHandler: enough")
+    }
+}
+
+test "what handlers know of the dispatcher" {
+    provide { World, Storage.Same(.Some("Form:name")), App.Asking } {
+        let dp = aiogram.Dispatcher.new(aiogram.DispatcherOptions { name: "main", fsm: aiogram.FsmConfig { strategy: .GlobalUser } })
+        dp.put("limit", 5i64)
+        let data: Map<str, std.json.Value> = Map.new()
+        data.insert("limit", .Null)
+        // `fsm_of` follows the strategy: the chat is that of the user.
+        assert dp.feed_update(bot()?, aiogram.engine_tests.message_update("test")?, data) is .Value(.Str(s)) && s == "main 0 9:9"
+    }
+}
+layer App.Asking: aiogram.App {
+    fn routes(mut dp: aiogram.Router) {
+        let rules: Vec<aiogram.Filter> = [
+            .MagicData(aiogram.magic.F.path("dispatcher.name").eq("main")), .MagicData(aiogram.magic.F.path("dispatcher.workflow_data").key("limit").eq(5i64)), .MagicData(aiogram.magic.F.path("state.key.user_id").eq(42i64)),
+            .MagicData(aiogram.magic.F.path("event_router.name").eq("main")), .MagicData(aiogram.magic.F.path("fsm_storage")), .MagicData(aiogram.magic.F.path("state.key").cast(.Str).contains("chat_id=42, user_id=42, thread_id=None")),
+        ]
+        dp.message.register("bots", [.MagicData(aiogram.magic.F.path("bots").len().gt(0i64))])
+        dp.message.register("ask", move rules)
+    }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome {
+        let key = match ctx.fsm_of(.Some(1), .Some(9)) { .Some(c) => "${c.key.chat_id}:${c.key.user_id}", .None => "none" }
+        .Value(.Str(match ctx.dispatcher { .Some(d) => "${d.name} ${ctx.bots.len()} $key", .None => name.clone() }))
+    }
+}
+
 test "stop_polling is for updates that came from polling" {
     let ctx = aiogram.engine_tests.message_context()?
     assert (try ctx.stop_polling()) is .Err(.Raised { message, .. }) && message == "Polling is not started"

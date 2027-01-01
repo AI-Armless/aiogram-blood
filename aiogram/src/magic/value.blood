@@ -23,8 +23,22 @@ pub enum Py {
     Match(Match),
     /// Python's `Default("name")`, the value of a field that stands for a setting of the bot.
     Default(str),
-    /// The exception of an error event: its text and its attributes.
-    Error { text: str, names: Vec<str>, values: Vec<Py> },
+    /// An object of Python that isn't a Telegram object: the bot, a router, an exception.
+    Instance(Box<Instance>),
+}
+/// What is known about an object of Python.
+pub struct Instance {
+    pub class: str,
+    /// `str(object)` and `repr(object)`, when this port can tell.
+    pub text: Option<str> = .None,
+    pub repr: Option<str> = .None,
+    pub names: Vec<str>,
+    pub values: Vec<Py>,
+    /// How many of the attributes, from the first one, are the fields of a dataclass: its text shows them.
+    pub fields: u64 = 0,
+    /// Names of attributes that only Python has, each with a space before and after it. Reading one is an
+    /// error, not a rejection.
+    pub hidden: str = "",
 }
 @derive(Copy, Eq, Show)
 pub enum SeqKind {
@@ -192,7 +206,7 @@ pub fn Py.to_json(p: Py) -> std.json.Value {
         .DateTime(us) => if us % 1_000_000 == 0 { std.json.Value.from_i64(us / 1_000_000) } else { std.json.Value.from_f64(us.to_f64() / 1_000_000.0) },
         .Delta(us) => std.json.Value.from_f64(us.to_f64() / 1_000_000.0),
         .Match(m) => std.json.Value.parse(std.json.encode(m)) ?? .Null,
-        .Error { text, .. } => .Str { value: text.clone() },
+        .Instance(i) => instance_json(i.view()),
     }
 }
 priv fn key_text(k: Py) -> str { match k { .Str(s) => s.clone(), _ => text(k) ?? "" } }
@@ -204,7 +218,7 @@ pub fn Py.type_name(p: Py) -> str {
         .Seq { kind, .. } => match kind { .List => "list", .Tuple => "tuple", .Set => "set", .Keys => "dict_keys", .Items => "dict_items", .Values => "dict_values", .Iter => "callable_iterator" },
         .Dict { attrs, .. } => if attrs { "AttrDict" } else { "dict" },
         .Object { kind, .. } => name_of(kind),
-        .DateTime(_) => "datetime.datetime", .Delta(_) => "datetime.timedelta", .Match(_) => "re.Match", .Default(_) => "Default", .Error { .. } => "Exception",
+        .DateTime(_) => "datetime.datetime", .Delta(_) => "datetime.timedelta", .Match(_) => "re.Match", .Default(_) => "Default", .Instance(i) => i.view().class.clone(),
     }
 }
 
@@ -219,7 +233,7 @@ pub fn Py.is_truthy(p: Py) -> bool {
         .Seq { kind, items } => kind == .Iter || !items.is_empty(),
         .Dict { keys, .. } => !keys.is_empty(),
         .Delta(us) => us != 0,
-        .Object { .. } | .DateTime(_) | .Match(_) | .Default(_) | .Error { .. } => true,
+        .Object { .. } | .DateTime(_) | .Match(_) | .Default(_) | .Instance(_) => true,
     }
 }
 
@@ -302,7 +316,13 @@ priv fn own_attr(v: Py, name: str) -> Found from { v } {
             let at: Option<u64> = if attrs { keys.find_index({ k => k is .Str(s) && s == name }) } else { .None }
             match at { .Some(i) => .Place(.Own(values[i])), .None => match unported(v, name) { .Some(e) => .Fails(move e), .None => .Missing } }
         },
-        .Error { names, values, .. } => match names.find_index({ n => n == name }) { .Some(i) => .Place(.Own(values[i])), .None => .Missing },
+        .Instance(boxed) => {
+            let at = boxed.view().names.find_index({ n => n == name })
+            match at {
+                .Some(k) => .Value(boxed.view().values[k].clone()),
+                .None => if boxed.view().hidden.contains(" $name ") { .Fails(no_method(v.type_name(), name)) } else { .Missing },
+            }
+        },
         _ => match plain_attr(v, name) { .Some(x) => .Value(move x), .None => match unported(v, name) { .Some(e) => .Fails(move e), .None => .Missing } },
     }
 }
@@ -421,7 +441,7 @@ priv fn update_event(v: std.json.Value) -> Option<str> {
 
 /// `Message.html_text` and `Message.md_text`.
 priv fn message_text(v: std.json.Value, html: bool) -> str fails { aiogram.Error } {
-    let m: aiogram.types.Message = std.json.decode(std.json.encode(v)) catch { e => fail .Misuse { message: "$e" } }
+    let m: aiogram.types.Message = std.json.decode(std.json.encode(v)) catch { e => fail aiogram.raised("ValidationError", "$e") }
     if html { m.html_text()? } else { m.md_text()? }
 }
 
@@ -514,6 +534,14 @@ pub fn Py.equals(a: Py, b: Py) -> bool {
         (.DateTime(x), .DateTime(y)) => x == y,
         (.Delta(x), .Delta(y)) => x == y,
         (.Default(x), .Default(y)) => x == y,
+        // Most of these are equal only to themselves in Python, and there is one of each in an event.
+        (.Instance(x), .Instance(y)) => {
+            let p = x.view()
+            let q = y.view()
+            if p.class != q.class || p.names != q.names { return false }
+            for i in 0..p.values.len() { if !p.values[i].equals(q.values[i]) { return false } }
+            true
+        },
         _ => false,
     }
 }
@@ -629,9 +657,24 @@ priv fn repr(p: Py, outer: bool) -> str fails { Raised } {
         .DateTime(us) => if outer { date_text(us, " ") } else { fail not_ported("the text of a date inside a collection") },
         .Delta(us) => if outer { delta_text(us) } else { fail not_ported("the text of a timedelta inside a collection") },
         .Default(name) => if outer { "Default('$name')" } else { "<Default('$name')>" },
-        .Error { text, .. } if outer => text.clone(),
+        .Instance(boxed) => instance_text(boxed.view(), outer)?,
         _ => fail not_ported("the text of a ${p.type_name()}"),
     }
+}
+priv fn instance_text(i: Instance, outer: bool) -> str fails { Raised } {
+    if outer && i.text is .Some(t) { return t.clone() }
+    if i.repr is .Some(t) { return t.clone() }
+    if i.fields == 0 { fail not_ported("the text of a ${i.class}") }
+    let all: Vec<str> = []
+    for k in 0..i.fields { all.push("${i.names[k]}=${repr(i.values[k], false)?}") }
+    "${i.class}(${std.text.join(all, ", ")})"
+}
+/// An exception is its text, any other object its attributes.
+priv fn instance_json(i: Instance) -> std.json.Value {
+    if i.text is .Some(t) && i.fields == 0 { return .Str { value: t.clone() } }
+    let out = std.json.object()
+    for k in 0..i.names.len() { out.push(i.names[k], i.values[k].to_json()) }
+    std.json.ObjectBuilder.finish(move out)
 }
 /// `repr(float)`: the shortest text that reads back, `1e+16` from there on and `1e-05` from there down.
 priv fn float_text(f: f64) -> str {

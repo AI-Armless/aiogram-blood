@@ -88,6 +88,22 @@ def schema():
               ("datetime.datetime", datetime.datetime), ("datetime.timedelta", datetime.timedelta), ("re.Match", re.Match), ("dict_keys", type({}.keys())), ("dict_items", type({}.items())), ("dict_values", type({}.values()))]
     methods = [(n, m) for n, c in types_ for m in sorted(public(c)) if callable(getattr(c, m)) and not isinstance(getattr(c, m), c)]
     o += arr("BUILTINS", "(str, str)", [f"({q(n)}, {q(m)})" for n, m in methods], "Methods of Python's own types.")
+    # Public attributes of the objects in the data of a handler and of exceptions; those the port knows are
+    # looked up first.
+    import aiogram, aiogram.exceptions as X, aiogram.dispatcher.event.handler as HO, aiogram.fsm.context as FC, aiogram.fsm.storage.base as SB, aiogram.fsm.storage.memory as SM
+    import aiogram.dispatcher.middlewares.user_context as UC, dataclasses, pydantic
+    own = [("Bot", aiogram.Bot), ("Dispatcher", aiogram.Dispatcher), ("Router", aiogram.Router), ("HandlerObject", HO.HandlerObject), ("FSMContext", FC.FSMContext), ("BaseStorage", SM.MemoryStorage),
+           ("StorageKey", SB.StorageKey), ("EventContext", UC.EventContext), ("Exception", Exception), ("OSError", OSError), ("UnicodeDecodeError", UnicodeDecodeError), ("JSONDecodeError", json.JSONDecodeError),
+           ("ValidationError", pydantic.ValidationError), ("TelegramNetworkError", X.TelegramNetworkError), ("ClientDecodeError", X.ClientDecodeError)]
+    live = {"Dispatcher": aiogram.Dispatcher(), "Router": aiogram.Router(), "Bot": aiogram.Bot("42:TEST"), "JSONDecodeError": json.JSONDecodeError("", "", 0), "ClientDecodeError": X.ClientDecodeError("", Exception(), ""),
+            "FSMContext": FC.FSMContext(SM.MemoryStorage(), SB.StorageKey(1, 1, 1)), "HandlerObject": HO.HandlerObject(print)}
+    shared = public(Exception)
+    def members(n, c):
+        found = public(c) | {k for k in vars(live[n]) if not k.startswith("_")} if n in live else public(c)
+        if dataclasses.is_dataclass(c): found |= {f.name for f in dataclasses.fields(c)}
+        return found - shared if issubclass(c, Exception) and n != "Exception" else found
+    o += arr("CLASS_MEMBERS", "(str, str)", [f"({q(n)}, {q(' ' + ' '.join(sorted(members(n, c))) + ' ')})" for n, c in own], "Attributes of Python's classes, each with a space on both sides.")
+    o += "// Methods of the Bot API: `|name Class field field ..`.\npriv const METHOD_FIELDS: str = " + q("".join(f"|{m['api']} {m['name']}" + "".join(" " + f["name"] for f in m["fields"]) for m in D["methods"]) + "|") + "\n"
     open(os.path.join(OUT, "schema.blood"), "w").write(o.rstrip() + "\n")
     print(len(types), "types,", len(fields), "fields,", len(table), "unions")
 

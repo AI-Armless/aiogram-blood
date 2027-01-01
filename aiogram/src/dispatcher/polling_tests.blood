@@ -49,7 +49,7 @@ layer App.Busy: aiogram.App needs { std.Log, std.tasks.Tasks, std.sys.Clock } {
     fn handle(_name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
         let text = ctx.message()?.text.clone() ?? ""
         let id = ctx.update.update_id
-        say("start $text $id bot=${ctx.bot.id()}")
+        say("start $text $id bot=${ctx.bot.id()}${if ctx.bots.len() == 2 { " of 2" } else { "" }}")
         let seconds: i64 = match text { "slow" => 3, "forever" => 1_000_000, _ => 0 }
         if seconds > 0 {
             std.tasks.sleep(std.time.seconds(seconds)) catch {
@@ -363,7 +363,7 @@ test "every bot polls and shutdown waits for the updates of all" {
         // The last bot is the one that startup and shutdown get.
         assert r.log.contains("test: startup up bots=2 bot=43 k=none")
         let all = story(r.log).split("\n")
-        assert std.text.join(all[0..2].to_vec(), "|") == "test: start slow 1 bot=42|test: start slow 1 bot=43"
+        assert std.text.join(all[0..2].to_vec(), "|") == "test: start slow 1 bot=42 of 2|test: start slow 1 bot=43 of 2"
         assert r.log.contains("Polling stopped for bot @tbot id=42") && r.log.contains("Polling stopped for bot @tbot id=43")
         assert std.text.join(all[4..all.len()].to_vec(), "|") == "dispatcher: Waiting up to 5 seconds for 2 update(s) to be handled|test: end 1|test: end 1|test: shutdown down|test: stop_polling returned"
     }

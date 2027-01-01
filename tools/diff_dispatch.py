@@ -5,7 +5,8 @@ handler, state, event context, exception). The logs, with the framework's own re
 the result must be equal.
 
     python tools/diff_dispatch.py [CASES] [SEED]        HOST: diff_dispatch/target or $DIFF_DISPATCH
-    BREAK=1: for the port only, every handler that skips returns UNHANDLED instead, to see the test fail
+    BREAK=1: for the port only, every handler that skips returns UNHANDLED instead, and every ValueError is a
+    RuntimeError, to see the test fail
 """
 import asyncio, collections, copy, json, logging, os, random, re, subprocess, sys, warnings
 from contextlib import asynccontextmanager
@@ -14,7 +15,9 @@ from pydantic import ValidationError
 from aiogram import Bot, Dispatcher, Router
 from aiogram.dispatcher.event.bases import REJECTED, UNHANDLED, CancelHandler, SkipHandler
 from aiogram.dispatcher.middlewares.user_context import UserContextMiddleware
-from aiogram.filters import Filter, and_f, invert_f, or_f
+from aiogram import F
+from aiogram.dispatcher.event.telegram import TelegramEventObserver
+from aiogram.filters import ExceptionTypeFilter, Filter, MagicData, and_f, invert_f, or_f
 from aiogram.fsm.storage.base import BaseEventIsolation, BaseStorage
 from aiogram.fsm.strategy import FSMStrategy
 from aiogram.methods import SendMessage, TelegramMethod
@@ -61,7 +64,7 @@ def seen(event_type, event, data):
         handler = f"{getattr(h.callback, 'case_name', None) or 'Dispatcher.' + h.callback.__name__}{{{sorted_json(h.flags)}}}"
     router = data["event_router"].name if "event_router" in data else ""
     state = key_text(data["state"].key) if data.get("state") else "None"
-    error = str(event.exception) if isinstance(event, ErrorEvent) else "None"
+    error = f"{type(event.exception).__name__}: {event.exception}" if isinstance(event, ErrorEvent) else "None"
     if isinstance(event, ErrorEvent) and isinstance(event.exception, ValidationError): error = "invalid"
     user = {k: v for k, v in data.items() if k not in BUILTIN}
     return f"{event_type} [{sorted_json(user)}] router={router} handler={handler} state={state} raw={data.get('raw_state')} ctx={context_text(data.get('event_context'))} error={error}"
@@ -71,9 +74,7 @@ def shown(r):
     if r is None: return "done"
     if r is UNHANDLED: return "unhandled"
     if r is REJECTED: return "rejected"
-    if isinstance(r, SkipHandler): return "raise skip"
-    if isinstance(r, CancelHandler): return "raise cancel"
-    if isinstance(r, Exception): return f"raise {r}"
+    if isinstance(r, Exception): return f"raise {type(r).__name__}: {r}"
     if isinstance(r, TelegramMethod): return f"reply {r.__api_method__}"
     return f"value {js(r)}"
 
@@ -86,6 +87,9 @@ def produce(out, name):
     if out == "rejected": return REJECTED
     if out == "skip": raise SkipHandler
     if out == "cancel": raise CancelHandler
+    if out == "fail_skip": raise SkipHandler(name)
+    if out == "fail_cancel": raise CancelHandler(name)
+    if out == "value_error": raise ValueError(f"bad {name}")
     raise RuntimeError(f"boom {name}")
 
 
@@ -132,12 +136,18 @@ class Tree:
         if spec["kind"] == "and": return and_f(*(self.filter(x, event_type) for x in spec["of"]))
         if spec["kind"] == "or": return or_f(*(self.filter(x, event_type) for x in spec["of"]))
         if spec["kind"] == "not": return invert_f(self.filter(spec["of"][0], event_type))
-        name = spec["name"]; a = self.acts[name]
+        name = spec["name"]
+        if spec["kind"] == "data":
+            f = F
+            for n in name.split("."): f = f.attr_(n)
+            return MagicData(f == spec["value"])
+        if spec["kind"] == "error": return ExceptionTypeFilter(CLASSES[name])
+        a = self.acts[name]
         class Custom(Filter):
             async def __call__(self, event, **data):
                 note(f"filter {name} {seen(event_type, event, data)}")
                 do = a.get("do")
-                if do == "raise": raise RuntimeError(f"boom {name}")
+                if do == "raise": produce(a["out"], name)
                 if do == "fail": return False
                 if do == "has": return a["key"] in data
                 if do == "raw_state": return data.get("raw_state") == a["key"]
@@ -183,7 +193,9 @@ class Tree:
         return callback
 
     def fill(self, spec, r):
-        for event, s in spec.get("observers", {}).items(): self.observer(s, r.observers[event], event)
+        for event, s in spec.get("observers", {}).items():
+            if event not in r.observers: r.observers[event] = TelegramEventObserver(router=r, event_name=event)
+            self.observer(s, r.observers[event], event)
         for n in spec.get("startup", []): r.startup.register(self.callback(n))
         for n in spec.get("shutdown", []): r.shutdown.register(self.callback(n))
         for child in spec.get("children", []):
@@ -204,12 +216,16 @@ async def run_python(c, bot):
             else: r = await dp.feed_raw_update(bot, raw, **c["kwargs"])
         except Exception as e: r = e
         note(f"result {shown(r)}")
+    elif op == "custom":
+        try: r = await dp.propagate_event(update_type=c["event_type"], event=c["event"], **{**c["kwargs"], "bot": bot})
+        except Exception as e: r = e
+        note(f"result {shown(r)}")
     elif op in ("startup", "shutdown"):
         try:
             if op == "startup": await dp.emit_startup(bot=bot, bots=[bot, bot], **{**c["data"], **c["kwargs"]})
             else: await dp.emit_shutdown(bot=bot, **{**c["data"], **c["kwargs"]})
             note("result ok")
-        except Exception as e: note(f"result raise {e}")
+        except Exception as e: note(f"result raise {type(e).__name__}: {e}")
     elif op == "context":
         e = UserContextMiddleware.resolve_event_context(Update.model_validate(json.loads(c["update"])))
         note(context_text(e))
@@ -231,41 +247,50 @@ async def run_python(c, bot):
 
 # ---------------------------------------------------------------- random cases
 
+CLASSES = {"Exception": Exception, "RuntimeError": RuntimeError, "ValueError": ValueError, "LookupError": LookupError, "SkipHandler": SkipHandler}
+
+
 class Maker:
-    def __init__(self, calm): self.acts, self.n, self.calm = {}, 0, calm  # calm: how seldom something odd happens
+    def __init__(self, calm, name="r0"): self.acts, self.n, self.calm, self.root = {}, 0, calm, name  # calm: how seldom something odd happens
     def name(self, prefix): self.n += 1; return f"{prefix}{self.n}"
     def data(self, p=.5): return {f"k{R.randrange(6)}": R.randrange(100) for _ in range(R.randrange(1, 3))} if R.random() < p else {}
     def raw(self): return {"raw_state": R.choice(["A:x", "B:y"])} if R.random() < .1 else {}
 
-    def filter(self, depth=0):
+    def filter(self, depth=0, error=False):
         x = R.random()
         if depth < 2 and x < .2:
             kind = R.choice(["and", "or", "not"])
-            return {"kind": kind, "of": [self.filter(depth + 1) for _ in range(1 if kind == "not" else R.randrange(1, 4))]}
+            return {"kind": kind, "of": [self.filter(depth + 1, error) for _ in range(1 if kind == "not" else R.randrange(1, 4))]}
+        if x > .93:  # what the dispatcher puts into the data
+            path, values = R.choice([("dispatcher.name", ["r0", "r1"]), ("event_router.name", ["r0", "r1", "r2"]), ("state.key.user_id", [5, 1087968824, None]), ("state.key.chat_id", [5, -100]), ("raw_state", ["A:x", None]),
+                                     ("bot.id", [42, 43]), ("dispatcher.workflow_data.k1", [1]), ("bots", [None]), ("event_context.chat_id", [5, -100]), ("handler.flags.f", [1, 2, 3])])
+            return {"kind": "data", "name": path, "value": R.choice(values)}
+        if error and x > .6: return {"kind": "error", "name": R.choice(list(CLASSES))}
         name = self.name("f"); do = R.choices(["pass", "fail", "raise", "has", "raw_state"], [6 * self.calm, 2, .25, 1.5, .5])[0]
         a = {"do": do, **({"add": self.data(), **self.raw()} if do in ("pass", "fail") else {})}
+        if do == "raise": a["out"] = R.choice(["boom", "boom", "value_error", "fail_skip", "fail_cancel", "skip"])
         if do == "has": a["key"] = f"k{R.randrange(6)}"
         if do == "raw_state": a["key"] = R.choice(["A:x", "B:y"])
         self.acts[name] = a
         return {"kind": "custom", "name": name}
 
-    def filters(self, p): return [self.filter() for _ in range(R.randrange(1, 4))] if R.random() < p else []
+    def filters(self, p, error=False): return [self.filter(0, error) for _ in range(R.randrange(1, 4))] if R.random() < p else []
 
     def middleware(self):
         name = self.name("m")
         do = R.choices(["next", "stop", "raise_before", "raise_after", "swallow", "override", "twice", "new_data"], [9 * self.calm, .5, .4, .4, 1, .6, .6, 1.2])[0]
-        out = R.choice(["boom", "skip", "cancel"] if do.startswith("raise") else ["done", "value", "unhandled", "rejected", "reply"] + (["boom", "skip"] if do == "stop" else []))
+        out = R.choice(["boom", "skip", "cancel", "fail_skip", "fail_cancel", "value_error"] if do.startswith("raise") else ["done", "value", "unhandled", "rejected", "reply"] + (["boom", "skip", "fail_skip"] if do == "stop" else []))
         self.acts[name] = {"do": do, "out": out, "add": self.data(.7), "drop": [f"k{R.randrange(6)}"] if R.random() < .2 else [], **self.raw()}
         return name
     def middlewares(self, p): return [self.middleware() for _ in range(R.randrange(1, 4))] if R.random() < p else []
 
-    def handler(self, p):
+    def handler(self, p, error=False):
         name = self.name("h")
-        self.acts[name] = {"out": R.choices(["done", "value", "reply", "unhandled", "rejected", "boom", "skip", "cancel"], [4, 1, 1, 2, .7, 2, 3, .3])[0]}
-        return {"name": name, "filters": self.filters(p), **({"flags": {"f": R.randrange(9)}} if R.random() < .2 else {})}
+        self.acts[name] = {"out": R.choices(["done", "value", "reply", "unhandled", "rejected", "boom", "skip", "cancel", "fail_skip", "fail_cancel", "value_error"], [4, 1, 1, 2, .7, 1.2, 2, .2, 1, .2, 1])[0]}
+        return {"name": name, "filters": self.filters(p, error), **({"flags": {"f": R.randrange(9)}} if R.random() < .2 else {})}
 
-    def observer(self, filters=.25):
-        return {"filters": self.filters(filters), "outer": self.middlewares(.4), "inner": self.middlewares(.4), "handlers": [self.handler(.6) for _ in range(R.randrange(0, 4))]}
+    def observer(self, filters=.25, error=False):
+        return {"filters": self.filters(filters, error), "outer": self.middlewares(.4), "inner": self.middlewares(.4), "handlers": [self.handler(.6, error) for _ in range(R.randrange(0, 4))]}
 
     def callbacks(self):
         names = [self.name("c") for _ in range(R.randrange(0, 3))]
@@ -273,7 +298,7 @@ class Maker:
         return names
 
     def router(self, events, depth=0):
-        return {"name": self.name("r"), "observers": {e: self.observer() for e in events if R.random() < .85}, "startup": self.callbacks(), "shutdown": self.callbacks(),
+        return {"name": self.name("r"), "observers": {e: self.observer(error=e == "error") for e in events if R.random() < .85}, "startup": self.callbacks(), "shutdown": self.callbacks(),
                 "children": [self.router(events, depth + 1) for _ in range(R.choice([0, 1, 2, 3]))] if depth < 3 and R.random() < .75 else []}
 
 
@@ -325,7 +350,7 @@ def network():
 
 
 def make_case():
-    op = R.choices(["feed", "feed_raw", "startup", "shutdown", "context", "types", "ip"], [12, 5, .7, .7, 3, .4, 2])[0]
+    op = R.choices(["feed", "feed_raw", "startup", "shutdown", "context", "types", "ip", "custom"], [12, 5, .7, .7, 3, .4, 2, 2])[0]
     m = Maker(R.choice([.6, 1, 2, 5]))
     c = {"op": op, "strategy": R.choice([s.name for s in FSMStrategy]), "key_on_sender_chat": R.random() < .5, "disable_fsm": R.random() < .15,
          "data": m.data(.6), "kwargs": m.data(.4), "storage": {"do": "raise" if R.random() < .04 else "", **({"raw_state": "A:x"} if R.random() < .5 else {})},
@@ -339,7 +364,9 @@ def make_case():
         u = {"update_id": 1}
         for f in R.sample(fields, R.choice([1, 1, 1, 2, 0])): u[f["wire"]] = OBJ["val"](f["t"], 0, R.choice([.3, .6, 1]))
     else:
-        c["router"] = m.router(["message", "edited_message", "callback_query", "poll", "error"])
+        own = ["own-event", "привет"] if op in ("custom", "types") else []
+        c["router"] = m.router(["message", "edited_message", "callback_query", "poll", "error"][:0 if op == "custom" else 5] + own)
+        if op == "custom": c |= {"event_type": R.choice(own * 3 + ["unheard of"]), "event": R.choice(["x", 5, {"id": 1}, [1]])}
         if R.random() < .5:
             c["update_observer"] = m.observer(.15)
             if R.random() < .5: c["update_observer"]["filters"] = []
@@ -406,9 +433,10 @@ async def main():
         for c in sent:
             for a in c["acts"].values():
                 if a.get("out") == "skip": a["out"] = "unhandled"
+                if a.get("out") == "value_error": a["out"] = "boom"
     got = ask_port(sent)
     bad = [i for i in range(N) if i >= len(got) or not equal(want[i], got[i])]
-    ops = collections.Counter(c["op"] for c in cases); results = collections.Counter(re.sub(r"\d+", "", w[-1].split(" \"")[0]) for c, w in zip(cases, want) if c["op"].startswith("feed"))
+    ops = collections.Counter(c["op"] for c in cases); results = collections.Counter(re.sub(r"\d+", "", w[-1].split(" \"")[0]) for c, w in zip(cases, want) if c["op"].startswith("feed") or c["op"] == "custom")
     steps = collections.Counter(re.match(r"(handler|filter|[+=-]m|callback|get_state|lock|unlock|error|warn|info|debug)?", x)[0] for w in want for x in w)
     print(f"seed {SEED}: {N} cases {dict(ops)}, {sum(map(len, want))} trace lines, {N - len(bad)} equal, {len(bad)} differ; answered {len(got)}")
     print("  steps", dict(steps)); print("  results", dict(results.most_common(12)))

@@ -246,8 +246,11 @@ def events():
     write("dispatcher/context_events.blood", "aiogram", c)
     r = "/// Groups handlers, filters and middlewares, and can include other routers.\n///\n/// It is plain data: handlers, middlewares and custom filters are names that the program's\n/// [[App]] turns into calls.\npub struct Router {\n    /// Name for debugging.\n    pub name: str = \"router\",\n"
     r += "".join(f"    pub {e}: Observer = Observer {{}},\n" for e in D["events"])
-    r += "    /// Errors raised by handlers (`router.errors`).\n    pub error: Observer = Observer {},\n    pub startup: Vec<str> = [],\n    pub shutdown: Vec<str> = [],\n    pub sub_routers: Vec<Router> = [],\n}\n\n"
-    r += "/// The observer of one event type, such as `message` or `error`.\npub fn Router.observer(r: Router, event_type: str) -> Option<view Observer> from { r } {\n    match event_type {\n" + "".join(f"        {s(e)} => .Some(r.{e}),\n" for e in D["events"] + ["error"]) + "        _ => .None,\n    }\n}\n\n"
+    r += "    /// Errors raised by handlers (`router.errors`).\n    pub error: Observer = Observer {},\n    pub startup: Vec<str> = [],\n    pub shutdown: Vec<str> = [],\n    pub sub_routers: Vec<Router> = [],\n    /// Events of your own by name, see [[Router.observe]].\n    pub custom: Map<str, Observer> = Map.new(),\n}\n\n"
+    r += "/// The observer of one event type, such as `message`, `error` or one of your own\n/// (`router.observers.get(name)`).\npub fn Router.observer(r: Router, event_type: str) -> Option<view Observer> from { r } {\n    match event_type {\n" + "".join(f"        {s(e)} => .Some(r.{e}),\n" for e in D["events"] + ["error"]) + "        _ => r.custom.get_view(event_type),\n    }\n}\n"
+    r += "/// Changes the observer of an event type: `r.observe(\"message\") { mut o => o.register(\"start\") }`. An\n/// unknown name makes an event of your own, which [[Router.propagate_custom_event]] offers to the handlers\n/// (`router.observers[\"custom-event\"] = TelegramEventObserver(..)`).\n"
+    r += "pub fn Router.observe(mut r: Router, event_type: str, change: (mut Observer) -> ()) {\n    match event_type {\n" + "".join(f"        {s(e)} => change(mut r.{e}),\n" for e in D["events"] + ["error"])
+    r += "        _ => {\n            let o = r.custom.shift_remove(event_type) ?? Observer {}\n            change(mut o)\n            r.custom.insert(event_type.clone(), move o)\n        },\n    }\n}\n\n"
     r += "/// Every event type a router can observe, `error` last.\npub fn event_types() -> Vec<str> {\n    [" + ", ".join(s(e) for e in D["events"] + ["error"]) + "]\n}\n"
     write("dispatcher/router_events.blood", "aiogram", r)
 
