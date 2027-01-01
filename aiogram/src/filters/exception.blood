@@ -1,0 +1,90 @@
+namespace aiogram.filters
+
+/// Passes for exceptions of these classes and of those that inherit from them (`ExceptionTypeFilter`).
+///
+/// Classes are the names Python has: `TelegramBadRequest`, `TelegramAPIError`, `ValueError`, or the
+/// `class` of your own [[aiogram.Error.Raised]].
+pub struct ExceptionTypeFilter { pub exceptions: Vec<str> }
+
+pub fn ExceptionTypeFilter.new(classes: [str]) -> ExceptionTypeFilter { ExceptionTypeFilter { exceptions: classes.to_vec() } }
+pub fn ExceptionTypeFilter.check(f: ExceptionTypeFilter, ctx: aiogram.Context) -> bool {
+    match aiogram.types.peek(ctx.error) { .Some(e) => f.matches(e), .None => false }
+}
+pub fn ExceptionTypeFilter.matches(f: ExceptionTypeFilter, e: aiogram.Error) -> bool {
+    let classes = class_names(e)
+    for name in f.exceptions { if classes.contains(name) { return true } }
+    false
+}
+/// `.ExceptionType` filter for one class.
+pub fn exception_type(class: str) -> aiogram.Filter { .ExceptionType(ExceptionTypeFilter.new([class.clone()])) }
+
+/// Python class of the error, then all classes it inherits from.
+pub fn class_names(e: aiogram.Error) -> Vec<str> {
+    let out: Vec<str> = []
+    match e {
+        .Api(a) => add_class(mut out, a.kind.class_name()),
+        .Decode { .. } => add_class(mut out, "ClientDecodeError"),
+        .Token { .. } => add_class(mut out, "TokenValidationError"),
+        .File { .. } => add_class(mut out, "OSError"),
+        .Misuse { .. } => add_class(mut out, "AssertionError"),
+        .Raised { class, bases, .. } => {
+            add_class(mut out, class)
+            for b in bases { add_class(mut out, b) }
+        },
+    }
+    if !out.contains("Exception") { out.push("Exception") }
+    move out
+}
+priv fn add_class(mut out: Vec<str>, name: str) {
+    if out.contains(name) { return }
+    out.push(name.clone())
+    let base: str = match name {
+        "TelegramNetworkError" | "TelegramRetryAfter" | "TelegramMigrateToChat" | "TelegramBadRequest" | "TelegramNotFound" | "TelegramConflictError"
+        | "TelegramUnauthorizedError" | "TelegramForbiddenError" | "TelegramServerError" => "TelegramAPIError",
+        "RestartingTelegram" => "TelegramServerError",
+        "TelegramEntityTooLarge" => "TelegramNetworkError",
+        "TelegramAPIError" | "UnsupportedKeywordArgument" | "DataNotDictLikeError" => "DetailedAiogramError",
+        "DetailedAiogramError" | "ClientDecodeError" | "CallbackAnswerException" | "SceneException" => "AiogramError",
+        "ZeroDivisionError" | "OverflowError" | "FloatingPointError" => "ArithmeticError",
+        "KeyError" | "IndexError" | "UpdateTypeLookupError" => "LookupError",
+        "UnicodeError" | "ValidationError" | "JSONDecodeError" => "ValueError",
+        "UnicodeDecodeError" | "UnicodeEncodeError" | "UnicodeTranslateError" => "UnicodeError",
+        "NotImplementedError" | "RecursionError" => "RuntimeError",
+        "ConnectionError" | "FileNotFoundError" | "FileExistsError" | "PermissionError" | "IsADirectoryError" | "NotADirectoryError" | "TimeoutError"
+        | "InterruptedError" | "BlockingIOError" | "ChildProcessError" | "ProcessLookupError" => "OSError",
+        "ConnectionResetError" | "ConnectionRefusedError" | "ConnectionAbortedError" | "BrokenPipeError" => "ConnectionError",
+        "ModuleNotFoundError" => "ImportError",
+        "UnboundLocalError" => "NameError",
+        "TokenValidationError" => "Exception",
+        _ => return,
+    }
+    add_class(mut out, base)
+}
+
+/// Passes when the text of the exception matches the pattern from its start (`ExceptionMessageFilter`).
+/// The [[aiogram.magic.Match]] is in `ctx.data` as `match_exception`.
+pub struct ExceptionMessageFilter {
+    pub pattern: str,
+    priv matcher: Result<aiogram.magic.Matcher, str>,
+}
+pub fn ExceptionMessageFilter.new(pattern: str, flags: aiogram.magic.RegexFlags = aiogram.magic.RegexFlags {}) -> ExceptionMessageFilter {
+    ExceptionMessageFilter { pattern: pattern.clone(), matcher: compiled(pattern, flags) }
+}
+priv fn compiled(pattern: str, flags: aiogram.magic.RegexFlags) -> Result<aiogram.magic.Matcher, str> {
+    try { .Ok(aiogram.magic.Matcher.new(aiogram.magic.Pattern.compile(pattern, flags)?, .Match)?) } catch { aiogram.magic.PatternError { message, at } => .Err("bad pattern `$pattern`: $message at position $at") }
+}
+pub fn ExceptionMessageFilter.check(f: ExceptionMessageFilter, mut ctx: aiogram.Context) -> bool fails { aiogram.Error } {
+    let text: str = match aiogram.types.peek(ctx.error) { .Some(e) => e.to_text(), .None => return false }
+    match match_start(f.matcher, text)? {
+        .Some(m) => { ctx.put("match_exception", m); true },
+        .None => false,
+    }
+}
+priv fn match_start(matcher: Result<aiogram.magic.Matcher, str>, text: str) -> Option<aiogram.magic.Match> fails { aiogram.Error } {
+    match matcher {
+        .Ok(m) => m.find(text) catch { e => fail .Raised { class: "RuntimeError", message: "$e" } },
+        .Err(why) => fail .Raised { class: "ValueError", message: why.clone() },
+    }
+}
+/// `.ExceptionMessage` filter for a pattern.
+pub fn exception_message(pattern: str) -> aiogram.Filter { .ExceptionMessage(ExceptionMessageFilter.new(pattern)) }

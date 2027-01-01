@@ -1,0 +1,45 @@
+/// Links that open a chat with the bot and pass it a payload.
+namespace aiogram.utils.deep_linking
+
+/// Longest payload of `start` and `startgroup` links.
+pub const DEEPLINK_PAYLOAD_LENGTH: u64 = 64
+/// Longest payload of `startapp` links.
+pub const STARTAPP_PAYLOAD_LENGTH: u64 = 512
+
+@derive(Copy, Eq, Show)
+pub enum LinkType { Start, Startgroup, Startapp }
+
+/// `https://t.me/<bot>?start=<payload>`. With `encode` the payload may hold any text and is passed as
+/// Base64; to encrypt it, give the result of [[utils.payload.encode_payload_with]] without `encode`.
+pub fn create_start_link(bot: aiogram.Bot, payload: str, encode: bool = false) -> str needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    create_deep_link(username(bot)?, .Start, payload, encode)?
+}
+/// `https://t.me/<bot>?startgroup=<payload>`: asks for a group to add the bot to.
+pub fn create_startgroup_link(bot: aiogram.Bot, payload: str, encode: bool = false) -> str needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    create_deep_link(username(bot)?, .Startgroup, payload, encode)?
+}
+/// `https://t.me/<bot>[/<app_name>]?startapp=<payload>`: opens the main Mini App, or the one named.
+pub fn create_startapp_link(bot: aiogram.Bot, payload: str, encode: bool = false, app_name: Option<str> = .None) -> str needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    create_deep_link(username(bot)?, .Startapp, payload, encode, app_name)?
+}
+priv fn username(bot: aiogram.Bot) -> str needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    match bot.me()?.username { .Some(name) => name.clone(), .None => fail .Misuse { message: "the bot has no username, so there is no link to it" } }
+}
+
+/// A deep link for a bot with this username. Fails with a `ValueError` when the payload has characters
+/// other than `A-Z a-z 0-9 _ -` or is too long.
+pub fn create_deep_link(username: str, link_type: LinkType, payload: str, encode: bool = false, app_name: Option<str> = .None) -> str fails { aiogram.Error } {
+    let text: str = if encode { aiogram.utils.payload.encode_payload(payload) } else { payload.clone() }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_') {
+            fail .Raised { class: "ValueError", message: "Wrong payload! Only A-Z, a-z, 0-9, _ and - are allowed. Pass `encode=True` or encode payload manually." }
+        }
+    }
+    let max = if link_type == .Startapp { STARTAPP_PAYLOAD_LENGTH } else { DEEPLINK_PAYLOAD_LENGTH }
+    if text.len() > max { fail .Raised { class: "ValueError", message: "Payload must be up to $max characters long." } }
+    let path: str = match app_name { .Some(app) if app != "" => "$username/$app", _ => username.clone() }
+    let key = match link_type { .Start => "start", .Startgroup => "startgroup", .Startapp => "startapp" }
+    // MERGE: `utils.link.create_telegram_link` does the same once both branches are together.
+    "https://t.me/$path?$key=$text"
+}

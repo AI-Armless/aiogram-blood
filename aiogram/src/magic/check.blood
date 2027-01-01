@@ -1,0 +1,97 @@
+/// Running a magic filter as the filter of a handler.
+namespace aiogram.magic
+
+/// Python's `F` among the filters of a handler: resolves the event. A dictionary, such as the one of
+/// [[F.as_]], is added to `ctx.data`.
+pub fn F.check(f: F, mut ctx: aiogram.Context) -> bool needs { aiogram.App } fails { aiogram.Error } {
+    let result: Py = if ctx.event_type == "error" {
+        f.resolve_with(event_of(ctx), { name, value => call_app(name, value) })?
+    } else {
+        resolve_at(f, .Json(ctx.event_value(), event_kind(ctx.event_type)), { name, value => call_app(name, value) })?
+    }
+    take_result(result, mut ctx)
+}
+/// Python's `MagicData`: resolves the data of the handler. The names are `event`, `bot` (its `id`), the
+/// entries aiogram adds (`event_update`, `event_from_user`, `event_chat`, `event_thread_id`,
+/// `event_context`, `event_router`, `raw_state`, `handler`) and everything in `ctx.data`.
+pub fn F.check_data(f: F, mut ctx: aiogram.Context) -> bool needs { aiogram.App } fails { aiogram.Error } {
+    let result = f.resolve_with(data_of(ctx), { name, value => call_app(name, value) })?
+    take_result(result, mut ctx)
+}
+priv fn call_app(name: str, value: std.json.Value) -> Result<std.json.Value, aiogram.Error> needs { aiogram.App } { try aiogram.App.magic(name, value) }
+
+priv fn take_result(result: Py, mut ctx: aiogram.Context) -> bool {
+    if !result.is_truthy() { return false }
+    merge_into(result, mut ctx.data)
+    true
+}
+/// Adds the entries of a dictionary to the data of a handler; does nothing for another value.
+pub fn merge_into(result: Py, mut data: Map<str, std.json.Value>) {
+    if result is .Dict { keys, values, .. } { for i in 0..keys.len() { data.insert(key_text(keys[i]), values[i].to_json()) } }
+}
+
+/// The type of an event, `DYNAMIC` for an unknown one.
+priv fn event_kind(event_type: str) -> u32 {
+    let update = kind_named("Update") ?? DYNAMIC
+    if event_type == "update" || update == DYNAMIC { return update }
+    match field_named(update, event_type) { .Some(f) => FIELDS[f].kind, .None => DYNAMIC }
+}
+/// The event as Python's handler gets it. In an error handler it has `update` and `exception`.
+pub fn event_of(ctx: aiogram.Context) -> Py {
+    if ctx.event_type == "error" {
+        let error: Py = match aiogram.types.peek(ctx.error) { .Some(e) => exception(e), .None => .None }
+        return Py.attr_dict([("update", load(ctx.raw, event_kind("update"))), ("exception", move error)])
+    }
+    load(ctx.event_value(), event_kind(ctx.event_type))
+}
+/// An exception with the attributes Python's has.
+priv fn exception(e: aiogram.Error) -> Py {
+    let names: Vec<str> = []
+    let values: Vec<Py> = []
+    if e is .Api(a) {
+        names.push("message")
+        values.push(.Str(a.message.clone()))
+        match a.kind {
+            .RetryAfter { retry_after } => { names.push("retry_after"); values.push(.Int(retry_after)) },
+            .MigrateToChat { migrate_to_chat_id } => { names.push("migrate_to_chat_id"); values.push(.Int(migrate_to_chat_id)) },
+            _ => {},
+        }
+    }
+    .Error { text: e.to_text(), names: move names, values: move values }
+}
+priv fn object<T: std.Json>(type_name: str, value: T) -> Py {
+    match std.json.Value.parse(std.json.encode(value)) catch { _ => .Null } { .Null => .None, v => Py.from_object(type_name, v) ?? .None }
+}
+priv fn data_of(ctx: aiogram.Context) -> Py {
+    let all: Vec<(str, Py)> = [
+        ("event", event_of(ctx)),
+        ("bot", Py.attr_dict([("id", .Int(ctx.bot.id()))])),
+        ("event_update", load(ctx.raw, event_kind("update"))),
+        ("event_router", Py.attr_dict([("name", .Str(ctx.router.clone()))])),
+    ]
+    let c = ctx.event_context
+    let user: Py = match aiogram.types.peek(c.user) { .Some(u) => object("User", u), .None => .None }
+    let chat: Py = match aiogram.types.peek(c.chat) { .Some(x) => object("Chat", x), .None => .None }
+    let sender: Py = match aiogram.types.peek(c.sender_chat) { .Some(x) => object("Chat", x), .None => .None }
+    let thread = Constant.constant(c.thread_id)
+    if !(user is .None) { all.push(("event_from_user", user.clone())) }
+    if !(chat is .None) { all.push(("event_chat", chat.clone())) }
+    if !(thread is .None) { all.push(("event_thread_id", thread.clone())) }
+    all.push(("event_context", Py.attr_dict([
+        ("chat", move chat), ("user", move user), ("thread_id", move thread), ("business_connection_id", Constant.constant(c.business_connection_id.clone())),
+        ("is_guest", .Bool(c.is_guest)), ("sender_chat", move sender),
+        ("user_id", Constant.constant(c.user_id())), ("chat_id", Constant.constant(c.chat_id())),
+    ])))
+    if ctx.state is .Some(_) || ctx.raw_state is .Some(_) { all.push(("raw_state", Constant.constant(ctx.raw_state.clone()))) }
+    if ctx.handler is .Some(h) { all.push(("handler", Py.attr_dict([("flags", flags_value(h.flags))]))) }
+    for k in ctx.data.keys_view() {
+        if ctx.data.get_view(k) is .Some(v) { all.push((k.clone(), load(v, DYNAMIC))) }
+    }
+    Py.attr_dict(move all)
+}
+/// Flags of a handler as a dictionary whose keys are attributes.
+pub fn flags_value(flags: Map<str, std.json.Value>) -> Py {
+    let all: Vec<(str, Py)> = []
+    for k in flags.keys_view() { if flags.get_view(k) is .Some(v) { all.push((k.clone(), load(v, DYNAMIC))) } }
+    Py.attr_dict(move all)
+}

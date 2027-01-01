@@ -1,0 +1,11 @@
+/// Ported from tests/test_filters/test_callback_data.py.
+namespace aiogram.filters.callback_data_tests
+
+@derive(std.Json, Eq, Show, aiogram.filters.CallbackData)
+@aiogram.filters.CallbackData(prefix: "test")
+pub struct MyCallback { pub foo: str, pub bar: i64 }
+
+test "pack and unpack" {
+    assert aiogram.filters.pack(MyCallback { foo: "test", bar: 42 })? == "test:test:42"
+    assert aiogram.filters.unpack<MyCallback>("test:test:42")? == MyCallback { foo: "test", bar: 42 }
+}

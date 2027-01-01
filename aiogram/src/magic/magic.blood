@@ -1,0 +1,479 @@
+/// The magic filter: conditions on an event written as a chain of operations.
+///
+/// ```blood
+/// let f = aiogram.magic.F.path("from_user.id").in_([42i64, 1000])
+/// dp.message.register("admins", [.Magic(f)])
+/// ```
+///
+/// Blood has no overloaded operators, so each Python operator is a method:
+///
+/// | Python | Blood |
+/// |---|---|
+/// | `F.chat.type` | `F.path("chat.type")`, or `F.new().attr("chat").attr("type")` |
+/// | `F.text == "hi"`, `!=`, `<`, `>`, `<=`, `>=` | `.eq("hi")`, `.ne`, `.lt`, `.gt`, `.le`, `.ge` |
+/// | `F.a & F.b`, `F.a \| F.b`, `F.a ^ 1`, `~F.a` | `.and(b)`, `.or(b)`, `.xor(1i64)`, `.not()` |
+/// | `F.a + 1`, `1 + F.a` and the others | `.add(1i64)`, `.radd(1i64)`, ... |
+/// | `F.photo[0]`, `F.data["key"]`, `F.text[1:3]` | `.at(0)`, `.key("key")`, `.slice(.Some(1), .Some(3))` |
+/// | `F.photo[...]`, `F.photo[:]` | `.any()`, `.all()` |
+/// | `F.text[F.len() > 3]` | `.select(F.new().len().gt(3i64))` |
+/// | `F.text.lower()` | `.lower()`; any other method: `.call("name", [..])` |
+/// | `F.text.func(f)` | `.func(f)` for a pure function, `.func_named("name")` for [[aiogram.App.magic]] |
+///
+/// Integer literals need their type (`5i64`): the methods take any kind of value.
+///
+/// Semantics are those of Python's `magic_filter`. A name that doesn't exist, a wrong index or a failed
+/// conversion *rejects* the chain: what follows is skipped, except `or` and `not`. An error in an
+/// operator, such as `None < 5`, isn't a rejection: the handler's event fails with it.
+///
+/// Dates: a field such as `date` is a Python `datetime` in UTC. Compare it with an [[types.DateTime]],
+/// subtract two of them or add a [[std.time.Duration]], read `.attr("year")` ... `.attr("second")`, or
+/// call `timestamp`, `isoformat`, `weekday` and `isoweekday`. Comparing it with an int is an error.
+namespace aiogram.magic
+
+/// A magic filter. Build one with [[F.new]] or [[F.path]].
+pub struct F { priv ops: Vec<Op> = [] }
+
+/// The other side of an operator: a value, or a filter that runs on the same event.
+pub enum Arg { Value(Py), Magic(F) }
+
+/// One step of a filter.
+pub enum Op {
+    Attr(str),
+    Item(Py),
+    Slice { start: Option<i64>, stop: Option<i64>, step: Option<i64> },
+    Any,
+    All,
+    Select(F),
+    Call { name: str, args: Vec<Py> },
+    Compare { op: CompareOp, right: Arg },
+    Binary { op: BinaryOp, right: Arg },
+    /// The value is the right operand: `1 + F.a`.
+    Reflected { op: BinaryOp, left: Arg },
+    And(F),
+    Or(F),
+    /// `|` with a plain value, which runs after a rejection too.
+    BitOr(Py),
+    Not,
+    Negative,
+    Positive,
+    Len,
+    /// `value in container` or its negation.
+    In { container: Arg, negated: bool },
+    Contains { item: Arg, negated: bool },
+    Regexp(Matcher),
+    Func(fn(std.json.Value) -> std.json.Value),
+    FuncNamed(str),
+    Cast(Cast),
+    CastWith(fn(std.json.Value) -> Option<std.json.Value>),
+    Extract(F),
+    As(str),
+    /// A mistake made while building, reported when the filter runs.
+    Broken(str),
+}
+
+pub fn F.new() -> F { F {} }
+/// `F.path("from_user.id")` is Python's `F.from_user.id`.
+pub fn F.path(path: str) -> F {
+    let ops: Vec<Op> = [Op.Attr(name.clone()) for name in path.split(".") if name != ""]
+    F { ops: move ops }
+}
+/// What was wrong when the filter was built, such as a bad regular expression. Python raises it at once;
+/// here every run of the filter fails with it.
+pub fn F.problem(f: F) -> Option<str> {
+    for op in f.ops {
+        let found: Option<str> = match op {
+            .Broken(why) => .Some(why.clone()),
+            .Select(g) | .And(g) | .Or(g) | .Extract(g) => g.problem(),
+            .Compare { right: .Magic(g), .. } | .Binary { right: .Magic(g), .. } | .Reflected { left: .Magic(g), .. } => g.problem(),
+            .In { container: .Magic(g), .. } | .Contains { item: .Magic(g), .. } => g.problem(),
+            _ => .None,
+        }
+        if found is .Some(_) { return move found }
+    }
+    .None
+}
+priv fn F.with(move f: F, move op: Op) -> F {
+    f.ops.push(move op)
+    move f
+}
+
+// Operands --------------------------------------------------------------------------------------
+
+/// What can be compared with a value of a filter.
+pub trait Constant { fn constant(move x: Self) -> Py }
+/// What can stand on the other side of an operator: a [[Constant]] or another filter.
+pub trait Operand { fn operand(move x: Self) -> Arg }
+
+impl Constant for Py { fn constant(move x: Self) -> Py { move x } }
+impl Constant for str { fn constant(move x: Self) -> Py { .Str(move x) } }
+impl Constant for bool { fn constant(move x: Self) -> Py { .Bool(x) } }
+impl Constant for i64 { fn constant(move x: Self) -> Py { .Int(x) } }
+impl Constant for f64 { fn constant(move x: Self) -> Py { .Float(x) } }
+impl Constant for std.json.Value { fn constant(move x: Self) -> Py { load(x, PLAIN) } }
+impl Constant for aiogram.types.DateTime { fn constant(move x: Self) -> Py { .DateTime(x.unix * 1_000_000) } }
+impl Constant for std.time.Duration { fn constant(move x: Self) -> Py { .Delta(x.ns / 1000) } }
+impl<T: Constant> Constant for Vec<T> {
+    fn constant(move x: Self) -> Py {
+        let items: Vec<Py> = []
+        for i in move x { items.push(Constant.constant(move i)) }
+        .Seq { kind: .List, items: move items }
+    }
+}
+impl<T: Constant> Constant for Option<T> { fn constant(move x: Self) -> Py { match move x { .Some(v) => Constant.constant(move v), .None => .None } } }
+
+impl Operand for F { fn operand(move x: Self) -> Arg { .Magic(move x) } }
+impl Operand for Py { fn operand(move x: Self) -> Arg { .Value(move x) } }
+impl Operand for str { fn operand(move x: Self) -> Arg { .Value(Constant.constant(move x)) } }
+impl Operand for bool { fn operand(move x: Self) -> Arg { .Value(Constant.constant(x)) } }
+impl Operand for i64 { fn operand(move x: Self) -> Arg { .Value(Constant.constant(x)) } }
+impl Operand for f64 { fn operand(move x: Self) -> Arg { .Value(Constant.constant(x)) } }
+impl Operand for std.json.Value { fn operand(move x: Self) -> Arg { .Value(Constant.constant(move x)) } }
+impl Operand for aiogram.types.DateTime { fn operand(move x: Self) -> Arg { .Value(Constant.constant(x)) } }
+impl Operand for std.time.Duration { fn operand(move x: Self) -> Arg { .Value(Constant.constant(x)) } }
+impl<T: Constant> Operand for Vec<T> { fn operand(move x: Self) -> Arg { .Value(Constant.constant(move x)) } }
+impl<T: Constant> Operand for Option<T> { fn operand(move x: Self) -> Arg { .Value(Constant.constant(move x)) } }
+
+/// A Python list of the values.
+pub fn list<T: Constant + std.Clone + std.Storable>(items: [T]) -> Py { .Seq { kind: .List, items: constants(items) } }
+/// A Python tuple of the values.
+pub fn tuple<T: Constant + std.Clone + std.Storable>(items: [T]) -> Py { .Seq { kind: .Tuple, items: constants(items) } }
+/// A Python set of the values.
+pub fn set<T: Constant + std.Clone + std.Storable>(items: [T]) -> Py {
+    let out: Vec<Py> = []
+    for i in constants(items) { if !contains(out, i) { out.push(i.clone()) } }
+    .Seq { kind: .Set, items: move out }
+}
+priv fn constants<T: Constant + std.Clone + std.Storable>(items: [T]) -> Vec<Py> {
+    let out: Vec<Py> = []
+    for i in items { out.push(Constant.constant(i.clone())) }
+    move out
+}
+
+// Building --------------------------------------------------------------------------------------
+
+/// `getattr(value, name)`; the names are those of aiogram's types, such as `from_user`.
+pub fn F.attr(move f: F, name: str) -> F { F.with(move f, .Attr(name.clone())) }
+/// `value[index]`, from the end when negative.
+pub fn F.at(move f: F, index: i64) -> F { F.with(move f, .Item(.Int(index))) }
+/// `value["key"]`.
+pub fn F.key(move f: F, key: str) -> F { F.with(move f, .Item(.Str(key.clone()))) }
+/// `value[start:stop:step]`. Without any bound it is [[F.all]], as in Python.
+pub fn F.slice(move f: F, start: Option<i64> = .None, stop: Option<i64> = .None, step: Option<i64> = .None) -> F {
+    if start is .None && stop is .None && step is .None { return F.all(move f) }
+    F.with(move f, .Slice { start, stop, step })
+}
+/// `value[...]`: whether the rest of the chain holds for any item.
+pub fn F.any(move f: F) -> F { F.with(move f, .Any) }
+/// `value[:]`: whether the rest of the chain holds for every item.
+pub fn F.all(move f: F) -> F { F.with(move f, .All) }
+/// `value[inner]`: goes on with the value only when `inner` holds for it.
+pub fn F.select(move f: F, move inner: F) -> F { F.with(move f, .Select(move inner)) }
+
+pub fn F.eq<A: Operand>(move f: F, move value: A) -> F { F.with(move f, .Compare { op: .Eq, right: Operand.operand(move value) }) }
+pub fn F.ne<A: Operand>(move f: F, move value: A) -> F { F.with(move f, .Compare { op: .Ne, right: Operand.operand(move value) }) }
+pub fn F.lt<A: Operand>(move f: F, move value: A) -> F { F.with(move f, .Compare { op: .Lt, right: Operand.operand(move value) }) }
+pub fn F.gt<A: Operand>(move f: F, move value: A) -> F { F.with(move f, .Compare { op: .Gt, right: Operand.operand(move value) }) }
+pub fn F.le<A: Operand>(move f: F, move value: A) -> F { F.with(move f, .Compare { op: .Le, right: Operand.operand(move value) }) }
+pub fn F.ge<A: Operand>(move f: F, move value: A) -> F { F.with(move f, .Compare { op: .Ge, right: Operand.operand(move value) }) }
+
+/// `f & other`: the other filter runs on the same event; with a plain value it is the bitwise operator.
+pub fn F.and<A: Operand>(move f: F, move other: A) -> F {
+    F.with(move f, match move Operand.operand(move other) { .Magic(g) => .And(move g), .Value(v) => .Binary { op: .BitAnd, right: .Value(move v) } })
+}
+/// `f | other`. Runs even when the chain before it was rejected.
+pub fn F.or<A: Operand>(move f: F, move other: A) -> F {
+    F.with(move f, match move Operand.operand(move other) { .Magic(g) => .Or(move g), .Value(v) => .BitOr(move v) })
+}
+/// `f ^ other`, the bitwise operator.
+pub fn F.xor<A: Operand>(move f: F, move other: A) -> F { F.with(move f, .Binary { op: .BitXor, right: Operand.operand(move other) }) }
+/// `~f`. Runs even when the chain before it was rejected; twice is nothing.
+pub fn F.not(move f: F) -> F {
+    if f.ops.len() > 0 && f.ops[f.ops.len() - 1] is .Not {
+        f.ops.truncate(f.ops.len() - 1)
+        return move f
+    }
+    F.with(move f, .Not)
+}
+
+priv fn F.binary<A: Operand>(move f: F, op: BinaryOp, move right: A) -> F { F.with(move f, .Binary { op, right: Operand.operand(move right) }) }
+priv fn F.reflected<A: Operand>(move f: F, op: BinaryOp, move left: A) -> F { F.with(move f, .Reflected { op, left: Operand.operand(move left) }) }
+pub fn F.add<A: Operand>(move f: F, move x: A) -> F { F.binary(move f, .Add, move x) }
+pub fn F.sub<A: Operand>(move f: F, move x: A) -> F { F.binary(move f, .Sub, move x) }
+pub fn F.mul<A: Operand>(move f: F, move x: A) -> F { F.binary(move f, .Mul, move x) }
+pub fn F.truediv<A: Operand>(move f: F, move x: A) -> F { F.binary(move f, .TrueDiv, move x) }
+pub fn F.floordiv<A: Operand>(move f: F, move x: A) -> F { F.binary(move f, .FloorDiv, move x) }
+pub fn F.mod<A: Operand>(move f: F, move x: A) -> F { F.binary(move f, .Mod, move x) }
+pub fn F.pow<A: Operand>(move f: F, move x: A) -> F { F.binary(move f, .Pow, move x) }
+pub fn F.lshift<A: Operand>(move f: F, move x: A) -> F { F.binary(move f, .LShift, move x) }
+pub fn F.rshift<A: Operand>(move f: F, move x: A) -> F { F.binary(move f, .RShift, move x) }
+/// `x + f`; the other `r...` methods are the same for their operator.
+pub fn F.radd<A: Operand>(move f: F, move x: A) -> F { F.reflected(move f, .Add, move x) }
+pub fn F.rsub<A: Operand>(move f: F, move x: A) -> F { F.reflected(move f, .Sub, move x) }
+pub fn F.rmul<A: Operand>(move f: F, move x: A) -> F { F.reflected(move f, .Mul, move x) }
+pub fn F.rtruediv<A: Operand>(move f: F, move x: A) -> F { F.reflected(move f, .TrueDiv, move x) }
+pub fn F.rfloordiv<A: Operand>(move f: F, move x: A) -> F { F.reflected(move f, .FloorDiv, move x) }
+pub fn F.rmod<A: Operand>(move f: F, move x: A) -> F { F.reflected(move f, .Mod, move x) }
+pub fn F.rpow<A: Operand>(move f: F, move x: A) -> F { F.reflected(move f, .Pow, move x) }
+pub fn F.rlshift<A: Operand>(move f: F, move x: A) -> F { F.reflected(move f, .LShift, move x) }
+pub fn F.rrshift<A: Operand>(move f: F, move x: A) -> F { F.reflected(move f, .RShift, move x) }
+pub fn F.rand<A: Operand>(move f: F, move x: A) -> F { F.reflected(move f, .BitAnd, move x) }
+pub fn F.ror<A: Operand>(move f: F, move x: A) -> F { F.reflected(move f, .BitOr, move x) }
+pub fn F.rxor<A: Operand>(move f: F, move x: A) -> F { F.reflected(move f, .BitXor, move x) }
+/// `-value`.
+pub fn F.neg(move f: F) -> F { F.with(move f, .Negative) }
+/// `+value`.
+pub fn F.pos(move f: F) -> F { F.with(move f, .Positive) }
+
+/// `value is x`: meant for `None` (`is_none()`), `True` and `False`.
+pub fn F.is_<A: Operand>(move f: F, move x: A) -> F { F.binary(move f, .Is, move x) }
+/// `value is not x`.
+pub fn F.is_not<A: Operand>(move f: F, move x: A) -> F { F.binary(move f, .IsNot, move x) }
+/// `value is None`.
+pub fn F.is_none(move f: F) -> F { F.with(move f, .Binary { op: .Is, right: .Value(.None) }) }
+
+/// `value in items`.
+pub fn F.in_<T: Constant + std.Clone + std.Storable>(move f: F, items: [T]) -> F { F.with(move f, .In { container: .Value(list(items)), negated: false }) }
+/// `value not in items`.
+pub fn F.not_in<T: Constant + std.Clone + std.Storable>(move f: F, items: [T]) -> F { F.with(move f, .In { container: .Value(list(items)), negated: true }) }
+/// `value in container` for a text, a [[set]], a dictionary or what another filter gives.
+pub fn F.in_value<A: Operand>(move f: F, move container: A) -> F { F.with(move f, .In { container: Operand.operand(move container), negated: false }) }
+/// `value not in container`.
+pub fn F.not_in_value<A: Operand>(move f: F, move container: A) -> F { F.with(move f, .In { container: Operand.operand(move container), negated: true }) }
+/// `item in value`.
+pub fn F.contains<A: Operand>(move f: F, move item: A) -> F { F.with(move f, .Contains { item: Operand.operand(move item), negated: false }) }
+/// `item not in value`.
+pub fn F.not_contains<A: Operand>(move f: F, move item: A) -> F { F.with(move f, .Contains { item: Operand.operand(move item), negated: true }) }
+/// `len(value)`.
+pub fn F.len(move f: F) -> F { F.with(move f, .Len) }
+
+/// Matches a regular expression in Python's syntax; the value becomes a [[Match]], a list of texts
+/// (`.Findall`), matches (`.Finditer`), or `None`.
+///
+/// A pattern that can't be compiled is reported by [[F.problem]] and by every run.
+pub fn F.regexp(move f: F, pattern: str, mode: RegexpMode = .Match, flags: RegexFlags = RegexFlags {}) -> F {
+    let op: Op = try { .Regexp(Matcher.new(Pattern.compile(pattern, flags)?, mode)?) } catch { PatternError { message, at } => .Broken("bad pattern `$pattern`: $message at position $at") }
+    F.with(move f, move op)
+}
+/// Like [[F.regexp]] with a pattern compiled before.
+pub fn F.regexp_pattern(move f: F, move pattern: Pattern, mode: RegexpMode = .Match) -> F {
+    let op: Op = try { .Regexp(Matcher.new(move pattern, mode)?) } catch { PatternError { message, at } => .Broken("bad pattern: $message at position $at") }
+    F.with(move f, move op)
+}
+
+/// Applies a function that needs no services. It gets the value as JSON, see [[Py.to_json]].
+pub fn F.func(move f: F, function: fn(std.json.Value) -> std.json.Value) -> F { F.with(move f, .Func(function)) }
+/// Applies [[aiogram.App.magic]] with this name, which may use the services of the program. Works in
+/// filters of handlers; elsewhere it is an error.
+pub fn F.func_named(move f: F, name: str) -> F { F.with(move f, .FuncNamed(name.clone())) }
+/// `cast(int)` and the like; a value that can't be converted rejects the chain.
+pub fn F.cast(move f: F, to: Cast) -> F { F.with(move f, .Cast(to)) }
+/// `cast(function)`; `.None` stands for a raised exception and rejects the chain.
+pub fn F.cast_with(move f: F, function: fn(std.json.Value) -> Option<std.json.Value>) -> F { F.with(move f, .CastWith(function)) }
+/// Keeps the items for which `inner` holds.
+pub fn F.extract(move f: F, move inner: F) -> F { F.with(move f, .Extract(move inner)) }
+/// Puts the value into the handler's data under `name`; `None` and empty collections don't pass.
+pub fn F.as_(move f: F, name: str) -> F { F.with(move f, .As(name.clone())) }
+
+/// Calls a method of the value: `F.text.replace("a", "b")` is `.call("replace", [.Str("a"), .Str("b")])`.
+pub fn F.call(move f: F, name: str, move args: Vec<Py> = []) -> F { F.with(move f, .Call { name: name.clone(), args: move args }) }
+priv fn opt_int(x: Option<i64>) -> Py { match x { .Some(n) => .Int(n), .None => .None } }
+
+// Methods of texts.
+pub fn F.lower(move f: F) -> F { F.call(move f, "lower") }
+pub fn F.upper(move f: F) -> F { F.call(move f, "upper") }
+pub fn F.casefold(move f: F) -> F { F.call(move f, "casefold") }
+pub fn F.title(move f: F) -> F { F.call(move f, "title") }
+pub fn F.capitalize(move f: F) -> F { F.call(move f, "capitalize") }
+pub fn F.swapcase(move f: F) -> F { F.call(move f, "swapcase") }
+/// Removes white space, or the characters in `chars`, from both ends.
+pub fn F.strip(move f: F, chars: Option<str> = .None) -> F { F.call(move f, "strip", [Constant.constant(chars.clone())]) }
+pub fn F.lstrip(move f: F, chars: Option<str> = .None) -> F { F.call(move f, "lstrip", [Constant.constant(chars.clone())]) }
+pub fn F.rstrip(move f: F, chars: Option<str> = .None) -> F { F.call(move f, "rstrip", [Constant.constant(chars.clone())]) }
+pub fn F.startswith(move f: F, prefix: str) -> F { F.call(move f, "startswith", [.Str(prefix.clone())]) }
+pub fn F.endswith(move f: F, suffix: str) -> F { F.call(move f, "endswith", [.Str(suffix.clone())]) }
+/// `startswith(("a", "b"))`.
+pub fn F.startswith_any(move f: F, prefixes: [str]) -> F { F.call(move f, "startswith", [tuple(prefixes)]) }
+pub fn F.endswith_any(move f: F, suffixes: [str]) -> F { F.call(move f, "endswith", [tuple(suffixes)]) }
+/// Splits at `separator`, or at white space; at most `limit` times when it isn't negative.
+pub fn F.split(move f: F, separator: Option<str> = .None, limit: i64 = -1) -> F { F.call(move f, "split", [Constant.constant(separator.clone()), .Int(limit)]) }
+pub fn F.rsplit(move f: F, separator: Option<str> = .None, limit: i64 = -1) -> F { F.call(move f, "rsplit", [Constant.constant(separator.clone()), .Int(limit)]) }
+pub fn F.splitlines(move f: F, keepends: bool = false) -> F { F.call(move f, "splitlines", [.Bool(keepends)]) }
+pub fn F.partition(move f: F, separator: str) -> F { F.call(move f, "partition", [.Str(separator.clone())]) }
+pub fn F.rpartition(move f: F, separator: str) -> F { F.call(move f, "rpartition", [.Str(separator.clone())]) }
+pub fn F.replace(move f: F, old: str, new: str, count: i64 = -1) -> F { F.call(move f, "replace", [.Str(old.clone()), .Str(new.clone()), .Int(count)]) }
+pub fn F.removeprefix(move f: F, prefix: str) -> F { F.call(move f, "removeprefix", [.Str(prefix.clone())]) }
+pub fn F.removesuffix(move f: F, suffix: str) -> F { F.call(move f, "removesuffix", [.Str(suffix.clone())]) }
+pub fn F.find(move f: F, needle: str, start: Option<i64> = .None, end: Option<i64> = .None) -> F { F.call(move f, "find", [.Str(needle.clone()), opt_int(start), opt_int(end)]) }
+pub fn F.rfind(move f: F, needle: str, start: Option<i64> = .None, end: Option<i64> = .None) -> F { F.call(move f, "rfind", [.Str(needle.clone()), opt_int(start), opt_int(end)]) }
+pub fn F.isdigit(move f: F) -> F { F.call(move f, "isdigit") }
+pub fn F.isdecimal(move f: F) -> F { F.call(move f, "isdecimal") }
+pub fn F.isnumeric(move f: F) -> F { F.call(move f, "isnumeric") }
+pub fn F.isalpha(move f: F) -> F { F.call(move f, "isalpha") }
+pub fn F.isalnum(move f: F) -> F { F.call(move f, "isalnum") }
+pub fn F.isspace(move f: F) -> F { F.call(move f, "isspace") }
+pub fn F.isupper(move f: F) -> F { F.call(move f, "isupper") }
+pub fn F.islower(move f: F) -> F { F.call(move f, "islower") }
+pub fn F.istitle(move f: F) -> F { F.call(move f, "istitle") }
+pub fn F.isascii(move f: F) -> F { F.call(move f, "isascii") }
+/// `value.count(x)` of a text or a list.
+pub fn F.count<T: Constant>(move f: F, move x: T) -> F { F.call(move f, "count", [Constant.constant(move x)]) }
+/// `value.join(parts)`: the value is the separator.
+pub fn F.join(move f: F, parts: [str]) -> F { F.call(move f, "join", [list(parts)]) }
+
+// Methods of dictionaries.
+/// `value.get(key)`: `None` instead of a rejection when the key is missing.
+pub fn F.get(move f: F, key: str) -> F { F.call(move f, "get", [.Str(key.clone())]) }
+pub fn F.get_or<T: Constant>(move f: F, key: str, move default: T) -> F { F.call(move f, "get", [.Str(key.clone()), Constant.constant(move default)]) }
+pub fn F.keys(move f: F) -> F { F.call(move f, "keys") }
+pub fn F.values(move f: F) -> F { F.call(move f, "values") }
+pub fn F.items(move f: F) -> F { F.call(move f, "items") }
+
+// Methods of matches.
+/// Text of a group of a match; 0 is the whole match.
+pub fn F.group(move f: F, index: i64 = 0) -> F { F.call(move f, "group", [.Int(index)]) }
+pub fn F.group_named(move f: F, name: str) -> F { F.call(move f, "group", [.Str(name.clone())]) }
+pub fn F.groups(move f: F) -> F { F.call(move f, "groups") }
+pub fn F.groupdict(move f: F) -> F { F.call(move f, "groupdict") }
+
+// Running ---------------------------------------------------------------------------------------
+
+/// Python's `F.resolve(value)` for any JSON; keys of its objects are attributes.
+pub fn F.resolve(f: F, value: std.json.Value) -> Py fails { aiogram.Error } { resolve_at(f, .Json(value, DYNAMIC), { n, _ => no_named(n) })? }
+/// `F.resolve(value)` for a value in hand.
+pub fn F.resolve_value(f: F, value: Py) -> Py fails { aiogram.Error } { resolve_at(f, place_of(value), { n, _ => no_named(n) })? }
+/// Like [[F.resolve_value]], with `named` running the functions of [[F.func_named]].
+pub fn F.resolve_with(f: F, value: Py, named: (str, std.json.Value) -> Result<std.json.Value, aiogram.Error>) -> Py fails { aiogram.Error } { resolve_at(f, place_of(value), named)? }
+/// Whether the filter passes for this JSON.
+pub fn F.matches(f: F, value: std.json.Value) -> bool fails { aiogram.Error } { f.resolve(value)?.is_truthy() }
+
+priv fn no_named(name: str) -> Result<std.json.Value, aiogram.Error> {
+    .Err(.Misuse { message: "the magic function `$name` can only run in a filter of a handler" })
+}
+priv fn resolve_at(f: F, start: Place, named: (str, std.json.Value) -> Result<std.json.Value, aiogram.Error>) -> Py fails { aiogram.Error } {
+    run(f.ops, start, named) catch {
+        Raised { class, message } => fail .Raised { class, message },
+        _ => ?,
+    }
+}
+
+/// `MagicFilter._resolve`.
+priv fn run(ops: [Op], start: Place, named: (str, std.json.Value) -> Result<std.json.Value, aiogram.Error>) -> Py fails { Raised, aiogram.Error } {
+    // Attributes at the beginning are followed without copying what they pass.
+    let (first, begin) = follow(ops, start)
+    let rejected = first is .None
+    let value: Py = match move first { .Some(v) => move v, .None => .None }
+    let i = begin
+    while i < ops.len() {
+        let op = ops[i]
+        i += 1
+        if rejected && !(op is .Or(_) | .BitOr(_) | .Not) { continue }
+        if (op is .Any | .All) && items_of(value) is .Some(items) {
+            let want = op is .Any
+            for item in items {
+                if run(ops[i..], place_of(item), named)?.is_truthy() == want { return .Bool(want) }
+            }
+            return .Bool(!want)
+        }
+        let next: Option<Py> = try { .Some(step(op, value, start, named)?) } catch { Rejected {} => .None, _ => ? }
+        rejected = next is .None
+        value = match move next { .Some(v) => move v, .None => .None }
+    }
+    move value
+}
+/// The value after the leading attributes, `.None` when one is missing, and the index of the next step.
+priv fn follow(ops: [Op], start: Place) -> (Option<Py>, u64) {
+    if ops.len() == 0 { return (.Some(load_place(start)), 0) }
+    let .Attr(name) = ops[0] else { return (.Some(load_place(start)), 0) }
+    match attr_of(start, name) {
+        .Place(p) => {
+            let (v, n) = follow(ops[1..], p)
+            (move v, n + 1)
+        },
+        .Value(v) => (.Some(move v), 1),
+        .Missing => (.None, 1),
+    }
+}
+priv fn resolved(a: Arg, start: Place, named: (str, std.json.Value) -> Result<std.json.Value, aiogram.Error>) -> Py fails { Raised, aiogram.Error } {
+    match a { .Value(v) => v.clone(), .Magic(f) => run(f.ops, start, named)? }
+}
+
+priv fn step(op: Op, value: Py, start: Place, named: (str, std.json.Value) -> Result<std.json.Value, aiogram.Error>) -> Py fails { Raised, Rejected, aiogram.Error } {
+    match op {
+        .Attr(name) => match attr_of(place_of(value), name) { .Place(p) => load_place(p), .Value(v) => move v, .Missing => fail Rejected {} },
+        .Item(key) => item(value, key)?,
+        .Slice { start: from, stop, step } => slice(value, from, stop, step)?,
+        // Not an iterable: nothing has an item `...` or `[:]`.
+        .Any | .All => fail Rejected {},
+        .Select(inner) => if run(inner.ops, place_of(value), named)?.is_truthy() { value.clone() } else { fail Rejected {} },
+        .Call { name, args } => call_method(value, name, args)?,
+        .Compare { op, right } => .Bool(compare(value, op, resolved(right, start, named)?)?),
+        .Binary { op, right } => binary(value, op, resolved(right, start, named)?)?,
+        .Reflected { op, left } => binary(resolved(left, start, named)?, op, value)?,
+        // Python evaluates the other side first, and an error there counts.
+        .And(g) => {
+            let other = run(g.ops, start, named)?
+            if value.is_truthy() { move other } else { value.clone() }
+        },
+        .Or(g) => {
+            let other = run(g.ops, start, named)?
+            if value.is_truthy() { value.clone() } else { move other }
+        },
+        .BitOr(v) => binary(value, .BitOr, v)?,
+        .Not => .Bool(!value.is_truthy()),
+        .Negative => match value {
+            .Delta(us) => .Delta(0 - us),
+            .Float(x) => .Float(-x),
+            .Int(_) | .Bool(_) => binary(.Int(0), .Sub, value)?,
+            _ => fail Rejected {},
+        },
+        .Positive => if num_of(value) is .Some(_) || value is .Delta(_) { as_int(value) } else { fail Rejected {} },
+        .Len => match try length(value) { .Ok(n) => .Int(n), .Err(_) => fail Rejected {} },
+        .In { container, negated } => {
+            let c = resolved(container, start, named)?
+            // A `TypeError` is False for both, as in Python.
+            .Bool(match try is_in(value, c) { .Ok(found) => found != negated, .Err(_) => false })
+        },
+        .Contains { item, negated } => {
+            let x = resolved(item, start, named)?
+            .Bool(match try is_in(x, value) { .Ok(found) => found != negated, .Err(_) => false })
+        },
+        .Regexp(m) => {
+            let .Str(s) = value else { fail Rejected {} }
+            search(m, s)?
+        },
+        .Func(function) => load(function(value.to_json()), DYNAMIC),
+        .FuncNamed(name) => match named(name, value.to_json()) {
+            .Ok(v) => load(v, DYNAMIC),
+            .Err(.Raised { class, .. }) if class == "TypeError" || class == "ValueError" => fail Rejected {},
+            .Err(e) => fail e,
+        },
+        .Cast(to) => match try cast(value, to) {
+            .Ok(v) => move v,
+            .Err(e) => if e.class == NOT_PORTED { fail e } else { fail Rejected {} },
+        },
+        .CastWith(function) => match function(value.to_json()) { .Some(v) => load(v, DYNAMIC), .None => fail Rejected {} },
+        .Extract(inner) => match items_of(value) {
+            .Some(items) => {
+                let out: Vec<Py> = []
+                for i in items { if run(inner.ops, place_of(i), named)?.is_truthy() { out.push(i.clone()) } }
+                .Seq { kind: .List, items: move out }
+            },
+            .None => .None,
+        },
+        .As(name) => {
+            if value is .None || (is_iterable(value) && !value.is_truthy()) { return .None }
+            .Dict { keys: [.Str(name.clone())], values: [value.clone()], attrs: false }
+        },
+        .Broken(why) => fail raise("ValueError", why),
+    }
+}
+priv fn is_iterable(p: Py) -> bool { p is .Str(_) | .Seq { .. } | .Dict { .. } | .Object { .. } }
+priv fn search(m: Matcher, s: str) -> Py fails { Raised } {
+    try {
+        match m.mode {
+            .Findall => .Seq { kind: .List, items: [if row.len() == 1 { Py.Str(row[0].clone()) } else { Py.Seq { kind: .Tuple, items: [Py.Str(t.clone()) for t in row] } } for row in m.find_texts(s)?] },
+            .Finditer => .Seq { kind: .Iter, items: [Py.Match(x) for x in move m.find_all(s)?] },
+            _ => match m.find(s)? { .Some(x) => .Match(move x), .None => .None },
+        }
+    } catch { PatternError { message, .. } => fail raise("RuntimeError", message) }
+}

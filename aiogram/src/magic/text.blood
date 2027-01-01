@@ -1,0 +1,398 @@
+/// Python's `str` methods. Positions count characters, as in Python, not bytes.
+namespace aiogram.magic
+
+priv fn chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for c in s.chars() {
+        let code: u32 = c
+        out.push(code)
+    }
+    move out
+}
+priv fn text_of(chars: [u32]) -> str {
+    let out = ""
+    for c in chars { out.push_scalar(c) }
+    move out
+}
+priv fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    let bytes: [u8] = s
+    for b in bytes { if (b & 0xc0) != 0x80 { n += 1 } }
+    n
+}
+/// Byte offset of character `index`, or the length when there are fewer.
+priv fn char_offset(s: str, index: u64) -> u64 {
+    let bytes: [u8] = s
+    let n: u64 = 0
+    for i in 0..bytes.len() {
+        if (bytes[i] & 0xc0) != 0x80 {
+            if n == index { return i }
+            n += 1
+        }
+    }
+    bytes.len()
+}
+priv fn slice_chars(s: str, from: u64, to: u64) -> str {
+    if from >= to { return "" }
+    let a = char_offset(s, from)
+    let b = char_offset(s, to)
+    s[a..b].clone()
+}
+
+/// Whether `c` is in a table of ranges (pairs of first and last character, sorted).
+priv fn in_ranges(table: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = table.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < table[2 * mid] { hi = mid } else if c > table[2 * mid + 1] { lo = mid + 1 } else { return true }
+    }
+    false
+}
+priv fn mapped(from: [u32], to: [str], c: u32) -> Option<str> {
+    let lo: u64 = 0
+    let hi: u64 = from.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < from[mid] { hi = mid } else if c > from[mid] { lo = mid + 1 } else { return .Some(to[mid].clone()) }
+    }
+    .None
+}
+priv fn is_alpha(c: u32) -> bool { if c < 128 { (c | 32) >= 'a' && (c | 32) <= 'z' } else { in_ranges(ALPHA, c) } }
+priv fn is_upper(c: u32) -> bool { if c < 128 { c >= 'A' && c <= 'Z' } else { in_ranges(UPPER, c) } }
+priv fn is_lower(c: u32) -> bool { if c < 128 { c >= 'a' && c <= 'z' } else { in_ranges(LOWER, c) } }
+priv fn is_space(c: u32) -> bool { in_ranges(SPACE, c) }
+
+/// Lower case of the character at `i`; a capital sigma at the end of a word is `ς`.
+priv fn push_lower(mut out: str, chars: [u32], i: u64) {
+    let c = chars[i]
+    if c == 0x3a3 { out.push(if is_final_sigma(chars, i) { "ς" } else { "σ" }); return }
+    if c < 128 { out.push_scalar(if c >= 'A' && c <= 'Z' { c + 32 } else { c }); return }
+    match mapped(TO_LOWER_FROM, TO_LOWER_TO, c) { .Some(t) => out.push(t), .None => out.push_scalar(c) }
+}
+priv fn is_final_sigma(chars: [u32], i: u64) -> bool {
+    let before = false
+    let j = i
+    while j > 0 {
+        j -= 1
+        if !in_ranges(CASE_IGNORABLE, chars[j]) { before = in_ranges(CASED, chars[j]); break }
+    }
+    if !before { return false }
+    for k in i + 1..chars.len() { if !in_ranges(CASE_IGNORABLE, chars[k]) { return !in_ranges(CASED, chars[k]) } }
+    true
+}
+priv fn push_upper(mut out: str, c: u32) {
+    if c < 128 { out.push_scalar(if c >= 'a' && c <= 'z' { c - 32 } else { c }); return }
+    match mapped(TO_UPPER_FROM, TO_UPPER_TO, c) { .Some(t) => out.push(t), .None => out.push_scalar(c) }
+}
+priv fn push_title(mut out: str, c: u32) {
+    match mapped(TO_TITLE_FROM, TO_TITLE_TO, c) { .Some(t) => out.push(t), .None => push_upper(mut out, c) }
+}
+
+/// `str.lower()`.
+pub fn lower(s: str) -> str {
+    if std.text.is_ascii(s) { return std.text.ascii_lower_str(s) }
+    let chars = chars_of(s)
+    let out = ""
+    for i in 0..chars.len() { push_lower(mut out, chars, i) }
+    move out
+}
+priv fn upper(s: str) -> str {
+    if std.text.is_ascii(s) { return std.text.ascii_upper_str(s) }
+    let out = ""
+    for c in s.chars() { push_upper(mut out, c) }
+    move out
+}
+/// `str.casefold()`: lower case for comparing, where `ß` is `ss`.
+pub fn casefold(s: str) -> str {
+    if std.text.is_ascii(s) { return std.text.ascii_lower_str(s) }
+    let out = ""
+    for c in s.chars() {
+        match mapped(TO_FOLD_FROM, TO_FOLD_TO, c) {
+            .Some(t) => out.push(t),
+            // Folding doesn't know the final sigma.
+            .None => match mapped(TO_LOWER_FROM, TO_LOWER_TO, c) { .Some(t) => out.push(t), .None => out.push_scalar(c) },
+        }
+    }
+    move out
+}
+priv fn title(s: str) -> str {
+    let chars = chars_of(s)
+    let out = ""
+    let inside = false
+    for i in 0..chars.len() {
+        if inside { push_lower(mut out, chars, i) } else { push_title(mut out, chars[i]) }
+        inside = in_ranges(CASED, chars[i])
+    }
+    move out
+}
+priv fn capitalize(s: str) -> str {
+    let chars = chars_of(s)
+    let out = ""
+    for i in 0..chars.len() { if i == 0 { push_title(mut out, chars[i]) } else { push_lower(mut out, chars, i) } }
+    move out
+}
+priv fn swapcase(s: str) -> str {
+    let chars = chars_of(s)
+    let out = ""
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if is_upper(c) { push_lower(mut out, chars, i) } else if is_lower(c) { push_upper(mut out, c) } else { out.push_scalar(c) }
+    }
+    move out
+}
+
+/// `isdigit()` and its kind: not empty, and every character passes.
+priv fn all_chars(s: str, pass: (u32) -> bool) -> bool {
+    if s.is_empty() { return false }
+    for c in s.chars() { if !pass(c) { return false } }
+    true
+}
+/// The `is...` methods by name.
+priv fn is_kind(s: str, name: str) -> bool {
+    match name {
+        "isalpha" => all_chars(s, { c => is_alpha(c) }),
+        "isdecimal" => all_chars(s, { c => in_ranges(DECIMAL, c) }),
+        "isdigit" => all_chars(s, { c => in_ranges(DIGIT, c) }),
+        "isnumeric" => all_chars(s, { c => in_ranges(NUMERIC, c) }),
+        "isalnum" => all_chars(s, { c => is_alpha(c) || in_ranges(NUMERIC, c) || in_ranges(DIGIT, c) || in_ranges(DECIMAL, c) }),
+        "isspace" => all_chars(s, { c => is_space(c) }),
+        "isascii" => std.text.is_ascii(s),
+        "isprintable" => s.is_empty() || all_chars(s, { c => in_ranges(PRINTABLE, c) }),
+        "isupper" => one_case(s, true),
+        "islower" => one_case(s, false),
+        "istitle" => is_title(s),
+        _ => false,
+    }
+}
+/// Has letters of the case and none of the other.
+priv fn one_case(s: str, want_upper: bool) -> bool {
+    let found = false
+    for c in s.chars() {
+        let up = is_upper(c)
+        let low = is_lower(c)
+        if in_ranges(TITLE, c) || (if want_upper { low } else { up }) { return false }
+        if if want_upper { up } else { low } { found = true }
+    }
+    found
+}
+priv fn is_title(s: str) -> bool {
+    let found = false
+    let inside = false
+    for c in s.chars() {
+        if is_upper(c) || in_ranges(TITLE, c) {
+            if inside { return false }
+            inside = true
+            found = true
+        } else if is_lower(c) {
+            if !inside { return false }
+            found = true
+        } else {
+            inside = false
+        }
+    }
+    found
+}
+
+/// Which ends `strip` works on.
+@derive(Copy, Eq)
+priv enum Side { Left, Right, Both }
+/// `strip()`; `chars` is the set of characters to remove, white space by default.
+priv fn strip(s: str, chars: Option<str>, side: Side) -> str {
+    let set: Vec<u32> = match chars { .Some(c) => chars_of(c), .None => [] }
+    let by_space = chars is .None
+    let all = chars_of(s)
+    let from: u64 = 0
+    let to = all.len()
+    if side != .Right { while from < to && (if by_space { is_space(all[from]) } else { set.contains(all[from]) }) { from += 1 } }
+    if side != .Left { while to > from && (if by_space { is_space(all[to - 1]) } else { set.contains(all[to - 1]) }) { to -= 1 } }
+    text_of(all[from..to])
+}
+
+/// `split()` at white space, at most `limit` times when it isn't negative.
+pub fn split_space(s: str, limit: i64 = -1) -> Vec<str> {
+    let chars = chars_of(s)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        while i < chars.len() && is_space(chars[i]) { i += 1 }
+        if i == chars.len() { break }
+        if limit >= 0 && out.len().to_i64() >= limit {
+            out.push(text_of(chars[i..]))
+            break
+        }
+        let start = i
+        while i < chars.len() && !is_space(chars[i]) { i += 1 }
+        out.push(text_of(chars[start..i]))
+    }
+    move out
+}
+priv fn rsplit_space(s: str, limit: i64) -> Vec<str> {
+    let chars = chars_of(s)
+    let out: Vec<str> = []
+    let i = chars.len()
+    loop {
+        while i > 0 && is_space(chars[i - 1]) { i -= 1 }
+        if i == 0 { break }
+        if limit >= 0 && out.len().to_i64() >= limit {
+            out.push(text_of(chars[0..i]))
+            break
+        }
+        let end = i
+        while i > 0 && !is_space(chars[i - 1]) { i -= 1 }
+        out.push(text_of(chars[i..end]))
+    }
+    out.reverse()
+    move out
+}
+/// `split(sep)`; `sep` isn't empty.
+pub fn split_by(s: str, sep: str, limit: i64 = -1) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while limit < 0 || out.len().to_i64() < limit {
+        let at: Option<u64> = try s.find_from(sep, from)
+        let .Some(i) = at else { break }
+        out.push(s[from..i].clone())
+        from = i + sep.len()
+    }
+    out.push(s[from..s.len()].clone())
+    move out
+}
+priv fn rsplit_by(s: str, sep: str, limit: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    let to = s.len()
+    while limit < 0 || out.len().to_i64() < limit {
+        let at: Option<u64> = try std.text.rfind(s[0..to], sep)
+        let .Some(i) = at else { break }
+        out.push(s[i + sep.len()..to].clone())
+        to = i
+    }
+    out.push(s[0..to].clone())
+    out.reverse()
+    move out
+}
+priv fn splitlines(s: str, keepends: bool) -> Vec<str> {
+    let chars = chars_of(s)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        let end = i
+        i += 1
+        if (c >= 10 && c <= 13) || (c >= 0x1c && c <= 0x1e) || c == 0x85 || c == 0x2028 || c == 0x2029 {
+            if c == 13 && i < chars.len() && chars[i] == 10 { i += 1 }
+            out.push(text_of(chars[start..if keepends { i } else { end }]))
+            start = i
+        }
+    }
+    if start < chars.len() { out.push(text_of(chars[start..])) }
+    move out
+}
+/// `replace(old, new, count)`; an empty `old` is between all characters.
+priv fn replace(s: str, old: str, new: str, count: i64) -> str {
+    if old != "" { return std.text.join(split_by(s, old, count), new) }
+    let out = ""
+    let n: i64 = 0
+    for c in s.chars() {
+        if count < 0 || n < count { out.push(new); n += 1 }
+        out.push_scalar(c)
+    }
+    if count < 0 || n < count { out.push(new) }
+    move out
+}
+/// Python's reading of slice bounds: negative ones count from the end.
+priv fn bounds(len: u64, start: Option<i64>, end: Option<i64>) -> (u64, u64) {
+    (bound(len.to_i64(), start ?? 0), bound(len.to_i64(), end ?? len.to_i64()))
+}
+priv fn bound(n: i64, x: i64) -> u64 {
+    let at = if x < 0 { std.num.max<i64>(x + n, 0) } else { std.num.min<i64>(x, n) }
+    at.to_u64()
+}
+/// Character position of `needle` between `start` and `end`.
+priv fn find(s: str, needle: str, start: Option<i64>, end: Option<i64>, from_right: bool) -> Option<u64> {
+    let n = count_chars(s)
+    if start is .Some(x) && x > n.to_i64() { return .None }
+    let (a, b) = bounds(n, start, end)
+    if a > b { return .None }
+    let lo = char_offset(s, a)
+    let hi = char_offset(s, b)
+    let part: view str = s[lo..hi]
+    let hit: Option<u64> = if from_right { try std.text.rfind(part, needle) } else { try std.text.find(part, needle) }
+    match hit { .Some(i) => .Some(a + count_chars(part[0..i])), .None => .None }
+}
+/// How many times `needle` occurs without overlaps.
+priv fn count(s: str, needle: str, start: Option<i64>, end: Option<i64>) -> u64 {
+    let n = count_chars(s)
+    if start is .Some(x) && x > n.to_i64() { return 0 }
+    let (a, b) = bounds(n, start, end)
+    if a > b { return 0 }
+    if needle == "" { return b - a + 1 }
+    split_by(slice_chars(s, a, b), needle).len() - 1
+}
+/// Whether the part between `start` and `end` starts (or ends) with `affix`.
+priv fn has_affix(s: str, affix: str, start: Option<i64>, end: Option<i64>, at_end: bool) -> bool {
+    if start is .None && end is .None { return if at_end { s.ends_with(affix) } else { s.starts_with(affix) } }
+    let n = count_chars(s)
+    if start is .Some(x) && x > n.to_i64() { return false }
+    let (a, b) = bounds(n, start, end)
+    if a > b { return false }
+    let part = slice_chars(s, a, b)
+    if at_end { part.ends_with(affix) } else { part.starts_with(affix) }
+}
+/// `zfill`, `ljust`, `rjust` and `center`.
+priv fn pad(s: str, width: i64, fill: u32, how: str) -> str {
+    let n = count_chars(s).to_i64()
+    if width <= n { return s.clone() }
+    let total = (width - n).to_u64()
+    let left: u64 = match how {
+        "ljust" => 0,
+        // Python gives the odd character to the left side when the width is odd.
+        "center" => total / 2 + (total & width.to_u64() & 1),
+        _ => total,
+    }
+    let out = ""
+    let body: view str = s
+    if how == "zfill" && (s.starts_with("-") || s.starts_with("+")) { out.push(s[0..1]); body = s[1..s.len()] }
+    for _ in 0..left { out.push_scalar(fill) }
+    out.push(body)
+    for _ in left..total { out.push_scalar(fill) }
+    move out
+}
+
+/// `repr()` of a text.
+priv fn quoted(s: str) -> str {
+    let quote: u32 = if s.contains("'") && !s.contains("\"") { '"' } else { '\'' }
+    let out = ""
+    out.push_scalar(quote)
+    for c in s.chars() {
+        let code: u32 = c
+        if code == quote || code == '\\' { out.push("\\"); out.push_scalar(code) }
+        else if code == 10 { out.push("\\n") }
+        else if code == 13 { out.push("\\r") }
+        else if code == 9 { out.push("\\t") }
+        else if in_ranges(PRINTABLE, code) { out.push_scalar(code) }
+        else {
+            let hex: Vec<u8> = []
+            let width: u64 = if code < 0x100 { 2 } else if code < 0x10000 { 4 } else { 8 }
+            hex.push_hex(code.to_u64(), width, .Lower)
+            out.push(if width == 2 { "\\x" } else if width == 4 { "\\u" } else { "\\U" })
+            out.push(hex.to_str() ?? "")
+        }
+    }
+    out.push_scalar(quote)
+    move out
+}
+
+// For the filters next door ---------------------------------------------------------------------
+
+/// `repr()` of a text, as Python's messages have it.
+pub fn text_repr(s: str) -> str { quoted(s) }
+/// `len()` of a text: its characters.
+pub fn count_text(s: str) -> u64 { count_chars(s) }
+/// `strip()`.
+pub fn trim(s: str) -> str { strip(s, .None, .Both) }
+/// `float(text)`, `.None` when it isn't a number.
+pub fn to_float(s: str) -> Option<f64> { try parse_float(s) }
+/// The text without white space around and with the digits of every script as `0` to `9`.
+pub fn ascii_digits(s: str) -> str { plain_digits(s) }

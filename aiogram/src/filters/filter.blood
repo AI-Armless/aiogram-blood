@@ -34,7 +34,7 @@ pub fn Filter.check(f: Filter, mut ctx: Context) -> bool needs { App, client.Ses
         .State(s) => s.check(ctx),
         .Magic(m) => m.check(mut ctx)?,
         .MagicData(m) => m.check_data(mut ctx)?,
-        .ChatMemberUpdated(c) => c.check(ctx),
+        .ChatMemberUpdated(c) => c.check(ctx)?,
         .CallbackData(c) => c.check(mut ctx)?,
         .ExceptionType(e) => e.check(ctx),
         .ExceptionMessage(e) => e.check(mut ctx)?,

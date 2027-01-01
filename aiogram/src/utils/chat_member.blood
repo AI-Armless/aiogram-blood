@@ -1,0 +1,16 @@
+/// Groups of chat member types (`aiogram.utils.chat_member`).
+namespace aiogram.utils.chat_member
+
+/// `isinstance(member, ADMINS)`: the owner or an administrator.
+pub fn is_admin(m: aiogram.types.ChatMemberUnion) -> bool { m is .Owner(_) | .Administrator(_) }
+/// `isinstance(member, USERS)`: an ordinary member or a restricted user.
+pub fn is_user(m: aiogram.types.ChatMemberUnion) -> bool { m is .Member(_) | .Restricted(_) }
+/// `isinstance(member, MEMBERS)`. A restricted user stays `Restricted` after leaving the chat, so this is
+/// true for one who isn't there any more; [[is_chat_member]] looks closer.
+pub fn is_member_type(m: aiogram.types.ChatMemberUnion) -> bool { is_admin(m) || is_user(m) }
+/// `isinstance(member, NOT_MEMBERS)`: left or banned.
+pub fn is_not_member_type(m: aiogram.types.ChatMemberUnion) -> bool { m is .Left(_) | .Banned(_) }
+/// Whether the user is in the chat now.
+pub fn is_chat_member(m: aiogram.types.ChatMemberUnion) -> bool { match m { .Restricted(r) => r.is_member, _ => is_member_type(m) } }
+/// Reads a chat member from JSON by its `status` (`ChatMemberAdapter`).
+pub fn parse_chat_member(json: str) -> aiogram.types.ChatMemberUnion fails { std.json.Bad } { std.json.decode(json)? }

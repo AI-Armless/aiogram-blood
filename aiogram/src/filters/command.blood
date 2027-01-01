@@ -1,0 +1,233 @@
+/// Commands in messages: `/start`, `/help@my_bot 42`.
+namespace aiogram.filters
+
+/// A command name, or a regular expression for it.
+pub enum CommandPattern { Name(str), Regexp(aiogram.magic.Pattern) }
+
+/// Options of a [[Command]].
+pub struct CommandOptions {
+    /// Every character of it is an allowed prefix.
+    pub prefix: str = "/",
+    /// Not for regular expressions: give those their own flag.
+    pub ignore_case: bool = false,
+    /// Accept commands addressed to other bots too.
+    pub ignore_mention: bool = false,
+    /// A last check over the [[CommandObject]]. What it puts under names with [[magic.F.as_]] goes to the handler.
+    pub magic: Option<aiogram.magic.F> = .None,
+}
+
+/// Passes for messages that start with one of the commands and puts a [[CommandObject]] into
+/// `ctx.data` as `command`.
+pub struct Command {
+    priv commands: Vec<CommandPattern>,
+    priv matchers: Vec<Option<aiogram.magic.Matcher>>,
+    pub prefix: str,
+    pub ignore_case: bool,
+    pub ignore_mention: bool,
+    pub magic: Option<aiogram.magic.F>,
+    /// Set for [[command_start]].
+    priv start: Option<DeepLink> = .None,
+    /// A mistake in the arguments, which fails every check.
+    priv broken: Option<str> = .None,
+}
+/// What `/start` may have after it.
+@derive(Copy)
+priv struct DeepLink { expected: Option<bool>, encoded: bool }
+
+/// Fails on every check when `commands` is empty or a pattern is bad, see [[Command.problem]].
+pub fn Command.new(move commands: Vec<CommandPattern>, move options: CommandOptions = CommandOptions {}) -> Command {
+    let CommandOptions { prefix, ignore_case, ignore_mention, magic } = move options
+    let broken: Option<str> = if commands.is_empty() { .Some("At least one command should be specified") } else { .None }
+    let names: Vec<CommandPattern> = []
+    let matchers: Vec<Option<aiogram.magic.Matcher>> = []
+    for c in move commands {
+        match move c {
+            .Name(n) => {
+                names.push(.Name(if ignore_case { aiogram.magic.casefold(n) } else { n }))
+                matchers.push(.None)
+            },
+            .Regexp(p) => {
+                match try aiogram.magic.Matcher.new(p.clone(), .Match) {
+                    .Ok(m) => matchers.push(.Some(move m)),
+                    .Err(e) => { broken = .Some("$e"); matchers.push(.None) },
+                }
+                names.push(.Regexp(move p))
+            },
+        }
+    }
+    Command { commands: move names, matchers: move matchers, prefix: move prefix, ignore_case, ignore_mention, magic: move magic, broken: move broken }
+}
+pub fn Command.commands(c: Command) -> [CommandPattern] from { c } { c.commands }
+/// A mistake in the arguments, for which Python raises `ValueError` at once.
+pub fn Command.problem(c: Command) -> Option<str> {
+    if c.broken is .Some(why) { return .Some(why.clone()) }
+    match c.magic { .Some(m) => m.problem(), .None => .None }
+}
+
+/// The command `name`, written without its prefix: `aiogram.filters.command("help")`.
+pub fn command(name: str, move options: CommandOptions = CommandOptions {}) -> aiogram.Filter { .Command(Command.new([.Name(name.clone())], move options)) }
+/// Any of the commands.
+pub fn commands(names: [str], move options: CommandOptions = CommandOptions {}) -> aiogram.Filter { .Command(Command.new([CommandPattern.Name(n.clone()) for n in names], move options)) }
+/// Commands that match a regular expression from their start. A bad pattern fails every check.
+pub fn command_regexp(pattern: str, flags: aiogram.magic.RegexFlags = aiogram.magic.RegexFlags {}, move options: CommandOptions = CommandOptions {}) -> aiogram.Filter {
+    match try aiogram.magic.Pattern.compile(pattern, flags) {
+        .Ok(p) => .Command(Command.new([.Regexp(move p)], move options)),
+        .Err(e) => {
+            let c = Command.new([], move options)
+            c.broken = .Some("bad pattern `$pattern`: $e")
+            .Command(move c)
+        },
+    }
+}
+
+/// Options of [[command_start]].
+pub struct StartOptions {
+    /// `.Some(true)` wants something after `/start`, `.Some(false)` wants nothing, `.None` takes both.
+    pub deep_link: Option<bool> = .None,
+    /// Decode what follows with [[utils.payload.decode_payload]]; a payload that can't be decoded doesn't pass.
+    pub deep_link_encoded: bool = false,
+    pub ignore_case: bool = false,
+    pub ignore_mention: bool = false,
+    pub magic: Option<aiogram.magic.F> = .None,
+}
+/// `/start`, with or without the payload of a deep link (`CommandStart`).
+pub fn command_start(move options: StartOptions = StartOptions {}) -> aiogram.Filter { .Command(Command.start(move options)) }
+pub fn Command.start(move options: StartOptions = StartOptions {}) -> Command {
+    let StartOptions { deep_link, deep_link_encoded, ignore_case, ignore_mention, magic } = move options
+    let c = Command.new([.Name("start")], CommandOptions { prefix: "/", ignore_case, ignore_mention, magic: move magic })
+    c.start = .Some(DeepLink { expected: deep_link, encoded: deep_link_encoded })
+    move c
+}
+
+/// The command of a message: `ctx.get<aiogram.filters.CommandObject>("command")`.
+@derive(std.Json, Eq)
+pub struct CommandObject {
+    pub prefix: str = "/",
+    /// Without prefix and mention.
+    pub command: str = "",
+    pub mention: Option<str> = .None,
+    /// Everything after the command.
+    pub args: Option<str> = .None,
+    /// What the regular expression matched, if the command was one.
+    pub regexp_match: Option<aiogram.magic.Match> = .None,
+    /// What the magic filter gave.
+    pub magic_result: Option<std.json.Value> = .None,
+}
+/// Whether a bot is mentioned.
+pub fn CommandObject.mentioned(c: CommandObject) -> bool { (c.mention ?? "") != "" }
+/// The text it was made from, with single spaces.
+pub fn CommandObject.text(c: CommandObject) -> str {
+    let line = "${c.prefix}${c.command}"
+    if c.mention is .Some(m) && m != "" { line.push("@$m") }
+    if c.args is .Some(a) && a != "" { line.push(" $a") }
+    move line
+}
+priv fn CommandObject.to_py(c: CommandObject) -> aiogram.magic.Py {
+    let matched: aiogram.magic.Py = match c.regexp_match { .Some(m) => .Match(m.clone()), .None => .None }
+    aiogram.magic.Py.attr_dict([
+        ("prefix", .Str(c.prefix.clone())), ("command", .Str(c.command.clone())), ("mention", aiogram.magic.Constant.constant(c.mention.clone())),
+        ("args", aiogram.magic.Constant.constant(c.args.clone())), ("regexp_match", move matched), ("magic_result", .None),
+        ("mentioned", .Bool(c.mentioned())), ("text", .Str(c.text())),
+    ])
+}
+
+/// Splits a text into prefix, command, mention and arguments (`Command.extract_command`); `.None` for
+/// an empty one.
+pub fn extract_command(text: str) -> Option<CommandObject> {
+    let words = aiogram.magic.split_space(text, 1)
+    if words.is_empty() { return .None }
+    let full = words[0]
+    let cut: u64 = 1
+    while !full.is_char_boundary(cut) { cut += 1 }
+    let rest: str = full[cut..full.len()].clone()
+    let at: Option<u64> = try rest.find("@")
+    let (name, mention): (str, str) = match at { .Some(i) => (rest[0..i].clone(), rest[i + 1..rest.len()].clone()), .None => (rest.clone(), "") }
+    .Some(CommandObject {
+        prefix: full[0..cut].clone(), command: move name,
+        mention: if mention == "" { .None } else { .Some(mention) },
+        args: words.get_cloned(1),
+    })
+}
+
+pub fn Command.check(c: Command, mut ctx: aiogram.Context) -> bool needs { aiogram.client.Session, std.sys.Clock } fails { aiogram.Error } {
+    let text: str = match ctx.message() catch { _ => return false } {
+        m => if m.text is .Some(t) && t != "" { t.clone() } else { m.caption.clone() ?? "" },
+    }
+    if text.is_empty() { return false }
+    let .Some((found, extra)) = c.parse(text, { => ctx.bot.usernames()? })? else { return false }
+    ctx.put("command", found)
+    if extra is .Dict { .. } { aiogram.magic.merge_into(extra, mut ctx.data) }
+    true
+}
+/// Reads the command in `text` and checks it (`Command.parse_command`). `usernames` is asked only when
+/// the command mentions a bot. Gives the command and the value of the magic filter.
+pub fn Command.parse(c: Command, text: str, usernames: () -> Vec<str> fails E) -> Option<(CommandObject, aiogram.magic.Py)> fails { aiogram.Error, E } {
+    if c.broken is .Some(why) { fail aiogram.Error.Raised { class: "ValueError", message: why.clone() } }
+    let .Some(found) = extract_command(text) else { return .None }
+    if !c.prefix.contains(found.prefix) { return .None }
+    if found.mention is .Some(mention) && !c.ignore_mention {
+        let all = usernames()?
+        let wanted = aiogram.magic.lower(mention)
+        if !all.is_empty() && all.find_index({ u => aiogram.magic.lower(u) == wanted }) is .None { return .None }
+    }
+    if !c.accepts(mut found)? { return .None }
+    if c.start is .Some(link) && !follow_link(link, mut found) { return .None }
+    let .Some(magic) = c.magic else { return .Some((move found, .None)) }
+    let result = magic.resolve_value(found.to_py())?
+    if !result.is_truthy() { return .None }
+    found.magic_result = .Some(result.to_json())
+    .Some((move found, move result))
+}
+/// `Command.validate_command`.
+priv fn Command.accepts(c: Command, mut found: CommandObject) -> bool fails { aiogram.Error } {
+    let name: str = if c.ignore_case { aiogram.magic.casefold(found.command) } else { found.command.clone() }
+    for i in 0..c.commands.len() {
+        if c.matchers[i] is .Some(m) {
+            let hit = m.find(found.command) catch { e => fail .Raised { class: "RuntimeError", message: "$e" } }
+            if hit is .Some(_) {
+                found.regexp_match = move hit
+                return true
+            }
+        } else if c.commands[i] is .Name(n) && n == name {
+            return true
+        }
+    }
+    false
+}
+/// `CommandStart.validate_deeplink`.
+priv fn follow_link(link: DeepLink, mut found: CommandObject) -> bool {
+    let .Some(expected) = link.expected else { return true }
+    let args = found.args.clone() ?? ""
+    if !expected { return args == "" }
+    if args == "" { return false }
+    if link.encoded {
+        let .Ok(payload) = try aiogram.utils.payload.decode_payload(args) else { return false }
+        found.args = .Some(payload)
+    }
+    true
+}
+
+/// A command as the flag `commands` of its handler shows it, for building a help text.
+@derive(std.Json, Eq)
+pub struct CommandInfo {
+    /// Names, and the source of regular expressions.
+    pub commands: Vec<str>,
+    /// Which of `commands` are regular expressions.
+    pub regexps: Vec<bool>,
+    pub prefix: str,
+    pub ignore_case: bool,
+    pub ignore_mention: bool,
+}
+pub fn Command.info(c: Command) -> CommandInfo {
+    CommandInfo {
+        commands: [match p { .Name(n) => n.clone(), .Regexp(r) => r.source.clone() } for p in c.commands], regexps: [p is .Regexp(_) for p in c.commands],
+        prefix: c.prefix.clone(), ignore_case: c.ignore_case, ignore_mention: c.ignore_mention,
+    }
+}
+/// Adds a [[CommandInfo]] to the list in the flag `commands`. Python keeps the filter itself there.
+pub fn Command.update_handler_flags(c: Command, mut flags: Map<str, std.json.Value>) {
+    let all: Vec<std.json.Value> = []
+    if flags.get_view("commands") is .Some(.List { items }) { for i in 0..items.len() { all.push(items.get(i).clone()) } }
+    all.push(std.json.Value.parse(std.json.encode(c.info())) ?? .Null)
+    flags.insert("commands", .List { items: move all.items })
+}

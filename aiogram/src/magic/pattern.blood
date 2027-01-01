@@ -1,0 +1,574 @@
+/// Python's `re` on top of the `regex` package: the pattern syntax, the matching modes and the
+/// match object.
+namespace aiogram.magic
+
+/// How `F.regexp` and the filters apply a pattern (`RegexpMode`).
+@derive(Copy, Eq, Show)
+pub enum RegexpMode {
+    /// At the start of the text (`re.match`).
+    Match,
+    /// Anywhere (`re.search`).
+    Search,
+    /// Every match, as texts (`re.findall`).
+    Findall,
+    /// Every match, as [[Match]] objects (`re.finditer`).
+    Finditer,
+    /// The whole text (`re.fullmatch`).
+    Fullmatch,
+}
+
+/// Python's `re.IGNORECASE` and the others.
+@derive(Copy, Eq)
+pub struct RegexFlags {
+    pub ignore_case: bool = false,
+    pub multi_line: bool = false,
+    pub dot_all: bool = false,
+    pub verbose: bool = false,
+    pub ascii: bool = false,
+}
+
+/// A pattern Python's `re.compile` would refuse, or that this port can't run.
+@derive(Eq)
+pub struct PatternError {
+    pub message: str,
+    /// Position in the pattern, in characters.
+    pub at: u64,
+}
+impl std.Show for PatternError { fn show(x: Self, mut s: str) { s.push("${x.message} at position ${x.at}") } }
+
+/// A checked regular expression in Python's syntax.
+///
+/// `\w`, `\d`, `\s` and `\b` know Unicode as in Python. Not supported: conditional groups
+/// (`(?(1)a|b)`) and character names (`\N{..}`); both are refused when compiling.
+pub struct Pattern {
+    pub source: str,
+    pub flags: RegexFlags,
+    /// The pattern in the syntax of the `regex` package.
+    priv body: str,
+    priv info: Groups,
+}
+/// Names of the groups (`""` when a group has none) and the order in which they close.
+priv struct Groups { names: Vec<str>, closed: Vec<u64> }
+
+/// Checks `source` and translates it.
+pub fn Pattern.compile(source: str, flags: RegexFlags = RegexFlags {}) -> Pattern fails { PatternError } {
+    let t = Translator { src: chars_of(source) }
+    let used = global_flags(mut t, flags)?
+    let body = alternatives(mut t, used, 0)?
+    if t.at < t.src.len() { fail PatternError { message: "unbalanced parenthesis", at: t.at } }
+    if used.ignore_case { body = "(?i)$body" }
+    let Translator { names, closed, .. } = move t
+    let p = Pattern { source: source.clone(), flags: used, body: move body, info: Groups { names: move names, closed: move closed } }
+    let _ = p.engine(p.body)?
+    move p
+}
+priv fn Pattern.engine(p: Pattern, body: str) -> regex.PcreMatcher fails { PatternError } {
+    regex.compile_pcre(body) catch { regex.Refused { why, .. } => fail PatternError { message: "can't compile `${p.source}`: $why", at: 0 } }
+}
+
+/// A pattern ready to run in one mode.
+pub struct Matcher {
+    pub pattern: Pattern,
+    pub mode: RegexpMode,
+    priv first: regex.PcreMatcher,
+    /// Finds the next match after one that ended where this search starts: it may not be empty there.
+    priv next: Option<regex.PcreMatcher>,
+}
+pub fn Matcher.new(move pattern: Pattern, mode: RegexpMode) -> Matcher fails { PatternError } {
+    let b = pattern.body.clone()
+    let first = pattern.engine(match mode {
+        .Match => "\\A(?:$b)",
+        .Fullmatch => "\\A(?:$b)\\z",
+        .Search | .Findall | .Finditer => "(?:$b)",
+    })?
+    let next: Option<regex.PcreMatcher> = if mode is .Findall | .Finditer { .Some(pattern.engine("(?:$b)(?!\\G)")?) } else { .None }
+    Matcher { pattern: move pattern, mode, first: move first, next: move next }
+}
+
+/// What matched: Python's `re.Match` as plain data. Positions count characters.
+@derive(std.Json, Eq)
+pub struct Match {
+    /// The text that was searched.
+    pub string: str,
+    /// Start and end of the whole match and of each group; `.None` for a group that took no part.
+    pub spans: Vec<Option<Span>>,
+    /// Names of the groups, `""` for a group without one; `names[0]` is group 1.
+    pub names: Vec<str> = [],
+    /// The last group that matched (`Match.lastindex`).
+    pub lastindex: Option<u64> = .None,
+}
+@derive(std.Json, Copy, Eq, Show)
+pub struct Span { pub start: u64, pub end: u64 }
+
+/// Text of a group, 0 is the whole match; `.None` when it took no part or there is no such group.
+pub fn Match.group(m: Match, index: u64) -> Option<str> {
+    match m.spans.get_view(index) {
+        .Some(.Some(s)) => .Some(slice_chars(m.string, s.start, s.end)),
+        _ => .None,
+    }
+}
+/// Text of the group `(?P<name>..)`.
+pub fn Match.named(m: Match, name: str) -> Option<str> {
+    match m.index_of(name) { .Some(i) => m.group(i), .None => .None }
+}
+/// Number of the group called `name`.
+pub fn Match.index_of(m: Match, name: str) -> Option<u64> {
+    if name == "" { return .None }
+    match m.names.find_index({ n => n == name }) { .Some(i) => .Some(i + 1), .None => .None }
+}
+/// Texts of all groups but the whole match.
+pub fn Match.groups(m: Match) -> Vec<Option<str>> { [m.group(i) for i in 1..m.spans.len()] }
+/// Start and end of a group.
+pub fn Match.span(m: Match, index: u64 = 0) -> Option<Span> { m.spans.get_cloned(index) ?? .None }
+
+/// The first match, or `.None`. Fails when the search needs more work than the engine allows.
+pub fn Matcher.find(m: Matcher, text: str) -> Option<Match> fails { PatternError } {
+    match m.run(m.first, text, 0)? { .Some(caps) => .Some(m.to_match(text, caps)), .None => .None }
+}
+/// Every match from left to right, as `re.finditer` gives them.
+pub fn Matcher.find_all(m: Matcher, text: str) -> Vec<Match> fails { PatternError } {
+    let out: Vec<Match> = []
+    let at: u64 = 0
+    let caps = m.run(m.first, text, 0)?
+    while caps is .Some(found) {
+        out.push(m.to_match(text, found))
+        if found[0] is .Some(whole) { at = whole.hi }
+        caps = match m.next { .Some(n) => m.run(n, text, at)?, .None => .None }
+    }
+    move out
+}
+/// What `re.findall` gives: the whole match, the only group, or all groups of each match.
+pub fn Matcher.find_texts(m: Matcher, text: str) -> Vec<Vec<str>> fails { PatternError } {
+    let out: Vec<Vec<str>> = []
+    for f in m.find_all(text)? {
+        let row: Vec<str> = if f.spans.len() == 1 { [f.group(0) ?? ""] } else { [f.group(i) ?? "" for i in 1..f.spans.len()] }
+        out.push(move row)
+    }
+    move out
+}
+priv fn Matcher.run(m: Matcher, engine: regex.PcreMatcher, text: str, at: u64) -> Option<Vec<Option<regex.Span>>> fails { PatternError } {
+    engine.try_captures_at(text, at) catch {
+        regex.MatchLimitExceeded {} => fail PatternError { message: "`${m.pattern.source}` needs too much work on this text", at: 0 },
+    }
+}
+priv fn Matcher.to_match(m: Matcher, text: str, caps: Vec<Option<regex.Span>>) -> Match {
+    let ascii = std.text.is_ascii(text)
+    let spans: Vec<Option<Span>> = []
+    for c in caps {
+        spans.push(match c {
+            .Some(s) => .Some(if ascii { Span { start: s.lo, end: s.hi } } else { Span { start: count_chars(text[0..s.lo]), end: count_chars(text[0..s.hi]) } }),
+            .None => .None,
+        })
+    }
+    // The group that closed last: the one that ends last, and of those that end together the
+    // one whose parenthesis closes last.
+    let last: Option<u64> = .None
+    let best: (u64, u64) = (0, 0)
+    for i in 1..spans.len() {
+        if spans[i] is .Some(s) {
+            let rank = m.pattern.info.closed.get_cloned(i - 1) ?? 0
+            if last is .None || s.end > best.0 || (s.end == best.0 && rank > best.1) {
+                last = .Some(i)
+                best = (s.end, rank)
+            }
+        }
+    }
+    Match { string: text.clone(), spans: move spans, names: m.pattern.info.names.clone(), lastindex: last }
+}
+
+// Translation of the syntax --------------------------------------------------------------------
+
+priv struct Translator {
+    src: Vec<u32>,
+    at: u64 = 0,
+    names: Vec<str> = [],
+    /// For each group, when its parenthesis closed; 0 while it is open.
+    closed: Vec<u64> = [],
+    clock: u64 = 0,
+}
+priv const WORD: str = "\\p{L}\\p{N}_"
+priv const WORD_ASCII: str = "a-zA-Z0-9_"
+priv const SPACE_CLASS: str = "\\x{09}-\\x{0d}\\x{1c}-\\x{20}\\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}"
+priv const SPACE_ASCII: str = "\\x{09}-\\x{0d}\\x{20}"
+/// Deepest nesting of groups.
+priv const MAX_GROUP_DEPTH: u64 = 200
+
+priv fn bad(message: str, at: u64) -> PatternError { PatternError { message: message.clone(), at } }
+priv fn peek_char(t: Translator, ahead: u64 = 0) -> u32 { t.src.get_cloned(t.at + ahead) ?? 0 }
+priv fn more(t: Translator) -> bool { t.at < t.src.len() }
+priv fn eat(mut t: Translator, c: u32) -> bool {
+    if more(t) && peek_char(t) == c { t.at += 1; true } else { false }
+}
+
+/// `(?ims)` at the very start, where Python allows flags for the whole pattern.
+priv fn global_flags(mut t: Translator, flags: RegexFlags) -> RegexFlags fails { PatternError } {
+    let out = flags
+    loop {
+        if out.verbose { skip_verbose(mut t) }
+        if peek_char(t) != '(' || peek_char(t, 1) != '?' { return out }
+        let i: u64 = 2
+        let found = out
+        while flag_letter(peek_char(t, i), mut found) { i += 1 }
+        if i == 2 || peek_char(t, i) != ')' { return out }
+        out = found
+        t.at += i + 1
+    }
+}
+/// Sets the flag of the letter; `L` is refused by Python for text patterns, `u` is the default.
+priv fn flag_letter(c: u32, mut f: RegexFlags) -> bool {
+    match c {
+        'i' => { f.ignore_case = true },
+        'm' => { f.multi_line = true },
+        's' => { f.dot_all = true },
+        'x' => { f.verbose = true },
+        'a' => { f.ascii = true },
+        'u' => {},
+        _ => return false,
+    }
+    true
+}
+priv fn skip_verbose(mut t: Translator) {
+    while more(t) {
+        let c = peek_char(t)
+        if c == ' ' || (c >= 9 && c <= 13) { t.at += 1 }
+        else if c == '#' { while more(t) && peek_char(t) != '\n' { t.at += 1 } }
+        else { break }
+    }
+}
+
+priv fn alternatives(mut t: Translator, flags: RegexFlags, depth: u64) -> str fails { PatternError } {
+    if depth > MAX_GROUP_DEPTH { fail bad("too many nested groups", t.at) }
+    let out = ""
+    loop {
+        out.push(sequence(mut t, flags, depth)?)
+        if !eat(mut t, '|') { return move out }
+        out.push("|")
+    }
+}
+
+/// What the last item was, for the errors about quantifiers.
+@derive(Copy, Eq)
+priv enum Last { Nothing, Anchor, Item, Repeat }
+
+priv fn sequence(mut t: Translator, flags: RegexFlags, depth: u64) -> str fails { PatternError } {
+    let out = ""
+    let last: Last = .Nothing
+    loop {
+        if flags.verbose { skip_verbose(mut t) }
+        if !more(t) { return move out }
+        let start = t.at
+        let c = peek_char(t)
+        if c == '|' || c == ')' { return move out }
+        t.at += 1
+        match c {
+            '*' | '+' | '?' | '{' => {
+                let quantity: Option<str> = match c { '*' => .Some("*"), '+' => .Some("+"), '?' => .Some("?"), _ => braces(mut t)? }
+                match quantity {
+                    .None => { out.push("\\{"); last = .Item },
+                    .Some(q) => {
+                        if last is .Nothing | .Anchor { fail bad("nothing to repeat", start) }
+                        if last is .Repeat { fail bad("multiple repeat", start) }
+                        out.push(q)
+                        // Lazy and possessive quantifiers.
+                        if eat(mut t, '?') { out.push("?") } else if eat(mut t, '+') { out.push("+") }
+                        last = .Repeat
+                    },
+                }
+            },
+            '.' => { out.push(if flags.dot_all { "[\\s\\S]" } else { "[^\\n]" }); last = .Item },
+            '^' => { out.push(if flags.multi_line { "(?<![^\\n])" } else { "\\A" }); last = .Anchor },
+            '$' => { out.push(if flags.multi_line { "(?![^\\n])" } else { "(?=\\n?\\z)" }); last = .Anchor },
+            '[' => { out.push(class(mut t, flags)?); last = .Item },
+            '(' => if group(mut t, flags, depth)? is .Some(text) { out.push(text); last = .Item },
+            '\\' => { let (text, kind) = escape(mut t, flags)?; out.push(text); last = kind },
+            _ => { push_literal(mut out, c); last = .Item },
+        }
+    }
+}
+
+/// `{m,n}` after its brace, or `.None` when it is just text.
+priv fn braces(mut t: Translator) -> Option<str> fails { PatternError } {
+    let start = t.at
+    let lo = digits(mut t)
+    let hi = lo.clone()
+    if peek_char(t) == '}' && lo == "" {
+        t.at = start
+        return .None
+    }
+    let range = eat(mut t, ',')
+    if range { hi = digits(mut t) }
+    if !eat(mut t, '}') {
+        t.at = start
+        return .None
+    }
+    let a = repeat_count(lo, start)?
+    let b = repeat_count(hi, start)?
+    if lo != "" && hi != "" && a > b { fail bad("min repeat greater than max repeat", start) }
+    .Some(if !range { "{$a}" } else if hi == "" { "{$a,}" } else { "{$a,$b}" })
+}
+priv fn digits(mut t: Translator) -> str {
+    let out = ""
+    while more(t) && peek_char(t) >= '0' && peek_char(t) <= '9' { out.push_scalar(peek_char(t)); t.at += 1 }
+    move out
+}
+priv fn repeat_count(s: str, at: u64) -> u64 fails { PatternError } {
+    if s == "" { return 0 }
+    std.num.parse_u64(s) catch { _ => fail bad("the repetition number is too large", at) }
+}
+
+/// The text after `(`; `.None` for a comment, which leaves no item.
+priv fn group(mut t: Translator, flags: RegexFlags, depth: u64) -> Option<str> fails { PatternError } {
+    let start = t.at - 1
+    if !eat(mut t, '?') { return .Some(capture(mut t, "", flags, depth, start)?) }
+    if !more(t) { fail bad("unexpected end of pattern", t.at) }
+    let c = peek_char(t)
+    t.at += 1
+    match c {
+        ':' => .Some("(?:${inside(mut t, flags, depth, start)?})"),
+        '=' => .Some("(?=${inside(mut t, flags, depth, start)?})"),
+        '!' => .Some("(?!${inside(mut t, flags, depth, start)?})"),
+        '>' => .Some("(?>${inside(mut t, flags, depth, start)?})"),
+        '#' => {
+            while more(t) && peek_char(t) != ')' { t.at += 1 }
+            if !eat(mut t, ')') { fail bad("missing ), unterminated comment", start) }
+            .None
+        },
+        '<' => {
+            let d = peek_char(t)
+            if d != '=' && d != '!' { fail bad("unknown extension ?<${std.text.from_scalar(d)}", start + 1) }
+            t.at += 1
+            .Some("(?<${std.text.from_scalar(d)}${inside(mut t, flags, depth, start)?})")
+        },
+        'P' => {
+            if eat(mut t, '<') {
+                let name = group_name(mut t, '>')?
+                for n in t.names { if n == name { fail bad("redefinition of group name '$name'", start) } }
+                .Some(capture(mut t, name, flags, depth, start)?)
+            } else if eat(mut t, '=') {
+                let name = group_name(mut t, ')')?
+                let .Some(i) = t.names.find_index({ n => n == name }) else { fail bad("unknown group name '$name'", start + 4) }
+                if t.closed[i] == 0 { fail bad("cannot refer to an open group", start) }
+                .Some("(?:\\${i + 1})")
+            } else {
+                fail bad("unknown extension ?P${std.text.from_scalar(peek_char(t))}", start + 1)
+            }
+        },
+        '(' => fail bad("conditional groups aren't supported by this port", start),
+        _ => {
+            t.at -= 1
+            scoped_flags(mut t, flags, depth, start)?
+        },
+    }
+}
+priv fn inside(mut t: Translator, flags: RegexFlags, depth: u64, start: u64) -> str fails { PatternError } {
+    let body = alternatives(mut t, flags, depth + 1)?
+    if !eat(mut t, ')') { fail bad("missing ), unterminated subpattern", start) }
+    move body
+}
+priv fn capture(mut t: Translator, name: str, flags: RegexFlags, depth: u64, start: u64) -> str fails { PatternError } {
+    let index = t.names.len()
+    t.names.push(name.clone())
+    t.closed.push(0)
+    let body = inside(mut t, flags, depth, start)?
+    t.clock += 1
+    t.closed[index] = t.clock
+    "($body)"
+}
+priv fn group_name(mut t: Translator, end: u32) -> str fails { PatternError } {
+    let start = t.at
+    let out = ""
+    while more(t) && peek_char(t) != end { out.push_scalar(peek_char(t)); t.at += 1 }
+    if !eat(mut t, end) { fail bad("missing ${std.text.from_scalar(end)}, unterminated name", start) }
+    if out == "" { fail bad("missing group name", start) }
+    for i in start..t.at - 1 {
+        let c = t.src[i]
+        if !(c == '_' || in_ranges(ALPHA, c) || (i > start && in_ranges(NUMERIC, c))) { fail bad("bad character in group name '$out'", start) }
+    }
+    move out
+}
+/// `(?i-s:...)`.
+priv fn scoped_flags(mut t: Translator, flags: RegexFlags, depth: u64, start: u64) -> Option<str> fails { PatternError } {
+    let on = flags
+    let any = false
+    while flag_letter(peek_char(t), mut on) { t.at += 1; any = true }
+    let off = RegexFlags {}
+    if eat(mut t, '-') {
+        let negated = false
+        while peek_char(t) != 'a' && peek_char(t) != 'u' && flag_letter(peek_char(t), mut off) { t.at += 1; negated = true }
+        if !negated { fail bad("missing flag", t.at) }
+    } else if !any {
+        fail bad("unknown extension ?${std.text.from_scalar(peek_char(t))}", start + 1)
+    } else if peek_char(t) == ')' {
+        fail bad("global flags not at the start of the expression", start)
+    }
+    if !eat(mut t, ':') { fail bad(if more(t) { "unknown flag" } else { "missing -, : or )" }, t.at) }
+    let inner = RegexFlags {
+        ignore_case: on.ignore_case && !off.ignore_case, multi_line: on.multi_line && !off.multi_line,
+        dot_all: on.dot_all && !off.dot_all, verbose: on.verbose && !off.verbose, ascii: on.ascii,
+    }
+    let body = inside(mut t, inner, depth, start)?
+    .Some(if inner.ignore_case == flags.ignore_case { "(?:$body)" } else if inner.ignore_case { "(?i:$body)" } else { "(?-i:$body)" })
+}
+
+priv fn push_literal(mut out: str, c: u32) {
+    if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0xa1 { out.push_scalar(c) }
+    else {
+        let hex: Vec<u8> = []
+        hex.push_hex(c.to_u64(), 2, .Lower)
+        out.push("\\x{${hex.to_str() ?? ""}}")
+    }
+}
+
+/// What follows a backslash outside a class.
+priv fn escape(mut t: Translator, flags: RegexFlags) -> (str, Last) fails { PatternError } {
+    let start = t.at - 1
+    if !more(t) { fail bad("bad escape (end of pattern)", start) }
+    let c = peek_char(t)
+    let word: str = if flags.ascii { WORD_ASCII } else { WORD }
+    let simple: Option<(str, Last)> = match c {
+        'A' => .Some(("\\A", .Anchor)),
+        'Z' => .Some(("\\z", .Anchor)),
+        'b' => .Some(("(?:(?<=[$word])(?![$word])|(?<![$word])(?=[$word]))", .Anchor)),
+        // Python says that there is no non-boundary in an empty text.
+        'B' => .Some(("(?:(?!\\A\\z)(?:(?<=[$word])(?=[$word])|(?<![$word])(?![$word])))", .Anchor)),
+        'd' => .Some((if flags.ascii { "[0-9]" } else { "\\p{Nd}" }, .Item)),
+        'D' => .Some((if flags.ascii { "[^0-9]" } else { "\\P{Nd}" }, .Item)),
+        'w' => .Some(("[$word]", .Item)),
+        'W' => .Some(("[^$word]", .Item)),
+        's' => .Some(("[${space_class(flags)}]", .Item)),
+        'S' => .Some(("[^${space_class(flags)}]", .Item)),
+        _ => .None,
+    }
+    if move simple is .Some(found) { t.at += 1; return move found }
+    if c >= '1' && c <= '9' {
+        // Three octal digits are a character, anything else a group.
+        let d = peek_char(t, 1)
+        let e = peek_char(t, 2)
+        if c <= '7' && is_octal(d) && is_octal(e) {
+            let code = (c - '0') * 64 + (d - '0') * 8 + (e - '0')
+            if code > 255 { fail bad("octal escape value outside of range 0-0o377", start) }
+            t.at += 3
+            return (literal(code), .Item)
+        }
+        let n: u64 = (c - '0').to_u64()
+        t.at += 1
+        if d >= '0' && d <= '9' { n = n * 10 + (d - '0').to_u64(); t.at += 1 }
+        if n > t.names.len() { fail bad("invalid group reference $n", start + 1) }
+        if t.closed[n - 1] == 0 { fail bad("cannot refer to an open group", start) }
+        return ("(?:\\$n)", .Item)
+    }
+    (literal(escaped_char(mut t, start, false)?), .Item)
+}
+priv fn space_class(flags: RegexFlags) -> str { if flags.ascii { SPACE_ASCII } else { SPACE_CLASS } }
+priv fn literal(c: u32) -> str { let out = ""; push_literal(mut out, c); move out }
+priv fn is_octal(c: u32) -> bool { c >= '0' && c <= '7' }
+
+/// The character an escape stands for.
+priv fn escaped_char(mut t: Translator, start: u64, in_class: bool) -> u32 fails { PatternError } {
+    let c = peek_char(t)
+    t.at += 1
+    match c {
+        'a' => 7, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, '\\' => '\\',
+        'b' if in_class => 8,
+        'x' => hex_char(mut t, 2, start)?,
+        'u' => hex_char(mut t, 4, start)?,
+        'U' => hex_char(mut t, 8, start)?,
+        'N' => fail bad("character names (\\N{..}) aren't supported by this port", start),
+        _ => {
+            if is_octal(c) && (c == '0' || in_class) {
+                let code = c - '0'
+                let n: u64 = 1
+                while n < 3 && is_octal(peek_char(t)) { code = code * 8 + (peek_char(t) - '0'); t.at += 1; n += 1 }
+                if code > 255 { fail bad("octal escape value outside of range 0-0o377", start) }
+                return code
+            }
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (in_class && c >= '8' && c <= '9') { fail bad("bad escape \\${std.text.from_scalar(c)}", start) }
+            c
+        },
+    }
+}
+priv fn hex_char(mut t: Translator, n: u64, start: u64) -> u32 fails { PatternError } {
+    let code: u64 = 0
+    for _ in 0..n {
+        let c = peek_char(t)
+        let d: u32 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail bad("incomplete escape", start) }
+        code = code * 16 + d.to_u64()
+        t.at += 1
+    }
+    if code > 0x10ffff { fail bad("bad escape", start) }
+    if code >= 0xd800 && code < 0xe000 { fail bad("a surrogate can't occur in text", start) }
+    code.to_u32()
+}
+
+/// `[...]` after its bracket.
+priv fn class(mut t: Translator, flags: RegexFlags) -> str fails { PatternError } {
+    let start = t.at - 1
+    let negated = eat(mut t, '^')
+    let items = ""
+    // Contents of the complements (`\W`), which the engine can't mix with other items.
+    let complements: Vec<str> = []
+    let first = true
+    loop {
+        if !more(t) { fail bad("unterminated character set", start) }
+        if peek_char(t) == ']' && !first { t.at += 1; break }
+        first = false
+        let from = t.at
+        let lo = class_item(mut t, flags)?
+        if peek_char(t) == '-' && more(t) {
+            t.at += 1
+            if !more(t) { fail bad("unterminated character set", start) }
+            if peek_char(t) == ']' {
+                add_item(mut items, mut complements, move lo)
+                push_literal(mut items, '-')
+                t.at += 1
+                break
+            }
+            let hi = class_item(mut t, flags)?
+            match (lo, hi) {
+                (.Char(a), .Char(b)) => {
+                    if b < a { fail bad("bad character range", from) }
+                    push_literal(mut items, a)
+                    items.push("-")
+                    push_literal(mut items, b)
+                },
+                _ => fail bad("bad character range", from),
+            }
+        } else {
+            add_item(mut items, mut complements, move lo)
+        }
+    }
+    if complements.is_empty() { return if negated { "[^$items]" } else { "[$items]" } }
+    let any: Vec<str> = []
+    if items != "" { any.push("[$items]") }
+    for c in complements { any.push("[^$c]") }
+    let joined = std.text.join(any, "|")
+    if negated { "(?:(?!$joined)[\\s\\S])" } else { "(?:$joined)" }
+}
+priv enum ClassItem { Char(u32), Set(str), Complement(str) }
+priv fn add_item(mut items: str, mut complements: Vec<str>, move item: ClassItem) {
+    match move item {
+        .Char(c) => push_literal(mut items, c),
+        .Set(s) => items.push(s),
+        .Complement(s) => complements.push(move s),
+    }
+}
+priv fn class_item(mut t: Translator, flags: RegexFlags) -> ClassItem fails { PatternError } {
+    let start = t.at
+    let c = peek_char(t)
+    t.at += 1
+    if c != '\\' { return .Char(c) }
+    if !more(t) { fail bad("bad escape (end of pattern)", start) }
+    let word: str = if flags.ascii { WORD_ASCII } else { WORD }
+    let digit: str = if flags.ascii { "0-9" } else { "\\p{Nd}" }
+    let set: Option<ClassItem> = match peek_char(t) {
+        'd' => .Some(.Set(digit)),
+        'D' => .Some(.Complement(digit)),
+        'w' => .Some(.Set(word)),
+        'W' => .Some(.Complement(word)),
+        's' => .Some(.Set(space_class(flags))),
+        'S' => .Some(.Complement(space_class(flags))),
+        _ => .None,
+    }
+    if move set is .Some(found) { t.at += 1; return move found }
+    .Char(escaped_char(mut t, start, true)?)
+}
