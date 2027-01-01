@@ -124,9 +124,6 @@ fn element(v: std.json.Value) -> aiogram.utils.formatting.Text fails { std.json.
     }
 }
 
-@derive(aiogram.filters.CallbackData)
-@aiogram.filters.CallbackData(prefix: "press")
-struct Press { n: i64, what: str }
 @derive(std.Json)
 struct Steps { tree: std.json.Value, slices: Vec<(Option<i64>, Option<i64>)> = [], add: Vec<std.json.Value> = [] }
 fn tree(arg: str) -> str fails { std.json.Bad, aiogram.Error } {
