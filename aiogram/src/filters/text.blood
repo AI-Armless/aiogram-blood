@@ -1,0 +1,83 @@
+/// Filters as text, as Python's `str(filter)` writes them.
+///
+/// What Python shows by its address in memory (`<… object at 0x7f…>`) stands here without the address,
+/// and a class without its module. What a [[ChatMemberUpdatedFilter]] asks for is written out.
+namespace aiogram.filters
+
+const MAGIC_TEXT: str = "<aiogram.utils.magic_filter.MagicFilter object>"
+
+impl std.Show for aiogram.Filter {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Command(c) => c.show(mut s),
+            .State(f) => f.show(mut s),
+            .Magic(_) => s.push(MAGIC_TEXT),
+            .MagicData(_) => s.push("MagicData(magic_data=$MAGIC_TEXT)"),
+            .ChatMemberUpdated(f) => f.show(mut s),
+            .CallbackData(f) => f.show(mut s),
+            .ExceptionType(_) => s.push("<aiogram.filters.exception.ExceptionTypeFilter object>"),
+            .ExceptionMessage(f) => f.show(mut s),
+            .And(_) => s.push("<aiogram.filters.logic._AndFilter object>"),
+            .Or(_) => s.push("<aiogram.filters.logic._OrFilter object>"),
+            .Not(_) => s.push("<aiogram.filters.logic._InvertFilter object>"),
+            .Custom(name) => s.push("<function $name>"),
+        }
+    }
+}
+impl std.Show for Command {
+    fn show(x: Self, mut s: str) {
+        let parts: Vec<str> = []
+        if x.start is .Some(_) {
+            s.push("CommandStart(")
+        } else {
+            s.push("Command(")
+            for c in x.commands {
+                match c { .Name(n) => parts.push(aiogram.magic.text_repr(n)), .Regexp(p) => parts.push("$p") }
+            }
+            parts.push("prefix=${aiogram.magic.text_repr(x.prefix)}")
+        }
+        parts.push("ignore_case=${python_bool(x.ignore_case)}")
+        parts.push("ignore_mention=${python_bool(x.ignore_mention)}")
+        if x.magic is .Some(_) { parts.push("magic=$MAGIC_TEXT") }
+        if x.start is .Some(link) {
+            if link.expected is .Some(wanted) { parts.push("deep_link=${python_bool(wanted)}") }
+            parts.push("deep_link_encoded=${python_bool(link.encoded)}")
+        }
+        s.push(std.text.join(parts, ", "))
+        s.push(")")
+    }
+}
+impl std.Show for StateFilter {
+    fn show(x: Self, mut s: str) { s.push("StateFilter(${std.text.join(["$r" for r in x.states], ", ")})") }
+}
+/// A group is written as its states: the rule doesn't know the name of the class.
+impl std.Show for StateRule {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Name(n) => s.push(aiogram.magic.text_repr(n)),
+            .State(state) => s.push("$state"),
+            .Group(names) => s.push(std.text.join(["<State '$n'>" for n in names], ", ")),
+            .Unset => s.push("None"),
+        }
+    }
+}
+impl std.Show for ChatMemberUpdatedFilter {
+    fn show(x: Self, mut s: str) {
+        let rule: str = match x.member_status_changed { .Marker(m) => "$m", .Group(g) => "$g", .Transition(t) => "$t" }
+        s.push("ChatMemberUpdatedFilter(member_status_changed=$rule)")
+    }
+}
+impl std.Show for CallbackQueryFilter {
+    fn show(x: Self, mut s: str) {
+        s.push("CallbackQueryFilter(callback_data=<class '${x.spec.type_name}'>")
+        if x.rule is .Some(_) { s.push(", rule=$MAGIC_TEXT") }
+        s.push(")")
+    }
+}
+impl std.Show for ExceptionMessageFilter {
+    fn show(x: Self, mut s: str) {
+        let pattern: str = match x.matcher { .Ok(m) => "${m.pattern}", .Err(_) => "re.compile(${aiogram.magic.text_repr(x.pattern)})" }
+        s.push("ExceptionMessageFilter(pattern=$pattern)")
+    }
+}
+priv fn python_bool(b: bool) -> str { if b { "True" } else { "False" } }

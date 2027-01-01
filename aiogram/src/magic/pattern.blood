@@ -71,6 +71,27 @@ priv fn Pattern.engine(p: Pattern, body: str) -> regex.PcreMatcher fails { Patte
     regex.compile_pcre(body) catch { regex.Refused { why, .. } => fail PatternError { message: "can't compile `${p.source}`: $why", at: 0 } }
 }
 
+/// As Python writes a compiled pattern: `re.compile('a.b', re.IGNORECASE|re.DOTALL)`.
+impl std.Show for Pattern {
+    fn show(x: Self, mut s: str) {
+        s.push("re.compile(")
+        let left = 200u64
+        for c in text_repr(x.source).chars() {
+            if left == 0 { break }
+            left -= 1
+            s.push_char(c)
+        }
+        let on: Vec<str> = []
+        if x.flags.ignore_case { on.push("re.IGNORECASE") }
+        if x.flags.multi_line { on.push("re.MULTILINE") }
+        if x.flags.dot_all { on.push("re.DOTALL") }
+        if x.flags.verbose { on.push("re.VERBOSE") }
+        if x.flags.ascii { on.push("re.ASCII") }
+        if !on.is_empty() { s.push(", ${std.text.join(on, "|")}") }
+        s.push(")")
+    }
+}
+
 /// A pattern ready to run in one mode.
 pub struct Matcher {
     pub pattern: Pattern,

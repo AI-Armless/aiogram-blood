@@ -11,7 +11,7 @@ import warnings; warnings.simplefilter("ignore")
 import aiogram.types as T
 from aiogram import F
 from aiogram.client.default import Default
-from aiogram.filters import Command, CommandStart, StateFilter
+from aiogram.filters import Command, CommandStart, ExceptionMessageFilter, StateFilter
 from aiogram.filters import chat_member_updated as CM
 from aiogram.filters.callback_data import CallbackData
 from aiogram.filters.command import CommandException
@@ -185,6 +185,10 @@ def piece(s):
     if s and R.random() < .7:
         i = R.randrange(len(s)); return s[i:i + R.choice([1, 1, 2, 3])]
     return word()
+def shown(f):
+    """`str(filter)` without addresses and modules, which the port doesn't have."""
+    s = re.sub(r" at 0x[0-9a-f]+>", ">", str(f))
+    return re.sub(r"<class '(?:[\w<>]+\.)+(\w+)'>", r"<class '\1'>", s)
 def num(x): return None if x is None else {"i": str(x)}
 def bound(n): return R.choice([None, None, 0, 1, 2, -1, -2, n, n + 1, -n - 1, R.randrange(-5, 9)])
 TEMPLATES = ["{}", "{0!r}", "{:>8}", "{0:{1}}", "{0.year}", "{0[0]}", "{0[k]}", "{!s:^9}", "{{}}", "{", "}", "{0", "{x}", "{:,}", "{0:5}{0}", "{!a}", "{!x}", "{0.nope}", "{0[}", "{0[a]b}", "{:.3}", "{:*<12.4f}"]
@@ -338,6 +342,7 @@ def command():
         cs = [R.choice([word_() or "x", {"re": R.choice([r"test(\d+)", r"(?i)start", r"\w+", r"h(e)l", r"(?P<n>s).*t$", r""]), "flags": R.choice(["", "i"])}]) for _ in range(R.choice([1, 1, 2, 3]))]
         job |= {"commands": cs, "prefix": R.choice(["/", "/", "/!", "!", "", "😀/"])}
         c = Command(*[x if isinstance(x, str) else re.compile(x["re"], flags(x["flags"])) for x in cs], prefix=job["prefix"], **opts)
+    if R.random() < .2: return case(job | {"shown": True}, shown(c))
     args = R.choice(["", "", " ", " 42", " a b  c ", "\nx", "\u00a0y", " dGVzdA", " 0L_RgNC40LLQtdGC", " a", " abcde", " _w", " 8J+YgA", "  ==", " " + encode_payload(word())])
     named = [x for x in job.get("commands", ["start"]) if isinstance(x, str)] + ["test7", "start", "hel"] * (R.random() < .3)
     lead = R.choice(job.get("prefix") or "/") if R.random() < .8 else R.choice(["/", "!", "", "😀", " /", "//"])
@@ -383,7 +388,7 @@ def member():
     r, p = rule(); old, new = who(), who()
     f = CM.ChatMemberUpdatedFilter(p)
     class E: old_chat_member = Member(old); new_chat_member = Member(new)
-    case({"op": "member", "rule": r, "old": old, "new": new}, {"raw": [LOOP.run_until_complete(f(E())), str(p)]})
+    case({"op": "member", "rule": r, "old": old, "new": new}, {"raw": [LOOP.run_until_complete(f(E())), str(p), f"ChatMemberUpdatedFilter(member_status_changed={p})"]})
 
 class Color(str, Enum): Red = "red"; Green = "Green"
 class One(CallbackData, prefix="one"):
@@ -425,6 +430,7 @@ def callback():
     try: a = go()
     except Exception as e: a = Err(type(e).__name__)
     case({"op": "unpack", "class": name, "text": data}, a)
+    if R.random() < .05: rule = R.random() < .5; case({"op": "typed", "rule": rule}, shown(One.filter(F.i == 1) if rule else One.filter()))
 def payload():
     s = R.choice([word(), word() + word(), "".join(chr(R.choice([R.randrange(32, 127), R.randrange(0x400, 0x500), 0x1F600])) for _ in range(R.randrange(20)))])
     case({"op": "encode", "text": s}, encode_payload(s))
@@ -433,6 +439,9 @@ def payload():
         try: return decode_payload(b)
         except Exception as e: raise type(type(e).__name__, (Exception,), {})()
     case({"op": "decode", "text": b}, outcome(go))
+    if R.random() < .2:
+        pat, fl = R.choice(["a", "it's", '"', "x\n\\d", "(?i)a", "(?ms)^é", "😀" * 250, "a" * 199]), R.choice(["", "", "i", "ims", "ax", "imsxa"])
+        case({"op": "message", "pattern": pat, "flags": fl}, shown(ExceptionMessageFilter(re.compile(pat, flags(fl)))))
 def link():
     s = R.choice([word(), "p" * R.choice([0, 1, 47, 48, 49, 63, 64, 65, 383, 384, 385, 511, 512, 513]), "ok-_1", encode_payload(word())])
     j = {"op": "link", "username": R.choice(["tbot", "My_Bot"]), "kind": R.choice(["start", "startgroup", "startapp"]), "text": s, "encode": R.random() < .5}
@@ -445,7 +454,10 @@ def state():
     groups = {"Form": (Form, ["Form:name", "Form:age", "Form.Inner:deep"]), "Inner": (Form.Inner, ["Form.Inner:deep"])}
     pick = lambda: R.choice([(None, None), ("*", "*"), ("Form:age", "Form:age"), (Form, groups["Form"][1]), (Form.Inner, groups["Inner"][1]), (Form.Inner(), groups["Inner"][1]), (Form.name, {"group": "Form", "name": "name"}), (State("x"), {"name": "x"}), (State("x", group_name="G"), {"group": "G", "name": "x"}), (State(state="*"), {"name": "*"})])
     rs = [pick() for _ in range(R.choice([1, 1, 2, 3]))]; raw = R.choice([None, "Form:name", "Form:age", "Form.Inner:deep", "@:x", "G:x", "x", "*", ""])
-    case({"op": "state", "states": [r for _, r in rs], "raw": raw}, {"raw": bool(LOOP.run_until_complete(StateFilter(*[p for p, _ in rs])(None, raw_state=raw)))})
+    f = StateFilter(*[p for p, _ in rs])
+    # The port knows a group by its states.
+    texts = StateFilter(*[x for p, r in rs for x in ([State(n.split(":")[1], group_name=n.split(":")[0]) for n in r] if isinstance(r, list) else [p])])
+    case({"op": "state", "states": [r for _, r in rs], "raw": raw}, {"raw": [bool(LOOP.run_until_complete(f(None, raw_state=raw))), shown(texts)]})
 
 exe = os.environ.get("DIFF_FILTERS", os.path.join(H, "..", "target", "diff_filters"))
 failed = False

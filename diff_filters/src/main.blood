@@ -18,6 +18,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, st
                 "decode" => show_str(aiogram.utils.payload.decode_payload(text(job, "text"))?),
                 "link" => link_job(job)?,
                 "state" => state_job(job),
+                "message" => show_str("${aiogram.filters.exception_message(text(job, "pattern"), flags_named(text(job, "flags")))}"),
+                "typed" => typed_job(job),
                 _ => "unknown op",
             }
         } catch {
@@ -236,6 +238,7 @@ fn command_job(job: std.json.Value) -> str fails { aiogram.Error } {
         }
         aiogram.filters.Command.new(move all, aiogram.filters.CommandOptions { prefix: text(job, "prefix"), ignore_case: flag(job, "ignore_case"), ignore_mention: flag(job, "ignore_mention"), magic: move rule })
     }
+    if flag(job, "shown") { return show_str("$c") }
     let names: Vec<str> = [u.as_str() ?? "" for u in items(job.get_view("usernames") ?? job)]
     match c.parse(text(job, "text"), { => names.clone() })? {
         .None => "false",
@@ -278,11 +281,17 @@ fn member_job(job: std.json.Value) -> str {
     let rule = member_rule(job.get_view("rule") ?? job)
     let name: str = match rule { .Marker(m) => "$m", .Group(g) => "$g", .Transition(t) => "$t" }
     let f = aiogram.filters.ChatMemberUpdatedFilter { member_status_changed: move rule }
-    "[${f.passes(job.get_view("old") ?? job, job.get_view("new") ?? job)},${show_str(name)}]"
+    let passes = f.passes(job.get_view("old") ?? job, job.get_view("new") ?? job)
+    let whole: aiogram.Filter = .ChatMemberUpdated(move f)
+    "[$passes,${show_str(name)},${show_str("$whole")}]"
 }
 fn link_job(job: std.json.Value) -> str fails { aiogram.Error } {
     let kind: aiogram.utils.deep_linking.LinkType = match text(job, "kind") { "start" => .Start, "startgroup" => .Startgroup, _ => .Startapp }
     show_str(aiogram.utils.deep_linking.create_deep_link(text(job, "username"), kind, text(job, "text"), flag(job, "encode"), opt_text(job, "app_name"))?)
+}
+fn typed_job(job: std.json.Value) -> str {
+    let rule: Option<aiogram.magic.F> = if flag(job, "rule") { .Some(aiogram.magic.F.path("i").eq(1i64)) } else { .None }
+    show_str("${aiogram.filters.callback_data<One>(move rule)}")
 }
 fn state_job(job: std.json.Value) -> str {
     let rules: Vec<aiogram.filters.StateRule> = []
@@ -294,5 +303,8 @@ fn state_job(job: std.json.Value) -> str {
             _ => rules.push(.State(aiogram.fsm.State { group: opt_text(r, "group"), name: text(r, "name") })),
         }
     }
-    "${aiogram.filters.StateFilter.new(move rules).allows(opt_text(job, "raw"))}"
+    let f = aiogram.filters.StateFilter.new(move rules)
+    let passes = f.allows(opt_text(job, "raw"))
+    let whole: aiogram.Filter = .State(move f)
+    "[$passes,${show_str("$whole")}]"
 }

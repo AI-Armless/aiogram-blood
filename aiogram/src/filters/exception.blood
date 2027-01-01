@@ -79,4 +79,4 @@ priv fn match_start(matcher: Result<aiogram.magic.Matcher, str>, text: str) -> O
     }
 }
 /// `.ExceptionMessage` filter for a pattern.
-pub fn exception_message(pattern: str) -> aiogram.Filter { .ExceptionMessage(ExceptionMessageFilter.new(pattern)) }
+pub fn exception_message(pattern: str, flags: aiogram.magic.RegexFlags = aiogram.magic.RegexFlags {}) -> aiogram.Filter { .ExceptionMessage(ExceptionMessageFilter.new(pattern, flags)) }
