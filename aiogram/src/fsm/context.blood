@@ -1,0 +1,35 @@
+namespace aiogram.fsm
+
+/// The state and data of one key.
+@derive(Eq)
+pub struct FSMContext { pub key: StorageKey }
+
+/// Sets the state; `.None` removes it.
+pub fn FSMContext.set_state(c: FSMContext, state: Option<State>) needs { Storage } fails { aiogram.Error } {
+    Storage.set_state(c.key, match state { .Some(s) => s.full_name(), .None => .None })?
+}
+/// Sets the stored text of the state as it is: `await state.set_state("Form:age")`.
+pub fn FSMContext.set_raw_state(c: FSMContext, state: Option<str>) needs { Storage } fails { aiogram.Error } { Storage.set_state(c.key, state)? }
+pub fn FSMContext.get_state(c: FSMContext) -> Option<str> needs { Storage } fails { aiogram.Error } { Storage.get_state(c.key)? }
+/// Replaces the data.
+pub fn FSMContext.set_data(c: FSMContext, data: Map<str, std.json.Value>) needs { Storage } fails { aiogram.Error } { Storage.set_data(c.key, data)? }
+pub fn FSMContext.get_data(c: FSMContext) -> Map<str, std.json.Value> needs { Storage } fails { aiogram.Error } { Storage.get_data(c.key)? }
+/// One value of the data, `.None` when it is missing or isn't a `T`.
+pub fn FSMContext.get_value<T: std.Json>(c: FSMContext, name: str) -> Option<T> needs { Storage } fails { aiogram.Error } {
+    match Storage.get_value(c.key, name)? { .Some(v) => try std.json.decode<T>(std.json.encode(v)), .None => .None }
+}
+/// Merges `data` into the stored data and returns the result.
+pub fn FSMContext.update_data(c: FSMContext, data: Map<str, std.json.Value>) -> Map<str, std.json.Value> needs { Storage } fails { aiogram.Error } {
+    Storage.update_data(c.key, data)?
+}
+/// Sets one value, keeping the others: `await state.update_data(name=value)`.
+pub fn FSMContext.put<T: std.Json>(c: FSMContext, name: str, value: T) needs { Storage } fails { aiogram.Error } {
+    let one: Map<str, std.json.Value> = Map.new()
+    one.insert(name.clone(), std.json.Value.parse(std.json.encode(value)) ?? .Null)
+    let _ = Storage.update_data(c.key, one)?
+}
+/// Drops the state and the data.
+pub fn FSMContext.clear(c: FSMContext) needs { Storage } fails { aiogram.Error } {
+    Storage.set_state(c.key, .None)?
+    Storage.set_data(c.key, Map.new())?
+}

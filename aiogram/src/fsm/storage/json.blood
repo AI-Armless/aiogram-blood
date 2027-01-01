@@ -1,0 +1,150 @@
+namespace aiogram.fsm
+
+/// JSON of the data exactly as Python's `json.dumps(data)` writes it, so that a Python bot and
+/// this one can share records byte for byte.
+pub fn json_dumps(data: Map<str, std.json.Value>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first = true
+    data.for_each { name, value =>
+        if !first { out.push_str(", ") }
+        first = false
+        dump_str(name, mut out)
+        out.push_str(": ")
+        dump_value(value, mut out)
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// Reads what [[json_dumps]] or Python's `json.dumps` wrote. `.Err` says what is wrong.
+pub fn json_loads(text: str) -> Result<Map<str, std.json.Value>, str> {
+    let value = std.json.Value.parse(text) catch { e => return .Err("$e") }
+    match move value {
+        .Object { keys, values } => {
+            let out: Map<str, std.json.Value> = Map.new()
+            for i in 0..keys.len() { out.insert(keys[i].clone(), values[i].clone()) }
+            .Ok(move out)
+        },
+        _ => .Err("the data is not an object"),
+    }
+}
+
+priv fn dump_value(v: std.json.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Number(n) => out.push_str(python_number(n.text)),
+        .Str(s) => dump_str(s, mut out),
+        .List(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                dump_value(items[i], mut out)
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_str(", ") }
+                dump_str(keys[i], mut out)
+                out.push_str(": ")
+                dump_value(values[i], mut out)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// `ensure_ascii=True`: everything outside printable ASCII is `\uXXXX`, in UTF-16 units.
+priv fn dump_str(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    for c in s.chars() {
+        let code: u32 = c
+        match code {
+            34 => out.push_str("\\\""),
+            92 => out.push_str("\\\\"),
+            10 => out.push_str("\\n"),
+            13 => out.push_str("\\r"),
+            9 => out.push_str("\\t"),
+            12 => out.push_str("\\f"),
+            8 => out.push_str("\\b"),
+            _ => {
+                if code >= 32 && code < 127 {
+                    out.push_byte(code.to_u8())
+                } else if code < 0x10000 {
+                    push_unit(code, mut out)
+                } else {
+                    push_unit(0xd800 + ((code - 0x10000) >> 10), mut out)
+                    push_unit(0xdc00 + ((code - 0x10000) & 0x3ff), mut out)
+                }
+            },
+        }
+    }
+    out.push_byte('"')
+}
+priv fn push_unit(unit: u32, mut out: std.bytes.Bytes) {
+    out.push_str("\\u")
+    for i in 0..4 { out.push_byte(std.enc.hex_digit_lower(((unit >> (12 - 4 * i.to_u32())) & 15).to_u64())) }
+}
+
+/// The number as Python writes it after reading it: integers as they are, others as `repr(float)`.
+priv fn python_number(text: str) -> str {
+    if !(text.contains(".") || text.contains("e") || text.contains("E")) {
+        return if text == "-0" { "0" } else { text.clone() }
+    }
+    python_float(std.num.parse_f64(text) catch { _ => return text.clone() })
+}
+
+/// `repr(x)` of Python's float: the shortest digits that read back as `x`.
+pub fn python_float(x: f64) -> str {
+    if x != x { return "NaN" }
+    if !std.f64.is_finite(x) { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
+    // Blood's own text has the same digits but lays them out differently.
+    let shown = "$x"
+    let sign = if shown.starts_with("-") { "-" } else { "" }
+    let digits = ""
+    // Digits before the point, were there no exponent.
+    let whole: i64 = 0
+    let exponent: i64 = 0
+    let seen_point = false
+    let i = sign.len()
+    while i < shown.len() {
+        let b = shown.byte(i)
+        if b == 'e' || b == 'E' {
+            let from = if i + 1 < shown.len() && shown.byte(i + 1) == '+' { i + 2 } else { i + 1 }
+            exponent = std.num.parse_i64(shown[from..]) ?? 0
+            break
+        }
+        if b == '.' { seen_point = true } else {
+            digits.push_byte(b)
+            if !seen_point { whole += 1 }
+        }
+        i += 1
+    }
+    let zeros: u64 = 0
+    while zeros < digits.len() && digits.byte(zeros) == '0' { zeros += 1 }
+    let end = digits.len()
+    while end > zeros && digits.byte(end - 1) == '0' { end -= 1 }
+    if zeros == end { return "${sign}0.0" }
+    let d = digits[zeros..end].clone()
+    // The value is 0.d * 10^point.
+    let point = whole + exponent - zeros.to_i64()
+    let n = d.len().to_i64()
+    if point > 16 || point < -3 {
+        let e = point - 1
+        let size = if e < 0 { "${-e}" } else { "$e" }
+        let pad = if size.len() < 2 { "0" } else { "" }
+        let tail = if n > 1 { ".${d[1..]}" } else { "" }
+        return "$sign${d[0..1]}${tail}e${if e < 0 { "-" } else { "+" }}$pad$size"
+    }
+    if point <= 0 { return "${sign}0.${repeat_zero(-point)}$d" }
+    if point >= n { return "$sign$d${repeat_zero(point - n)}.0" }
+    "$sign${d[0..point.to_u64()]}.${d[point.to_u64()..]}"
+}
+priv fn repeat_zero(n: i64) -> str {
+    let out = ""
+    for _ in 0..n { out.push("0") }
+    move out
+}

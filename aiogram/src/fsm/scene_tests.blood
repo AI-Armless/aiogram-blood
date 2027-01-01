@@ -1,0 +1,222 @@
+// Port of tests/test_fsm/test_scene.py. What its mocks check (which actions run, with what data and
+// in which order) is compared with Python on random programs by tools/diff_scene.py.
+namespace aiogram.fsm.scene_tests
+
+priv fn key() -> aiogram.fsm.StorageKey { aiogram.fsm.StorageKey { bot_id: 42, chat_id: -42, user_id: 42 } }
+priv fn user() -> aiogram.fsm.FSMContext { aiogram.fsm.FSMContext { key: key() } }
+priv fn object(text: str) -> Map<str, std.json.Value> { aiogram.fsm.storage_tests.object(text) ?? Map.new() }
+priv fn record(state: str, data: str) -> aiogram.fsm.Record { aiogram.fsm.Record { state: .Some(state.clone()), data: object(data) } }
+priv fn error_text<T>(r: Result<T, aiogram.Error>) -> str { match r { .Err(.Raised { class, message, .. }) => "$class: $message", .Err(e) => "$e", .Ok(_) => "no error" } }
+
+test "every event of a router but error can be used in a scene" {
+    for event_type in aiogram.event_types() {
+        let s = aiogram.fsm.Scene.new("S", state: .Some("s"))
+        s.on(event_type, "h")
+        s.on_enter(event_type, "e")
+        let r = try s.as_router()
+        if event_type == "error" {
+            assert error_text(r) == "AttributeError: 'OnMarker' object has no attribute 'error'"
+        } else {
+            assert r is .Ok(router) && router.observer(event_type) is .Some(o) && o.handlers.len() == 1 && o.root_filters.len() == 1
+            assert r is .Ok(router) && router.resolve_used_update_types() == [event_type.clone()]
+        }
+    }
+}
+
+test "history: push, overflow, pop, get, all, clear" {
+    provide { std.Log.Null, aiogram.fsm.Storage.Memory } {
+        let h = aiogram.fsm.HistoryManager.new(user(), aiogram.fsm.HISTORY_DESTINY, 2)
+        let d = r#"{"test_data":"test_data"}"#
+        assert h.pop()? is .None && h.get()? is .None && h.all()?.is_empty()
+        for s in ["one", "two", "three", "four"] { h.push(.Some(s.clone()), object(d))? }
+        assert h.all()? == [record("three", d), record("four", d)]
+        // Where Python keeps it, and how.
+        let kept = aiogram.fsm.Storage.get_data(aiogram.fsm.StorageKey { destiny: "scenes_history", ..key() })?
+        assert aiogram.fsm.json_dumps(kept) == r#"{"history": [{"state": "three", "data": {"test_data": "test_data"}}, {"state": "four", "data": {"test_data": "test_data"}}]}"#
+        assert h.pop()? == .Some(record("four", d)) && h.get()? == .Some(record("three", d))
+        assert h.pop()? == .Some(record("three", d))
+        assert aiogram.fsm.Storage.get_data(aiogram.fsm.StorageKey { destiny: "scenes_history", ..key() })?.len() == 0
+        h.push(.Some("x"), object(d))?
+        h.clear()?
+        assert h.all()?.is_empty()
+    }
+}
+test "history: snapshot and rollback" {
+    provide { std.Log.Null, aiogram.fsm.Storage.Memory } {
+        let state = user()
+        let h = aiogram.fsm.HistoryManager.new(state)
+        h.snapshot()?
+        state.set_raw_state(.Some("second"))?
+        state.set_data(object(r#"{"a":1}"#))?
+        h.snapshot()?
+        assert h.all()? == [aiogram.fsm.Record {}, record("second", r#"{"a":1}"#)]
+        state.set_raw_state(.Some("third"))?
+        state.set_data(object(r#"{"b":2}"#))?
+        assert h.rollback()? == .Some("second") && state.get_state()? == .Some("second")
+        assert aiogram.fsm.json_dumps(state.get_data()?) == r#"{"a": 1}"#
+        assert h.rollback()? is .None && state.get_state()? is .None && state.get_data()?.len() == 0
+        state.set_raw_state(.Some("left"))?
+        // Nothing to go back to: the user has no state afterwards.
+        assert h.rollback()? is .None && state.get_state()? is .None
+    }
+}
+
+priv fn parent() -> aiogram.fsm.Scene {
+    let s = aiogram.fsm.Scene.new("Parent")
+    s.on("message", "Parent.exit", [.Custom("exit")], attr: "exit")
+    s.on_enter("message", "Parent.enter", "enter")
+    move s
+}
+priv fn handlers(s: aiogram.fsm.Scene) -> Vec<str> fails { aiogram.Error } {
+    let (_, all) = s.resolve()?
+    [ "${h.handler}${match h.after { .Some(.Exit) => "+exit", .Some(.Back) => "+back", .Some(.Leave) => "+leave", .Some(.Goto(to)) => "+goto $to", .None => "" }}" for h in all ]
+}
+
+test "a scene takes what its bases have" {
+    let child = aiogram.fsm.Scene.new("Child", state: .Some("sub"), reset_data_on_enter: .Some(true), bases: [parent()])
+    child.after("message", [.Custom("test")], .Goto("sub"), "general")
+    child.on("message", "Child.sub", [.Custom("text")], attr: "sub")
+    child.on_exit("message", "Child.exit", "exit_action")
+    let (config, all) = child.resolve()?
+    assert config.state == .Some("sub") && config.reset_data_on_enter == .Some(true) && config.reset_history_on_enter is .None
+    assert handlers(child)? == ["+goto sub", "Child.sub", "Parent.exit"] && all.len() == 3
+    assert config.actions == [
+        aiogram.fsm.ActionHandler { action: .Exit, event_type: "message", handler: "Child.exit" }, aiogram.fsm.ActionHandler { action: .Enter, event_type: "message", handler: "Parent.enter" },
+    ]
+    // Settings are inherited, the state isn't.
+    let grandchild = aiogram.fsm.Scene.new("Grandchild", bases: [move child]).resolve()?.0
+    assert grandchild.state is .None && grandchild.reset_data_on_enter == .Some(true)
+}
+test "a scene replaces what its bases have" {
+    let child = aiogram.fsm.Scene.new("Child", bases: [parent()])
+    child.on("message", "Child.exit", [], after: .Some(.Back), attr: "exit")
+    child.on_enter("message", "Child.enter", "enter")
+    assert handlers(child)? == ["Child.exit+back"]
+    assert child.resolve()?.0.actions == [aiogram.fsm.ActionHandler { action: .Enter, event_type: "message", handler: "Child.enter" }]
+    let empty = aiogram.fsm.Scene.new("Empty", bases: [parent()])
+    empty.hide("exit")
+    empty.hide("enter")
+    assert handlers(empty)?.is_empty() && empty.resolve()?.0.actions.is_empty()
+}
+test "order of handlers" {
+    let first = aiogram.fsm.Scene.new("Scene1")
+    for h in ["handler1", "handler2"] { first.on("message", h) }
+    let second = aiogram.fsm.Scene.new("Scene2", bases: [first.clone()])
+    for h in ["handler3", "handler4"] { second.on("message", h) }
+    assert handlers(first)? == ["handler1", "handler2"] && handlers(second)? == ["handler3", "handler4", "handler1", "handler2"]
+    let third = aiogram.fsm.Scene.new("Scene3", bases: [first.clone()])
+    for h in ["handler2", "handler3"] { third.on("message", h) }
+    assert handlers(third)? == ["handler3", "handler1", "handler2"]
+    let other = aiogram.fsm.Scene.new("Scene4", bases: [first.clone()], attrs_resolver: .Some(.ReversedMroUnique))
+    for h in ["zz", "aa"] { other.on("message", h) }
+    assert handlers(other)? == ["handler1", "handler2", "zz", "aa"]
+    let named = aiogram.fsm.Scene.new("Scene5", bases: [move other], attrs_resolver: .Some(.InspectMembers))
+    assert handlers(named)? == ["aa", "handler1", "handler2", "zz"]
+}
+test "bases that contradict each other" {
+    let a = aiogram.fsm.Scene.new("A")
+    let b = aiogram.fsm.Scene.new("B", bases: [a.clone()])
+    let c = aiogram.fsm.Scene.new("C", bases: [move a, move b])
+    assert error_text(try c.resolve()).starts_with("TypeError: Cannot create a consistent method resolution order (MRO)")
+}
+
+test "routers of scenes" {
+    let s = aiogram.fsm.Scene.new("Menu", state: .Some("it's"), callback_query_without_state: .Some(true))
+    s.on("message", "a", [.Custom("x")])
+    s.on("callback_query", "b")
+    let r = s.as_router()?
+    assert r.name == "Scene 'Menu' for state \"it's\"" && s.as_router("mine")?.name == "mine"
+    assert r.message.handlers.len() == 1 && r.message.root_filters.len() == 1
+    assert r.callback_query.handlers.len() == 1 && r.callback_query.root_filters.is_empty()
+}
+
+test "the registry" {
+    let s = aiogram.fsm.Scene.new("S", state: .Some("test_scene"))
+    let registry = aiogram.fsm.SceneRegistry.new([s.clone(), aiogram.fsm.Scene.new("Default")])?
+    assert registry.get(.Some("test_scene"))?.name == "S" && registry.get(.None)?.name == "Default"
+    assert error_text(try registry.add(s)) == "SceneException: Scene with state 'test_scene' already exists"
+    assert error_text(try registry.add(aiogram.fsm.Scene.new("Other"))) == "SceneException: Scene with state None already exists"
+    assert error_text(try registry.get(.Some("no\n\\'"))) == "SceneException: Scene \"no\\n\\\\'\" is not registered"
+    assert error_text(try aiogram.fsm.SceneRegistry.new([])?.get(.None)) == "SceneException: Scene None is not registered"
+}
+
+layer App.Quiz: aiogram.App needs { aiogram.fsm.Storage, std.Log } {
+    fn routes(mut dp: aiogram.Router) {
+        dp.message.register(quiz().as_handler(object(r#"{"given":1,"both":"handler"}"#)), [.Custom("start")])
+        dp.message.register("plain", [.Custom("plain")])
+    }
+    fn check(name: str, mut ctx: aiogram.Context) -> bool fails { aiogram.Error } { ctx.message()?.text == .Some(name.clone()) }
+    fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } { provide { App.Quiz } { play(name, mut ctx)? } }
+}
+priv fn quiz() -> aiogram.fsm.Scene {
+    let s = aiogram.fsm.Scene.new("Quiz", state: .Some("quiz"), reset_data_on_enter: .Some(true))
+    s.on_enter("message", "ask")
+    s.on("message", "answer", [.Custom("answer")])
+    s.after("message", [.Custom("stop")], .Exit)
+    move s
+}
+priv fn play(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome needs { aiogram.App, aiogram.fsm.Storage, std.Log } fails { aiogram.Error } {
+    match name {
+        "ask" => {
+            let step = ctx.get<i64>("step") ?? 0
+            ctx.fsm()?.put("step", step)?
+            ctx.fsm()?.put("seen", "${ctx.get<i64>("given") ?? 0} ${ctx.get<str>("both") ?? ""}")?
+            // No more questions.
+            if step == 2 { aiogram.fsm.wizard.exit(mut ctx)? }
+        },
+        "answer" => {
+            let step = ctx.fsm()?.get_value<i64>("step")? ?? 0
+            aiogram.fsm.wizard.retake(mut ctx, object("{\"step\":${step + 1}}"))?
+        },
+        "plain" => aiogram.fsm.wizard.exit(mut ctx)?,
+        _ => return .Unhandled,
+    }
+    .Done
+}
+priv fn message(text: str) -> aiogram.Context needs { aiogram.fsm.Storage } fails { aiogram.Error, std.json.Bad } {
+    let raw = "{\"update_id\":1,\"message\":{\"message_id\":1,\"date\":1,\"chat\":{\"id\":1,\"type\":\"private\"},\"text\":\"$text\"}}"
+    aiogram.Context {
+        bot: aiogram.Bot.new("42:TEST")?, update: std.json.decode(raw)?, raw: std.json.Value.parse(raw)?, event_type: "message",
+        state: .Some(user()), raw_state: user().get_state()?, data: object(r#"{"both":"event"}"#),
+    }
+}
+
+test "a quiz from its first question to the last" {
+    let registry = aiogram.fsm.SceneRegistry.new([quiz()])?
+    provide { std.Log.Null, std.sys.Clock.Fixed, aiogram.client.Session.Offline, aiogram.fsm.Storage.Memory, App.Quiz, aiogram.App.Scenes(registry) } {
+        let dp = aiogram.Router.new("root")
+        aiogram.App.routes(mut dp)
+        let steps: Vec<(str, str)> = [
+            ("answer", "unhandled None {}"), ("start", r#"handled quiz {"step": 0, "seen": "1 event"}"#), ("other", r#"unhandled quiz {"step": 0, "seen": "1 event"}"#),
+            ("answer", r#"handled quiz {"step": 1, "seen": "0 event"}"#), ("answer", r#"handled None {"step": 2, "seen": "0 event"}"#),
+            ("start", r#"handled quiz {"step": 0, "seen": "1 event"}"#), ("stop", r#"handled None {"step": 0, "seen": "1 event"}"#),
+        ]
+        for (text, want) in steps {
+            let ctx = message(text)?
+            let r = dp.propagate_event("message", [], mut ctx)
+            assert "${if r is .Done { "handled" } else { "unhandled" }} ${user().get_state()? ?? "None"} ${aiogram.fsm.json_dumps(user().get_data()?)}" == want
+        }
+    }
+}
+
+test "what goes wrong without a state, without the layer and outside of a scene" {
+    let registry = aiogram.fsm.SceneRegistry.new([quiz()])?
+    provide { std.Log.Null, std.sys.Clock.Fixed, aiogram.client.Session.Offline, aiogram.fsm.Storage.Memory, App.Quiz, aiogram.App.Scenes(registry) } {
+        let dp = aiogram.Router.new("root")
+        aiogram.App.routes(mut dp)
+        let tail = "is not available. Ensure FSM is enabled and pipeline is intact."
+        let no_state = message("start")?
+        no_state.state = .None
+        assert dp.propagate_event("message", [], mut no_state) is .Failed(.Raised { class, message, .. }) && class == "SceneException" && message == "Scene context key 'state' $tail"
+        let outside = message("plain")?
+        assert dp.propagate_event("message", [], mut outside) is .Failed(.Raised { message, .. }) && message == "Scene is not initialized"
+        let bare = message("x")?
+        assert error_text(try aiogram.fsm.scenes.enter(mut bare, "quiz")) == "SceneException: Scene context key 'scenes' $tail"
+        let stranger = aiogram.fsm.Scene.new("Stranger", state: .Some("s"))
+        stranger.on("message", "answer")
+        user().set_raw_state(.Some("s"))?
+        dp.include_router(stranger.as_router()?)
+        let lost = message("hi")?
+        assert dp.propagate_event("message", [], mut lost) is .Failed(.Raised { message, .. }) && message == "The scene of handler 'scene 's' #0 answer' is not registered"
+    }
+}

@@ -1,0 +1,232 @@
+namespace aiogram.fsm.mongo
+
+/// Everything a MongoDB connection needs from the host.
+pub layer MongoHost = {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto,
+}
+
+priv linear enum Pipe { Plain(std.os.Fd), Secure(tls.io.Stream) }
+
+/// A non-blocking socket, with TLS or without, whose reads and writes have deadlines.
+priv struct Wire {
+    priv pipe: Pipe,
+    priv poll: std.sys.Poller,
+    priv events: Vec<std.sys.PollEvent>,
+}
+
+priv fn net_error(message: str) -> aiogram.Error { .Raised { class: "AutoReconnect", message: message.clone(), bases: ["PyMongoError"] } }
+priv fn timed_out(what: str) -> aiogram.Error { .Raised { class: "NetworkTimeout", message: "$what timed out", bases: ["PyMongoError"] } }
+
+/// The moment `ms` from now; `0` is never.
+priv fn deadline(ms: u64) -> u64 needs { std.sys.Clock } {
+    if ms == 0 { std.u64.MAX } else { std.sys.Clock.now().saturating_add(ms.saturating_mul(1_000_000)) }
+}
+
+/// Waits until the socket is ready for `want`.
+priv fn wait_for(fd: std.os.BorrowedFd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, want: std.sys.Interest, until: u64, what: str)
+    needs { std.sys.Poll, std.sys.Clock } fails { aiogram.Error }
+{
+    std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: 1 }, want) catch { e => fail net_error("$e") }
+    loop {
+        if std.tasks.scope_cancelled() { fail .Raised { class: "CancelledError", message: "cancelled while talking to MongoDB" } }
+        let now = std.sys.Clock.now()
+        if now >= until { fail timed_out(what) }
+        // Short naps, so that a cancelled task doesn't sit here.
+        events.clear()
+        let ready = std.sys.Poll.wait(mut poll, mut events, .Some(std.num.min<u64>(until - now, 100_000_000))) catch {
+            e => if e.is_interrupted() { 0 } else { fail net_error("$e") }
+        }
+        if ready > 0 { return }
+    }
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool { e.kind is .WouldBlock || (e.kind is .Other { code } && code == std.os.EAGAIN) }
+
+/// Connects to `host:port`, trying each address the name has.
+priv fn dial(host: str, port: u16, until: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { aiogram.Error } {
+    let addresses: Vec<str> = if (try std.sys.IpAddr.parse(host)) is .Ok(_) { [host.clone()] } else {
+        std.sys.Dns.resolve(host) catch { e => fail net_error("$host:$port: $e") }
+    }
+    let last = "no address found"
+    for a in addresses {
+        let ip = std.sys.IpAddr.parse(a) catch { _ => continue }
+        let now = std.sys.Clock.now()
+        if now >= until { fail timed_out("connecting to $host:$port") }
+        let left: Option<std.os.Timespec> = if until == std.u64.MAX { .None } else {
+            let ms = (until - now) / 1_000_000 + 1
+            .Some(std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: ((ms % 1000) * 1_000_000).to_i64() })
+        }
+        match (try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), left)) {
+            .Ok(fd) => return move fd,
+            .Err(e) => last = "$e",
+        }
+    }
+    fail net_error("$host:$port: $last")
+}
+
+/// Makes the socket non-blocking and starts watching it.
+priv fn watch(fd: std.os.Fd) -> std.sys.Poller needs { std.sys.Net, std.sys.Poll } fails { aiogram.Error } {
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail net_error("$e") }
+    let poll = std.sys.Poll.open() catch { e => fail net_error("$e") }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch {
+        e => {
+            std.sys.Poll.close(mut poll) ?? ()
+            fail net_error("$e")
+        }
+    }
+    move poll
+}
+
+priv fn open_wire(host: str, port: u16, config: Config, until: u64) -> Wire
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { aiogram.Error }
+{
+    // What may fail without a socket goes first.
+    let secure: Option<(tls.ServerName, tls.TrustStore, [u8; 32])> = .None
+    if config.tls { secure = .Some(tls_setup(host, config)?) }
+    let fd = dial(host, port, until)?
+    let poll = match move (try watch(fd)) {
+        .Ok(p) => move p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    match move secure {
+        .None => Wire { pipe: .Plain(move fd), poll: move poll, events: [] },
+        .Some(setup) => {
+            let (name, roots, seed) = move setup
+            let first = tls.io.Handshake.client_manual(tls.ClientConfig { server_name: move name, roots: move roots }, move fd, seed, std.sys.Clock.wall()) catch {
+                e => {
+                    std.sys.Poll.close(mut poll) ?? ()
+                    fail net_error("TLS: $e")
+                }
+            }
+            let events: Vec<std.sys.PollEvent> = []
+            loop (hs: tls.io.Handshake = move first) {
+                let step = hs.advance() catch {
+                    e => {
+                        std.sys.Poll.close(mut poll) ?? ()
+                        fail net_error("TLS: $e")
+                    }
+                }
+                match move step {
+                    .Open { stream } => break Wire { pipe: .Secure(move stream), poll: move poll, events: move events },
+                    .Waiting { hs: next } => {
+                        let want = std.sys.Interest.of(if next.wants_write() { .Writable } else { .Readable })
+                        if (try wait_for(next.borrow_fd(), mut poll, mut events, want, until, "the TLS handshake")) is .Err(e) {
+                            next.close()
+                            std.sys.Poll.close(mut poll) ?? ()
+                            fail e
+                        }
+                        continue(move next)
+                    },
+                }
+            }
+        },
+    }
+}
+priv fn tls_setup(host: str, config: Config) -> (tls.ServerName, tls.TrustStore, [u8; 32]) needs { std.sys.Random, std.sys.TlsRoots } fails { aiogram.Error } {
+    let name = tls.ServerName.parse(host) catch { e => fail net_error("TLS: $e") }
+    let roots = match config.roots { .Some(r) => r.clone(), .None => tls.TrustStore.system() catch { e => fail net_error("TLS: $e") } }
+    let random = std.sys.Random.bytes(32) catch { e => fail net_error("$e") }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = random[i] }
+    (move name, move roots, seed)
+}
+
+priv fn close_wire(move w: Wire) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Wire { pipe, poll, .. } = move w
+    std.sys.Poll.close(mut poll) ?? ()
+    match move pipe {
+        .Plain(fd) => std.sys.Net.close_quiet(move fd),
+        .Secure(stream) => { let _ = stream.shutdown_write().close() },
+    }
+}
+
+/// One attempt to move bytes: how many went, or what to wait for.
+priv enum Step { Moved(u64), Wait(std.sys.Interest), Ended }
+
+priv fn send_step(mut w: Wire, data: [u8]) -> Result<Step, aiogram.Error> needs { std.sys.Net, tls.Tls } {
+    let pipe = move w.pipe
+    match move pipe {
+        .Plain(fd) => {
+            let none: [u8; 0] = []
+            let sent = try std.sys.Net.send_vectored2(fd, data, none)
+            w.pipe = .Plain(move fd)
+            match sent {
+                .Ok(n) => .Ok(.Moved(n)),
+                .Err(e) => if e.is_interrupted() { .Ok(.Moved(0)) } else if would_block(e) { .Ok(.Wait(std.sys.Interest.of(.Writable))) } else { .Err(net_error("$e")) },
+            }
+        },
+        .Secure(stream) => {
+            if data.len() == 0 {
+                let flushed = stream.flush()
+                w.pipe = .Secure(move stream)
+                return match flushed {
+                    .Done => .Ok(.Ended),
+                    .Pending => .Ok(.Wait(std.sys.Interest.of(.Writable))),
+                    .Failed { error } => .Err(net_error("TLS: $error")),
+                }
+            }
+            let (next, flow) = (move stream).write(data[0..std.num.min<u64>(data.len(), 16_384)])
+            w.pipe = .Secure(move next)
+            flow_step(flow, std.sys.Interest.of(.Writable))
+        },
+    }
+}
+priv fn flow_step(flow: tls.io.Flow, want: std.sys.Interest) -> Result<Step, aiogram.Error> {
+    match flow {
+        .Moved { n } => .Ok(.Moved(n)),
+        .Blocked => .Ok(.Wait(want)),
+        .Ended => .Ok(.Ended),
+        .Failed { error } => .Err(net_error("TLS: $error")),
+    }
+}
+priv fn receive_step(mut w: Wire, mut into: std.bytes.Bytes) -> Result<Step, aiogram.Error> needs { std.sys.Net, tls.Tls } {
+    let pipe = move w.pipe
+    match move pipe {
+        .Plain(fd) => {
+            let got = try std.sys.Net.recv_upto(fd, mut into, 65_536)
+            w.pipe = .Plain(move fd)
+            match got {
+                .Ok(n) => .Ok(if n == 0 { .Ended } else { .Moved(n) }),
+                .Err(e) => if e.is_interrupted() { .Ok(.Moved(0)) } else if would_block(e) { .Ok(.Wait(std.sys.Interest.of(.Readable))) } else { .Err(net_error("$e")) },
+            }
+        },
+        .Secure(stream) => {
+            let (next, flow) = (move stream).read(mut into)
+            let want = if next.wants_write() { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+            w.pipe = .Secure(move next)
+            flow_step(flow, want)
+        },
+    }
+}
+priv fn pause(mut w: Wire, want: std.sys.Interest, until: u64, what: str) needs { std.sys.Poll, std.sys.Clock } fails { aiogram.Error } {
+    match w.pipe {
+        .Plain(fd) => wait_for(fd.borrow(), mut w.poll, mut w.events, want, until, what)?,
+        .Secure(stream) => wait_for(stream.borrow_fd(), mut w.poll, mut w.events, want, until, what)?,
+    }
+}
+
+priv fn send_all(mut w: Wire, data: [u8], until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { aiogram.Error } {
+    let at: u64 = 0
+    // TLS keeps records of its own, which an empty write at the end flushes.
+    let flushed = w.pipe is .Plain(_)
+    while at < data.len() || !flushed {
+        match send_step(mut w, data[at..])? {
+            .Moved(n) => at += n,
+            .Wait(want) => pause(mut w, want, until, "writing to MongoDB")?,
+            .Ended => if at == data.len() { flushed = true } else { fail net_error("connection closed") },
+        }
+    }
+}
+/// Reads until `into` holds at least `size` bytes.
+priv fn receive_until(mut w: Wire, mut into: std.bytes.Bytes, size: u64, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { aiogram.Error } {
+    while into.len() < size {
+        match receive_step(mut w, mut into)? {
+            .Moved(_) => {},
+            .Wait(want) => pause(mut w, want, until, "reading from MongoDB")?,
+            .Ended => fail net_error("connection closed"),
+        }
+    }
+}

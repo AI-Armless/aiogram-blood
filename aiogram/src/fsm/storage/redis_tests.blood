@@ -1,0 +1,247 @@
+// Port of tests/test_fsm/storage/test_redis_mock.py and the Redis half of test_isolation.py against
+// a scripted server on localhost. tools/diff_fsm.py compares with Python on a real Redis.
+namespace aiogram.fsm.redis_tests
+
+layer Plain = { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, tls.Disabled }
+
+/// Length of the first whole command in `bytes`, `0` when there is none yet.
+priv fn command_len(bytes: [u8]) -> u64 {
+    let at: u64 = 0
+    let left: i64 = 1
+    let first = true
+    while left > 0 {
+        let start = at + 1
+        while at < bytes.len() && bytes[at] != '\n' { at += 1 }
+        if at >= bytes.len() { return 0 }
+        let n = std.num.parse_i64(std.text.from_utf8_lossy(bytes[start..at - 1])) ?? 0
+        at += 1
+        if first {
+            first = false
+            left = n
+        } else {
+            at += n.to_u64() + 2
+            if at > bytes.len() { return 0 }
+            left -= 1
+        }
+    }
+    at
+}
+
+/// Answers each connection in `script` with its replies, one a command, and returns what it got.
+/// An empty reply closes the connection.
+priv fn serve(listener: std.os.Fd, script: [[str; 4]]) -> str needs { std.sys.Net } {
+    let log = ""
+    for replies in script {
+        let fd = std.sys.Net.accept(listener) catch { _ => return move log }
+        let buf = std.bytes.Bytes.new()
+        for reply in replies {
+            if reply.is_empty() { break }
+            while command_len(buf) == 0 {
+                let n = std.sys.Net.recv_upto(fd, mut buf, 4096) ?? 0
+                if n == 0 { break }
+            }
+            log.push(std.text.from_utf8_lossy(buf))
+            buf.clear()
+            std.sys.Net.send(fd, std.bytes.of_str(reply)) catch { _ => () }
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    move log
+}
+
+priv fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+}
+priv fn url_of(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    "redis://127.0.0.1:${std.sys.Net.local_port(listener)?}/0"
+}
+/// Runs `client` against the script and returns the commands the server got, `|` between words.
+priv fn talk(listener: std.os.Fd, script: [[str; 4]], client: () -> ()) -> str needs { std.sys.Net, std.tasks.Tasks } {
+    let seen = scope {
+        let server = fork { serve(listener, script) }
+        client()
+        server.join_ok()
+    }
+    let words: Vec<str> = []
+    for line in seen.split("\r\n") { if !line.starts_with("$") && !line.is_empty() { words.push(line.clone()) } }
+    std.text.join(words, "|")
+}
+priv fn key() -> aiogram.fsm.StorageKey { aiogram.fsm.StorageKey { bot_id: 1, chat_id: 1, user_id: 1 } }
+priv fn shown<T: std.Show>(r: Result<T, aiogram.Error>) -> str { match r { .Ok(v) => "$v", .Err(e) => "! $e" } }
+priv fn state() -> str needs { aiogram.fsm.Storage } { shown(try { aiogram.fsm.Storage.get_state(key())? ?? "nothing" }) }
+
+test "storage commands" {
+    provide { std.tasks.PoolTasks, Plain } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { aiogram.fsm.Storage.RedisUrl(url_of(listener)?, .{}) } {
+            let said: Vec<str> = []
+            let got = talk(listener, [["+OK\r\n", ":1\r\n", "$10\r\ntest_state\r\n", "$-1\r\n"]]) {
+                said.push(shown(try aiogram.fsm.Storage.set_state(key(), .Some("я"))))
+                said.push(shown(try aiogram.fsm.Storage.set_state(key(), .None)))
+                said.push(state())
+                said.push(state())
+            }
+            assert got == "*3|SET|fsm:1:1:state|я|*2|DEL|fsm:1:1:state|*2|GET|fsm:1:1:state|*2|GET|fsm:1:1:state"
+            assert said == ["()", "()", "test_state", "nothing"]
+        }
+    }
+}
+
+test "data is Python's JSON, empty data is deleted and ttl is in seconds" {
+    provide { std.tasks.PoolTasks, Plain } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = aiogram.fsm.RedisOptions { data_ttl: .Some(std.time.millis(90_500)), key_builder: aiogram.fsm.DefaultKeyBuilder { with_bot_id: true } }
+        provide { aiogram.fsm.Storage.RedisUrl(url_of(listener)?, options) } {
+            let data: Map<str, std.json.Value> = Map.new()
+            data.insert("foo", .Str("ж"))
+            data.insert("n", std.json.Value.from_f64(1e-7))
+            let said: Vec<str> = []
+            let got = talk(listener, [["+OK\r\n", ":1\r\n", "$14\r\n{\"foo\": \"bar\"}\r\n", "$-1\r\n"]]) {
+                said.push(shown(try aiogram.fsm.Storage.set_data(key(), data)))
+                said.push(shown(try aiogram.fsm.Storage.set_data(key(), Map.new())))
+                said.push(shown(try { std.json.encode(aiogram.fsm.Storage.get_value(key(), "foo")? ?? .Null) }))
+                said.push(shown(try { aiogram.fsm.Storage.get_data(key())?.len() }))
+            }
+            assert got == "*5|SET|fsm:1:1:1:data|{\"foo\": \"\\u0436\", \"n\": 1e-07}|EX|90|*2|DEL|fsm:1:1:1:data|*2|GET|fsm:1:1:1:data|*2|GET|fsm:1:1:1:data"
+            assert said == ["()", "()", "\"bar\"", "0"]
+        }
+    }
+}
+
+test "a connection the server closed is replaced, and errors keep their Python class" {
+    provide { std.tasks.PoolTasks, Plain } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { aiogram.fsm.Storage.RedisUrl(url_of(listener)?, .{}) } {
+            let said: Vec<str> = []
+            let got = talk(listener, [["+OK\r\n", "", "", ""], ["$1\r\nx\r\n", "-WRONGTYPE no\r\n", "-READONLY replica\r\n", ""]]) {
+                said.push(shown(try aiogram.fsm.Storage.set_state(key(), .Some("x"))))
+                for _ in 0..3 { said.push(state()) }
+            }
+            assert said == ["()", "x", "! WRONGTYPE no", "! replica"]
+            assert got == "*3|SET|fsm:1:1:state|x|*2|GET|fsm:1:1:state|*2|GET|fsm:1:1:state|*2|GET|fsm:1:1:state"
+        }
+    }
+}
+
+priv fn unused_url() -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    url_of(listener)?
+}
+test "a server that isn't there is a connection error" {
+    provide { Plain } {
+        provide { aiogram.fsm.Storage.RedisUrl(unused_url()?, .{}) } {
+            assert (try aiogram.fsm.Storage.get_state(key())) is .Err(.Raised { class, .. }) && class == "ConnectionError"
+        }
+    }
+}
+
+layer RecordFormat.Mine: aiogram.fsm.RecordFormat {
+    fn build(key: aiogram.fsm.StorageKey, part: Option<aiogram.fsm.KeyPart>) -> str {
+        "user/${key.user_id}/${if part is .Some(.Lock) { "lock" } else { "record" }}"
+    }
+    fn dumps(data: Map<str, std.json.Value>) -> str { "#${data.len()}" }
+    fn loads(text: str) -> Map<str, std.json.Value> fails { aiogram.Error } { fail .Misuse { message: "can't read $text" } }
+}
+test "names and encoding of your own" {
+    provide { std.tasks.PoolTasks, Plain, std.Log.Null } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = aiogram.fsm.RedisPool.from_url(url_of(listener)?)?
+        defer pool.close()
+        let lock = aiogram.fsm.RedisLockOptions { timeout: .None }
+        provide { RecordFormat.Mine, aiogram.fsm.Storage.RedisWith(pool, .None, .None), aiogram.fsm.EventIsolation.RedisWith(pool, lock) } {
+            let said: Vec<str> = []
+            let data = aiogram.fsm.storage_tests.object("{\"a\":1}")?
+            let ctx = context()?
+            let got = talk(listener, [["+OK\r\n", "$2\r\n#1\r\n", "+OK\r\n", ":1\r\n"]]) {
+                said.push(shown(try aiogram.fsm.Storage.set_data(key(), data)))
+                said.push(shown(try { aiogram.fsm.Storage.get_data(key())?.len() }))
+                said.push(outcome(try aiogram.fsm.EventIsolation.lock(key(), mut ctx, { _ => .Done })))
+            }
+            assert got.starts_with("*3|SET|user/1/record|#1|*2|GET|user/1/record|*4|SET|user/1/lock|")
+            assert said == ["()", "! can't read #1", "done"]
+        }
+    }
+}
+
+priv fn context() -> aiogram.Context fails { aiogram.Error } {
+    aiogram.Context { bot: aiogram.Bot.new("42:TEST")?, update: aiogram.types.Update { update_id: 1 }, raw: .Null, event_type: "update" }
+}
+priv fn outcome(r: Result<aiogram.Outcome, aiogram.Error>) -> str {
+    match r { .Ok(.Done) => "done", .Ok(_) => "?", .Err(.Raised { class, message, .. }) => "$class: $message", .Err(e) => "$e" }
+}
+/// Takes a lock against the script: the commands, with `T` for the tokens, and what came out.
+priv fn lock_run(listener: std.os.Fd, script: [[str; 4]]) -> (str, str) needs { std.sys.Net, std.tasks.Tasks, aiogram.fsm.EventIsolation } fails { aiogram.Error } {
+    let said = ""
+    let ctx = context()?
+    let got = talk(listener, script) {
+        said = outcome(try aiogram.fsm.EventIsolation.lock(key(), mut ctx, { mut c => c.router = "ran"; .Done }))
+    }
+    if ctx.router == "ran" { said = "ran, $said" }
+    let words: Vec<str> = []
+    for w in got.split("|") { words.push(if w.len() == 32 { "T" } else { w.clone() }) }
+    (std.text.join(words, "|"), said)
+}
+
+test "the lock of redis-py" {
+    // SHA-1 of `redis.asyncio.lock.Lock.LUA_RELEASE_SCRIPT` in redis-py 7.4.1.
+    let sha = "c3f8721cbb97f72bc19e972846bd7aaf91901658"
+    let take = "*6|SET|fsm:1:1:lock|T|NX|PX|60000"
+    let release = "*5|EVALSHA|$sha|1|fsm:1:1:lock|T"
+    let cases: Vec<(aiogram.fsm.RedisLockOptions, [[str; 4]; 1], str, str)> = [
+        (.{}, [["+OK\r\n", ":1\r\n", "", ""]], "$take|$release", "ran, done"),
+        // Lost meanwhile.
+        (.{}, [["+OK\r\n", ":0\r\n", "", ""]], "$take|$release", "ran, LockNotOwnedError: Cannot release a lock that's no longer owned"),
+        (.{ raise_on_release_error: false }, [["+OK\r\n", ":0\r\n", "", ""]], "$take|$release", "ran, done"),
+        // Held by somebody else.
+        (.{ blocking: false, timeout: .None }, [["$-1\r\n", "", "", ""]], "*4|SET|fsm:1:1:lock|T|NX", "LockError: Unable to acquire lock within the time specified"),
+        (.{ sleep: std.time.millis(1) }, [["$-1\r\n", "$-1\r\n", "+OK\r\n", ":1\r\n"]], "$take|$take|$take|$release", "ran, done"),
+    ]
+    provide { std.tasks.PoolTasks, Plain, std.Log.Null } {
+        for (lock, script, commands, said) in cases {
+            let listener = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            provide { aiogram.fsm.EventIsolation.RedisUrl(url_of(listener)?, aiogram.fsm.RedisIsolationOptions { lock }) } {
+                let (got, result) = lock_run(listener, script)?
+                assert got == commands
+                assert result == said
+            }
+        }
+        // The script isn't in the server's cache yet.
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { aiogram.fsm.EventIsolation.RedisUrl(url_of(listener)?, .{}) } {
+            let (got, result) = lock_run(listener, [["+OK\r\n", "-NOSCRIPT none\r\n", "$40\r\n$sha\r\n", ":1\r\n"]])?
+            assert got.starts_with("$take|$release|*3|SCRIPT|LOAD|\n        local token = redis.call('get', KEYS[1])\n") && got.ends_with("|$release")
+            assert result == "ran, done"
+        }
+    }
+}
+
+test "urls" {
+    let c = aiogram.fsm.RedisConfig.from_url("rediss://user:p%40ss@Redis.Example.COM:6380/3?socket_timeout=2.5&protocol=3&max_connections=7")?
+    assert c.connection.host == "redis.example.com" && c.connection.port == 6380 && c.connection.db == 3
+    assert c.connection.username == "user" && c.connection.password == "p@ss" && c.connection.protocol is .Resp3
+    assert c.connection.read_timeout_ms == 2500 && c.connection.connect_timeout_ms == 2500 && c.max_connections == 7 && c.connection.tls is .Require
+    assert aiogram.fsm.RedisConfig.from_url("redis://")?.connection.host == "localhost"
+    for (url, want) in [
+        ("http://x", "Redis URL must specify one of the following schemes (redis://, rediss://, unix://)"),
+        ("redis://x?db=y", "Invalid value for 'db' in connection URL."),
+        ("unix:///run/redis.sock", "unix:// sockets are not supported, use redis://"),
+        ("rediss://x?ssl_cert_reqs=none", "option 'ssl_cert_reqs' of the Redis URL is not supported"),
+    ] { assert (try aiogram.fsm.RedisConfig.from_url(url)) is .Err(.Raised { message, .. }) && message == want }
+}
+
+test "floats are written like Python writes them" {
+    let cases: Vec<(f64, str)> = [
+        (1.0, "1.0"), (-0.0, "-0.0"), (1e16, "1e+16"), (1e15, "1000000000000000.0"), (123456789012345680.0, "1.2345678901234568e+17"),
+        (0.0001, "0.0001"), (0.00001, "1e-05"), (5e-324, "5e-324"), (1.7976931348623157e308, "1.7976931348623157e+308"), (0.1, "0.1"), (-1234.5, "-1234.5"), (1e22, "1e+22"),
+    ]
+    for (x, want) in cases { assert aiogram.fsm.python_float(x) == want }
+    let data = aiogram.fsm.storage_tests.object(r#"{"ключ":["😀",-0,1E2,{"a":null,"b":true}],"c":"\u0001\u007f\"\\\n"}"#)?
+    assert aiogram.fsm.json_dumps(data) == r#"{"\u043a\u043b\u044e\u0447": ["\ud83d\ude00", 0, 100.0, {"a": null, "b": true}], "c": "\u0001\u007f\"\\\n"}"#
+}

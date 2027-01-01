@@ -95,6 +95,8 @@ pub struct Context {
     /// FSM context of the user in the chat, unless FSM is disabled or the update has neither.
     pub state: Option<fsm.FSMContext> = .None,
     pub raw_state: Option<str> = .None,
+    /// The program's scenes, put there by [[App.Scenes]] when the update has an FSM context.
+    pub scenes: Option<fsm.ScenesManager> = .None,
     /// The exception an error handler is called for (`ErrorEvent.exception`).
     pub error: Option<types.Ref<Error>> = .None,
     /// The handler being checked or run.

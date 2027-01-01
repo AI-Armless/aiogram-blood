@@ -1,0 +1,108 @@
+// Port of tests/test_fsm/storage/test_isolation.py, and what the locks promise beyond it.
+namespace aiogram.fsm
+
+priv fn lock_ctx() -> aiogram.Context fails { aiogram.Error, std.json.Bad } {
+    let raw = r#"{"update_id":1}"#
+    aiogram.Context { bot: aiogram.Bot.new("42:TEST")?, update: std.json.decode(raw)?, raw: std.json.Value.parse(raw)?, event_type: "update" }
+}
+priv fn lock_key(user_id: i64) -> StorageKey { StorageKey { bot_id: 42, chat_id: -42, user_id } }
+
+test "a lock runs its body and gives the outcome back" {
+    let ctx = lock_ctx()?
+    provide { EventIsolation.Disabled } {
+        assert EventIsolation.lock(lock_key(1), mut ctx, { mut c => c.router = "seen"; .Done })? is .Done
+        assert ctx.router == "seen"
+    }
+    provide { EventIsolation.Simple } {
+        for _ in 0..3 {
+            let r = EventIsolation.lock(lock_key(1), mut ctx, { _ => .Failed(.Misuse { message: "boom" }) })?
+            assert r is .Failed(.Misuse { message }) && message == "boom"
+        }
+        // Another key inside a lock isn't blocked.
+        let r = EventIsolation.lock(lock_key(1), mut ctx, { mut c =>
+            EventIsolation.lock(lock_key(2), mut c, { _ => .Done }) catch { e => .Failed(e) }
+        })?
+        assert r is .Done
+    }
+}
+
+/// Takes the lock or a place in its line: the line, and the waiter's id when it has to wait.
+priv fn enter(mut t: LockTable, key: StorageKey) -> (u64, Option<u64>) {
+    let Entered { line, waiter } = lock_enter(mut t, key)
+    match move waiter {
+        .Some(w) => {
+            let id = w.id
+            release_waiter(move w)
+            (line, .Some(id))
+        },
+        .None => (line, .None),
+    }
+}
+priv fn granted(t: LockTable, id: u64) -> bool {
+    match lock_flag_index(t, id) {
+        .Some(i) => std.sync.Shared.with(t.flags.view_linear()[i].flag) { f => f.is_set() },
+        .None => false,
+    }
+}
+
+test "the table forgets locks nobody uses and serves waiters in order" {
+    let t = new_lock_table()
+    defer close_lock_table(std.sync.Mutex.new(move t))
+    let (line, first) = enter(mut t, lock_key(1))
+    let (other, apart) = enter(mut t, lock_key(2))
+    assert first is .None && apart is .None && other != line
+    let second = enter(mut t, lock_key(1)).1 ?? 0
+    let third = enter(mut t, lock_key(1)).1 ?? 0
+    let fourth = enter(mut t, lock_key(1)).1 ?? 0
+    assert second != 0 && third > second && fourth > third
+    // The third gives up, so the lock goes from the first to the second and then to the fourth.
+    assert !lock_stop_waiting(mut t, line, third)
+    lock_leave(mut t, line)
+    assert granted(t, second) && !granted(t, fourth)
+    assert lock_stop_waiting(mut t, line, second)
+    lock_leave(mut t, line)
+    assert granted(t, fourth) && lock_stop_waiting(mut t, line, fourth)
+    lock_leave(mut t, line)
+    lock_leave(mut t, other)
+    assert t.by_key.len() == 0 && t.lines.len() == 0 && t.flags.is_empty_linear()
+}
+
+test "handlers of one key never overlap" {
+    let inside = std.sync.Atomic.new<u64>(0)
+    let overlaps = std.sync.Atomic.new<u64>(0)
+    let done = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, EventIsolation.Simple } {
+        let jobs: Vec<u64> = [ i for i in 0..64 ]
+        std.tasks.par_for(jobs) { _ =>
+            let ctx = lock_ctx() catch { _ => return }
+            let _ = EventIsolation.lock(lock_key(1), mut ctx, { _ =>
+                if inside.fetch_add(1, .SeqCst) != 0 { let _ = overlaps.fetch_add(1, .SeqCst) }
+                std.tasks.sleep(std.time.millis(1)) catch { _ => () }
+                let _ = inside.fetch_sub(1, .SeqCst)
+                let _ = done.fetch_add(1, .SeqCst)
+                .Done
+            }) catch { _ => .Unhandled }
+        }
+    }
+    assert overlaps.load(.SeqCst) == 0 && done.load(.SeqCst) == 64
+}
+
+priv fn refused_as_cancelled() -> bool needs { EventIsolation } {
+    let ctx = lock_ctx() catch { _ => return false }
+    (try EventIsolation.lock(lock_key(1), mut ctx, { _ => .Done })) is .Err(.Raised { class, .. }) && class == "CancelledError"
+}
+
+test "a cancelled task stops waiting and leaves no trace" {
+    provide { std.tasks.PoolTasks, EventIsolation.Simple } {
+        let ctx = lock_ctx()?
+        let seen = std.sync.Atomic.new<u64>(0)
+        let r = EventIsolation.lock(lock_key(1), mut ctx, { _ =>
+            let waited: Result<(), std.tasks.Timeout> = try {
+                with_timeout(std.time.millis(30)) { if refused_as_cancelled() { seen.store(1, .SeqCst) } }
+            }
+            if waited is .Err(_) { .Done } else { .Unhandled }
+        })?
+        assert r is .Done && seen.load(.SeqCst) == 1
+        assert EventIsolation.lock(lock_key(1), mut ctx, { _ => .Done })? is .Done
+    }
+}

@@ -1,0 +1,56 @@
+namespace aiogram.fsm
+
+/// State and data of one record (`MemoryStorageRecord`).
+@derive(Eq)
+pub struct Record {
+    pub state: Option<str> = .None,
+    pub data: Map<str, std.json.Value> = Map.new(),
+}
+
+/// Keeps everything in memory and forgets it on exit (`MemoryStorage`). Not for production.
+///
+/// Data is copied whole when written and when read, so changing what you got never changes what
+/// is stored.
+pub layer Storage.Memory: Storage {
+    let records: std.sync.Mutex<Map<StorageKey, Record>> = std.sync.Mutex.new(Map.new())
+
+    fn set_state(key: StorageKey, state: Option<str>) {
+        records.with { mut all =>
+            let record = take_record(mut all, key)
+            record.state = state.clone()
+            keep_record(mut all, key, move record)
+        }
+    }
+    fn get_state(key: StorageKey) -> Option<str> {
+        records.with { mut all => match all.get_view(key) { .Some(r) => r.state.clone(), .None => .None } }
+    }
+    fn set_data(key: StorageKey, data: Map<str, std.json.Value>) {
+        records.with { mut all =>
+            let record = take_record(mut all, key)
+            record.data = data.clone()
+            keep_record(mut all, key, move record)
+        }
+    }
+    fn update_data(key: StorageKey, data: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+        records.with { mut all =>
+            let record = take_record(mut all, key)
+            data.for_each { name, value => record.data.insert(name.clone(), value.clone()) }
+            let merged = record.data.clone()
+            keep_record(mut all, key, move record)
+            move merged
+        }
+    }
+    fn get_data(key: StorageKey) -> Map<str, std.json.Value> {
+        records.with { mut all => match all.get_view(key) { .Some(r) => r.data.clone(), .None => Map.new() } }
+    }
+    fn get_value(key: StorageKey, name: str) -> Option<std.json.Value> {
+        records.with { mut all => match all.get_view(key) { .Some(r) => r.data.get_cloned(name), .None => .None } }
+    }
+}
+
+priv fn take_record(mut all: Map<StorageKey, Record>, key: StorageKey) -> Record { all.remove(key) ?? Record {} }
+/// Empty records aren't kept: they can't be told from missing ones.
+priv fn keep_record(mut all: Map<StorageKey, Record>, key: StorageKey, move record: Record) {
+    if record.state is .None && record.data.len() == 0 { return }
+    all.insert(key.clone(), move record)
+}

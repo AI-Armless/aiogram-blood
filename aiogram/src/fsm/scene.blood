@@ -1,0 +1,421 @@
+/// Scenes: parts of a conversation with handlers, actions and a history of their own.
+///
+/// Python builds a scene from a class; here it is a value. Its handlers and actions are names that
+/// the program's [[aiogram.App]] runs, like all others, and [[aiogram.App.Scenes]] does the rest:
+///
+/// ```blood
+/// fn quiz() -> aiogram.fsm.Scene {
+///     let s = aiogram.fsm.Scene.new("QuizScene", state: .Some("quiz"))
+///     s.on_enter("message", "quiz.enter")                         // @on.message.enter()
+///     s.on("message", "quiz.answer", [.Magic(..)])                // @on.message(F.text)
+///     s.on("message", "quiz.stop", [..], after: .Some(.Exit))     // @on.message(.., after=After.exit())
+///     s.after("message", [..], .Back)                             // back = on.message(.., after=After.back())
+///     move s
+/// }
+///
+/// layer App.Quiz: aiogram.App needs { aiogram.fsm.Storage, std.Log, aiogram.client.Session, std.sys.Clock } {
+///     fn routes(mut dp: aiogram.Router) { dp.message.register(quiz().as_handler(), [aiogram.filters.command("quiz")]) }
+///     fn handle(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome fails { aiogram.Error } {
+///         // Moving between scenes runs their actions through this same layer, so it provides itself.
+///         provide { App.Quiz } { play(name, mut ctx)? }
+///     }
+/// }
+/// fn play(name: str, mut ctx: aiogram.Context) -> aiogram.Outcome needs { aiogram.App, aiogram.fsm.Storage, std.Log, .. } fails { aiogram.Error } {
+///     match name {
+///         "quiz.answer" => { aiogram.fsm.wizard.retake(mut ctx)?; .Done },
+///         ..
+///     }
+/// }
+///
+/// provide { .., App.Quiz, aiogram.App.Scenes(aiogram.fsm.SceneRegistry.new([quiz()])?) } { .. }
+/// ```
+///
+/// A storage other than [[Storage.Memory]] needs a key builder with a destiny, because the history
+/// is a record of its own.
+namespace aiogram.fsm
+
+/// What may happen to a scene.
+@derive(Copy, Eq, Hash)
+pub enum SceneAction { Enter, Leave, Exit, Back }
+impl std.Show for SceneAction {
+    fn show(x: Self, mut s: str) { s.push(match x { .Enter => "enter", .Leave => "leave", .Exit => "exit", .Back => "back" }) }
+}
+
+/// What a handler of a scene does when it is done.
+@derive(Eq)
+pub enum After {
+    Exit,
+    Back,
+    Leave,
+    /// Enters the scene with this state.
+    Goto(str),
+}
+
+/// Which attributes of a scene and its bases count, and in which order (`attrs_resolver`).
+@derive(Copy, Eq, Show)
+pub enum AttrsResolver {
+    /// The scene's own first, then those of its bases; a redefined one stands where the farthest
+    /// base has it (`get_sorted_mro_attrs_resolver`, the default).
+    SortedMro,
+    /// The farthest base first, and its definition wins (`get_reversed_mro_unique_attrs_resolver`).
+    ReversedMroUnique,
+    /// By name (`inspect_members_resolver`).
+    InspectMembers,
+}
+
+/// A handler of a scene.
+pub struct SceneHandler {
+    pub event_type: str,
+    /// Name for [[aiogram.App.handle]]; empty when there is only an `after`.
+    pub handler: str,
+    pub filters: Vec<aiogram.Filter> = [],
+    pub after: Option<After> = .None,
+    pub flags: Map<str, std.json.Value> = Map.new(),
+}
+/// The handler `handler` runs when `action` happens during an event of `event_type`.
+@derive(Eq)
+pub struct ActionHandler { pub action: SceneAction, pub event_type: str, pub handler: str }
+
+/// A method or an attribute of Python's class with everything its decorators say.
+priv struct SceneAttr {
+    priv name: str,
+    priv handlers: Vec<SceneHandler>,
+    priv actions: Vec<ActionHandler>,
+}
+
+pub struct SceneOptions {
+    /// The state users of this scene are in. A scene without one is for users without a state.
+    pub state: Option<str> = .None,
+    /// Drop the data when the scene is entered.
+    pub reset_data_on_enter: Option<bool> = .None,
+    /// Drop the history when the scene is entered.
+    pub reset_history_on_enter: Option<bool> = .None,
+    /// Handle callback queries of this scene whatever the user's state is.
+    pub callback_query_without_state: Option<bool> = .None,
+    pub attrs_resolver: Option<AttrsResolver> = .None,
+    /// Scenes to inherit handlers, actions and the settings above from, but not the state.
+    pub bases: Vec<Scene> = [],
+    /// A base that isn't a scene itself (a plain Python class): only its handlers and actions are
+    /// inherited.
+    pub mixin: bool = false,
+}
+pub struct Scene {
+    /// Name of Python's class. Bases with the same name are the same class.
+    pub name: str,
+    priv options: SceneOptions,
+    priv attrs: Vec<SceneAttr>,
+}
+
+/// A scene with its bases worked in (`SceneConfig`).
+pub struct SceneConfig {
+    pub name: str,
+    pub state: Option<str>,
+    pub actions: Vec<ActionHandler>,
+    pub reset_data_on_enter: Option<bool>,
+    pub reset_history_on_enter: Option<bool>,
+    pub callback_query_without_state: Option<bool>,
+    pub attrs_resolver: AttrsResolver,
+}
+
+pub fn Scene.new(name: str, move options: SceneOptions = SceneOptions {}) -> Scene { Scene { name: name.clone(), options: move options, attrs: [] } }
+/// State of the scene.
+pub fn Scene.state(s: Scene) -> Option<str> { s.options.state.clone() }
+
+pub struct SceneOn {
+    pub after: Option<After> = .None,
+    pub flags: Map<str, std.json.Value> = Map.new(),
+    /// Name of the attribute, which a scene that inherits this one can redefine; the handler's name
+    /// unless given.
+    pub attr: str = "",
+}
+
+/// Adds a handler: `@on.message(F.text)`. Call it again with the same handler for what Python
+/// writes as several decorators on one method.
+pub fn Scene.on(mut s: Scene, event_type: str, handler: str, move filters: Vec<aiogram.Filter> = [], move options: SceneOn = SceneOn {}) {
+    let SceneOn { after, flags, attr } = move options
+    let i = s.attr_index(if attr.is_empty() { handler } else { attr })
+    s.attrs[i].handlers.push(SceneHandler { event_type: event_type.clone(), handler: handler.clone(), filters: move filters, after: move after, flags: move flags })
+}
+/// Does `after` and nothing else when an event passes the filters: `back = on.message(.., after=After.back())`.
+pub fn Scene.after(mut s: Scene, event_type: str, move filters: Vec<aiogram.Filter>, move after: After, attr: str = "") {
+    let name = if attr.is_empty() { "(${s.name} after ${s.attrs.len()})" } else { attr.clone() }
+    let handlers = [SceneHandler { event_type: event_type.clone(), handler: "", filters: move filters, after: .Some(move after) }]
+    // In Python this is an assignment, so it replaces what the name meant before.
+    let i = s.attr_index(name)
+    s.attrs[i].handlers = handlers.to_vec()
+    s.attrs[i].actions = []
+}
+/// `@on.message.enter()`: runs when the scene is entered.
+pub fn Scene.on_enter(mut s: Scene, event_type: str, handler: str, attr: str = "") { s.act(.Enter, event_type, handler, attr) }
+/// `@on.message.leave()`: runs when the user leaves for another scene or goes back.
+pub fn Scene.on_leave(mut s: Scene, event_type: str, handler: str, attr: str = "") { s.act(.Leave, event_type, handler, attr) }
+/// `@on.message.exit()`: runs when the user is done with scenes.
+pub fn Scene.on_exit(mut s: Scene, event_type: str, handler: str, attr: str = "") { s.act(.Exit, event_type, handler, attr) }
+/// `@on.message.back()`. Nothing runs it, just as in Python: going back runs the `leave` action.
+pub fn Scene.on_back(mut s: Scene, event_type: str, handler: str, attr: str = "") { s.act(.Back, event_type, handler, attr) }
+/// Takes back what a base says about `attr`, like a method without decorators of that name.
+pub fn Scene.hide(mut s: Scene, attr: str) {
+    let i = s.attr_index(attr)
+    s.attrs[i].handlers = []
+    s.attrs[i].actions = []
+}
+
+priv fn Scene.act(mut s: Scene, action: SceneAction, event_type: str, handler: str, attr: str) {
+    let i = s.attr_index(if attr.is_empty() { handler } else { attr })
+    put_action(mut s.attrs[i].actions, ActionHandler { action, event_type: event_type.clone(), handler: handler.clone() })
+}
+priv fn put_action(mut all: Vec<ActionHandler>, a: ActionHandler) {
+    for i in 0..all.len() {
+        if all[i].action == a.action && all[i].event_type == a.event_type {
+            all[i].handler = a.handler.clone()
+            return
+        }
+    }
+    all.push(a.clone())
+}
+priv fn Scene.attr_index(mut s: Scene, name: str) -> u64 {
+    for i in 0..s.attrs.len() { if s.attrs[i].name == name { return i } }
+    s.attrs.push(SceneAttr { name: name.clone(), handlers: [], actions: [] })
+    s.attrs.len() - 1
+}
+
+/// The scene, then its bases in the order Python looks attributes up (C3 linearization). Fails with
+/// Python's `TypeError` when the bases contradict each other.
+priv fn Scene.mro(s: Scene) -> Vec<Scene> fails { aiogram.Error } {
+    let lists: Vec<Vec<Scene>> = []
+    for b in s.options.bases { lists.push(b.mro()?) }
+    lists.push(s.options.bases.clone())
+    let out: Vec<Scene> = [s.clone()]
+    loop {
+        let next: Option<Scene> = .None
+        let left = false
+        for l in lists {
+            if l.is_empty() { continue }
+            left = true
+            let blocked = false
+            for other in lists { for i in 1..other.len() { if other[i].name == l[0].name { blocked = true } } }
+            if !blocked {
+                next = .Some(l[0].clone())
+                break
+            }
+        }
+        if !left { return move out }
+        let Option.Some(found) = move next else {
+            fail .Raised { class: "TypeError", message: "Cannot create a consistent method resolution order (MRO) for bases of ${s.name}" }
+        }
+        for l in mut lists { l.retain { x => x.name != found.name } }
+        out.push(move found)
+    }
+}
+
+/// The attributes that count, in order.
+priv fn Scene.resolved_attrs(s: Scene, resolver: AttrsResolver) -> Vec<SceneAttr> fails { aiogram.Error } {
+    let mro = s.mro()?
+    let out: Vec<SceneAttr> = []
+    match resolver {
+        .ReversedMroUnique => {
+            let i = mro.len()
+            while i > 0 {
+                i -= 1
+                for a in mro[i].attrs { if !has_attr(out, a.name) { out.push(a.clone()) } }
+            }
+        },
+        .SortedMro => {
+            // The definition is the nearest one, the place is that of the farthest.
+            for c in 0..mro.len() {
+                for a in mro[c].attrs {
+                    let last = c
+                    for d in c + 1..mro.len() { if has_attr(mro[d].attrs, a.name) { last = d } }
+                    if last == c { out.push(nearest(mro, a.name) ?? a.clone()) }
+                }
+            }
+        },
+        .InspectMembers => {
+            for c in mro { for a in c.attrs { if !has_attr(out, a.name) { out.push(a.clone()) } } }
+            out.sort_by { a, b => a.name.cmp(b.name) }
+        },
+    }
+    move out
+}
+priv fn has_attr(all: [SceneAttr], name: str) -> bool {
+    for a in all { if a.name == name { return true } }
+    false
+}
+priv fn nearest(mro: [Scene], name: str) -> Option<SceneAttr> {
+    for c in mro { for a in c.attrs { if a.name == name { return .Some(a.clone()) } } }
+    .None
+}
+
+/// Works the bases in: the scene's settings with its actions, and its handlers in order.
+pub fn Scene.resolve(s: Scene) -> (SceneConfig, Vec<SceneHandler>) fails { aiogram.Error } {
+    let o = s.options
+    let out = SceneConfig {
+        name: s.name.clone(), state: o.state.clone(), actions: [], reset_data_on_enter: o.reset_data_on_enter, reset_history_on_enter: o.reset_history_on_enter,
+        callback_query_without_state: o.callback_query_without_state, attrs_resolver: .SortedMro,
+    }
+    let resolver = o.attrs_resolver
+    for b in o.bases {
+        if b.options.mixin { continue }
+        let (base, _) = b.resolve()?
+        if out.reset_data_on_enter is .None { out.reset_data_on_enter = base.reset_data_on_enter }
+        if out.reset_history_on_enter is .None { out.reset_history_on_enter = base.reset_history_on_enter }
+        if out.callback_query_without_state is .None { out.callback_query_without_state = base.callback_query_without_state }
+        if resolver is .None { resolver = .Some(base.attrs_resolver) }
+    }
+    out.attrs_resolver = resolver ?? .SortedMro
+    let handlers: Vec<SceneHandler> = []
+    for a in s.resolved_attrs(out.attrs_resolver)? {
+        for h in a.handlers { handlers.push(h.clone()) }
+        for x in a.actions { put_action(mut out.actions, x) }
+    }
+    (move out, move handlers)
+}
+
+/// Name of a handler that enters this scene, to register wherever you like:
+/// `dp.message.register(quiz().as_handler(), [command("quiz")])`.
+///
+/// `data` reaches the scene's `enter` action in `ctx.data`, unless the event has entries of the
+/// same names.
+pub fn Scene.as_handler(s: Scene, data: Map<str, std.json.Value> = Map.new()) -> str { enter_handler(s.options.state, data) }
+
+priv const ENTER: str = "enter scene "
+priv fn enter_handler(state: Option<str>, data: Map<str, std.json.Value>) -> str {
+    let job: Map<str, std.json.Value> = Map.new()
+    job.insert("state", match state { .Some(s) => .Str(s.clone()), .None => .Null })
+    job.insert("data", to_object(data))
+    "$ENTER${json_dumps(job)}"
+}
+priv fn to_object(data: Map<str, std.json.Value>) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    data.for_each { k, v =>
+        keys.push(k.clone())
+        values.push(v.clone())
+    }
+    .Object { keys: move keys.items, values: move values.items }
+}
+priv fn from_object(v: std.json.Value) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.insert(keys[i].clone(), values[i].clone()) } }
+    move out
+}
+
+/// The scene as a router, to include it yourself when it isn't registered with the registry
+/// ([[SceneRegistry.add]]). The handlers run only when the registry knows the scene.
+pub fn Scene.as_router(s: Scene, name: str = "") -> aiogram.Router fails { aiogram.Error } {
+    let (config, handlers) = s.resolve()?
+    let state = repr_state(config.state)
+    let r = aiogram.Router.new(if name.is_empty() { "Scene '${s.name}' for state $state" } else { name })
+    let used: Vec<str> = []
+    for i in 0..handlers.len() {
+        let h = handlers[i]
+        let known = on_observer(mut r, h.event_type, { mut o => o.register(handler_name(config.state, i, h.handler), h.filters.clone(), h.flags.clone()) })
+        if !known { fail .Raised { class: "AttributeError", message: "'OnMarker' object has no attribute '${h.event_type}'" } }
+        if !used.contains(h.event_type) { used.push(h.event_type.clone()) }
+    }
+    for event_type in used {
+        if config.callback_query_without_state == .Some(true) && event_type == "callback_query" { continue }
+        let _ = on_observer(mut r, event_type, { mut o => o.filter(.Custom("$STATE${state}")) })
+    }
+    move r
+}
+/// The custom filter that lets only users of the scene in; [[App.Scenes]] answers it.
+priv const STATE: str = "scene state "
+/// What a handler of a scene is registered as. The scene's state tells scenes apart.
+priv fn handler_name(state: Option<str>, i: u64, handler: str) -> str { "scene ${repr_state(state)} #$i $handler" }
+
+/// Runs `f` on an observer that scenes can use, and returns whether there is such a one: every
+/// event of Telegram, but not `error`.
+priv fn on_observer(mut r: aiogram.Router, event_type: str, f: (mut aiogram.Observer) -> ()) -> bool {
+    match event_type {
+        "message" => f(mut r.message),
+        "edited_message" => f(mut r.edited_message),
+        "channel_post" => f(mut r.channel_post),
+        "edited_channel_post" => f(mut r.edited_channel_post),
+        "inline_query" => f(mut r.inline_query),
+        "chosen_inline_result" => f(mut r.chosen_inline_result),
+        "callback_query" => f(mut r.callback_query),
+        "shipping_query" => f(mut r.shipping_query),
+        "pre_checkout_query" => f(mut r.pre_checkout_query),
+        "poll" => f(mut r.poll),
+        "poll_answer" => f(mut r.poll_answer),
+        "my_chat_member" => f(mut r.my_chat_member),
+        "chat_member" => f(mut r.chat_member),
+        "chat_join_request" => f(mut r.chat_join_request),
+        "message_reaction" => f(mut r.message_reaction),
+        "message_reaction_count" => f(mut r.message_reaction_count),
+        "chat_boost" => f(mut r.chat_boost),
+        "removed_chat_boost" => f(mut r.removed_chat_boost),
+        "deleted_business_messages" => f(mut r.deleted_business_messages),
+        "business_connection" => f(mut r.business_connection),
+        "edited_business_message" => f(mut r.edited_business_message),
+        "business_message" => f(mut r.business_message),
+        "purchased_paid_media" => f(mut r.purchased_paid_media),
+        "guest_message" => f(mut r.guest_message),
+        "managed_bot" => f(mut r.managed_bot),
+        "subscription" => f(mut r.subscription),
+        "stopped_message_generation" => f(mut r.stopped_message_generation),
+        "widget_query" => f(mut r.widget_query),
+        "shared_widget_query" => f(mut r.shared_widget_query),
+        _ => return false,
+    }
+    true
+}
+
+priv fn repr_state(state: Option<str>) -> str { match state { .Some(s) => python_repr(s), .None => "None" } }
+/// `repr(s)` of Python: quotes, backslashes and control characters are escaped.
+pub fn python_repr(s: str) -> str {
+    let quote = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out = quote.clone()
+    for c in s.chars() {
+        let code: u32 = c
+        match code {
+            92 => out.push("\\\\"),
+            39 => out.push(if quote == "'" { "\\'" } else { "'" }),
+            10 => out.push("\\n"),
+            13 => out.push("\\r"),
+            9 => out.push("\\t"),
+            _ => if code < 32 || (code >= 127 && code < 161) || code == 173 {
+                out.push("\\x")
+                out.push_byte(std.enc.hex_digit_lower((code >> 4).to_u64()))
+                out.push_byte(std.enc.hex_digit_lower((code & 15).to_u64()))
+            } else {
+                std.text.push_char(mut out, c)
+            },
+        }
+    }
+    out.push(quote)
+    move out
+}
+
+priv struct Registered { priv config: SceneConfig, priv handlers: Vec<SceneHandler>, priv router: Option<aiogram.Router> }
+
+/// The scenes of a program (`SceneRegistry`); give it to [[aiogram.App.Scenes]].
+pub struct SceneRegistry { priv scenes: Vec<Registered> }
+
+/// A registry with these scenes. Their routers are included in the dispatcher in this order, after
+/// the routers of the program's own [[aiogram.App.routes]].
+pub fn SceneRegistry.new(scenes: [Scene]) -> SceneRegistry fails { aiogram.Error } {
+    let out = SceneRegistry { scenes: [] }
+    for s in scenes { out.add(s)? }
+    move out
+}
+/// Adds a scene. Fails with a `SceneException` when there is one with the same state.
+///
+/// Without `register` the scene can be entered, but its router is up to you ([[Scene.as_router]]):
+/// that is Python's `register_on_add=False`.
+pub fn SceneRegistry.add(mut r: SceneRegistry, scene: Scene, register: bool = true) fails { aiogram.Error } {
+    let (config, handlers) = scene.resolve()?
+    for known in r.scenes {
+        if known.config.state == config.state { fail scene_error("Scene with state ${repr_state(config.state)} already exists") }
+    }
+    let router = scene.as_router()?
+    r.scenes.push(Registered { config: move config, handlers: move handlers, router: if register { .Some(move router) } else { .None } })
+}
+/// The scene with this state; fails with a `SceneException` when it isn't registered.
+pub fn SceneRegistry.get(r: SceneRegistry, state: Option<str>) -> SceneConfig fails { aiogram.Error } {
+    for s in r.scenes { if s.config.state == state { return s.config.clone() } }
+    fail unknown_scene(state)
+}
+priv fn scene_error(message: str) -> aiogram.Error { .Raised { class: "SceneException", message: message.clone() } }
+priv fn unknown_scene(state: Option<str>) -> aiogram.Error { scene_error("Scene ${repr_state(state)} is not registered") }
