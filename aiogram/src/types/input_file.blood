@@ -1,0 +1,105 @@
+/// Files to upload.
+namespace aiogram.types
+
+pub const DEFAULT_CHUNK_SIZE: u64 = 65_536
+
+/// The contents of a file to be uploaded with multipart/form-data.
+@derive(Eq)
+pub enum InputFile {
+    /// Bytes already in memory (`BufferedInputFile`).
+    Buffered(BufferedInputFile),
+    /// A file read from disk while it is sent (`FSInputFile`).
+    Fs(FSInputFile),
+    /// A file streamed from the internet (`URLInputFile`).
+    Url(URLInputFile),
+}
+
+@derive(Eq)
+pub struct BufferedInputFile { pub data: Vec<u8>, pub filename: str, pub chunk_size: u64 = DEFAULT_CHUNK_SIZE }
+
+/// `filename` defaults to the last component of `path`.
+@derive(Eq)
+pub struct FSInputFile { pub path: str, pub filename: Option<str> = .None, pub chunk_size: u64 = DEFAULT_CHUNK_SIZE }
+
+@derive(Eq)
+pub struct URLInputFile {
+    pub url: str,
+    pub headers: Vec<(str, str)> = [],
+    pub filename: Option<str> = .None,
+    pub chunk_size: u64 = DEFAULT_CHUNK_SIZE,
+    /// Download timeout in seconds.
+    pub timeout: u64 = 30,
+}
+
+/// Reads `path` into memory; the file name defaults to its last component.
+pub fn BufferedInputFile.from_file(path: str, filename: Option<str> = .None) -> BufferedInputFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    BufferedInputFile { data: move data, filename: match filename { .Some(f) => f.clone(), .None => basename(path) } }
+}
+
+pub fn InputFile.filename(f: InputFile) -> Option<str> {
+    match f {
+        .Buffered(b) => .Some(b.filename.clone()),
+        .Fs(x) => match x.filename { .Some(n) => .Some(n.clone()), .None => .Some(basename(x.path)) },
+        .Url(u) => u.filename.clone(),
+    }
+}
+
+pub fn basename(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { from = i + 1 } }
+    path[from..path.len()].clone()
+}
+
+/// A file to upload, or a `file_id` / URL that Telegram already knows.
+@derive(Eq)
+pub enum InputFileUnion { Str(str), File(InputFile) }
+
+/// Registers the file and replaces it with its `attach://` reference.
+pub fn InputFileUnion.prepare(move x: InputFileUnion, mut p: Prepare) -> InputFileUnion {
+    match move x {
+        .Str(s) => .Str(move s),
+        .File(f) => .Str(attach_name(move f, mut p)),
+    }
+}
+
+/// Like [[InputFileUnion.prepare]], for the few fields that accept only an upload.
+pub fn InputFile.attach(move f: InputFile, mut p: Prepare) -> InputFile {
+    let reference = attach_name(move f, mut p)
+    .Buffered(BufferedInputFile { data: [], filename: move reference, chunk_size: 0 })
+}
+
+priv fn attach_name(move f: InputFile, mut p: Prepare) -> str {
+    let name = "file${p.files.len()}"
+    let reference = "attach://$name"
+    p.files.push(Attachment { name: move name, file: move f })
+    move reference
+}
+
+impl std.Json for InputFile {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        // After `attach` only the reference is left.
+        match x {
+            .Buffered(b) => std.Json.to_json(b.filename, mut out, mut at),
+            .Fs(f) => std.Json.to_json(f.path, mut out, mut at),
+            .Url(u) => std.Json.to_json(u.url, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(_bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at, field: .None, expected: "a file (files can't be read from JSON)", found: .Str }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_missing("InputFile") }
+}
+
+impl std.Json for InputFileUnion {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Str(s) => std.Json.to_json(s, mut out, mut at),
+            .File(f) => std.Json.to_json(f, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { .Str(std.Json.from_json(bytes, mut at)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { .Str(std.Json.from_json_at(bytes, mut at, depth)?) }
+    fn absent() -> Self fails { std.json.Bad } { fail json_missing("InputFileUnion") }
+}

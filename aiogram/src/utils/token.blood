@@ -1,0 +1,23 @@
+namespace aiogram.utils.token
+
+/// Fails unless `token` looks like `<digits>:<anything>` and has no whitespace.
+pub fn validate_token(token: str) fails { aiogram.Error } {
+    for c in token.chars() { if is_space(c) { fail .Token { message: "Token is invalid! It can't contains spaces." } } }
+    let colon = token.find(":") catch { NotFound { .. } => fail .Token { message: "Token is invalid!" } }
+    let ok = colon > 0 && colon + 1 < token.len()
+    for i in 0..colon { if token.byte(i) < '0' || token.byte(i) > '9' { ok = false } }
+    if !ok { fail .Token { message: "Token is invalid!" } }
+}
+
+/// The bot's user id: the part of `token` before the colon.
+pub fn extract_bot_id(token: str) -> i64 fails { aiogram.Error } {
+    validate_token(token)?
+    let colon = token.find(":") ?? 0
+    std.num.parse_i64(token[0..colon]) catch { _ => fail .Token { message: "Token is invalid!" } }
+}
+
+/// `str.isspace()` for one scalar.
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}

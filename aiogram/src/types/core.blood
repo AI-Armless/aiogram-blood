@@ -1,0 +1,181 @@
+/// Building blocks shared by every generated Bot API object.
+namespace aiogram.types
+
+/// Heap indirection: optional and recursive objects are stored behind it, so that `Message`
+/// stays small and may contain another `Message`.
+pub struct Ref<T> { priv inner: Box<T> }
+
+pub fn Ref.new<T>(move value: T) -> Ref<T> { Ref<T> { inner: Box.new(move value) } }
+/// Borrows the object.
+pub fn Ref.view<T>(r: Ref<T>) -> view T from { r } { r.inner.view() }
+/// Takes the object out.
+pub fn Ref.into_inner<T>(move r: Ref<T>) -> T {
+    let Ref { inner } = move r
+    Box.into_inner(move inner)
+}
+
+impl<T: Eq> Eq for Ref<T> {
+    fn eq(a: Self, b: Self) -> bool { a.inner.view() == b.inner.view() }
+}
+
+impl<T: std.Json> std.Json for Ref<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { T.to_json(x.inner.view(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { Ref.new(std.Json.from_json(bytes, mut at)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { Ref.new(std.Json.from_json_at(bytes, mut at, depth)?) }
+    fn absent() -> Self fails { std.json.Bad } { Ref.new(T.absent()?) }
+}
+
+/// A parameter with a bot-wide default. `.Default` is Python's `Default("name")` sentinel,
+/// `.None` is an explicit `None` (the field isn't sent), `.Value(v)` overrides the default.
+@derive(Eq)
+pub enum Def<T> { Default, None, Value(T) }
+
+/// Replaces `.Default` with the bot-wide value.
+pub fn Def.resolve<T: std.Clone>(move d: Def<T>, bot_default: Option<T>) -> Def<T> {
+    if d is .Default {
+        match bot_default { .Some(v) => .Value(v.clone()), .None => .None }
+    } else {
+        move d
+    }
+}
+
+// Unresolved and empty values are written as `null`, which the request encoder drops.
+impl<T: std.Json> std.Json for Def<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Value(v) => std.Json.to_json(v, mut out, mut at),
+            .Default | .None => std.Json.to_json(std.json.Value.Null, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v: Option<T> = std.Json.from_json_at(bytes, mut at, depth)?
+        match move v { .Some(x) => .Value(move x), .None => .None }
+    }
+    fn absent() -> Self fails { std.json.Bad } { .Default }
+}
+
+/// A Unix timestamp in seconds, UTC.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DateTime { pub unix: i64 }
+
+impl std.Json for DateTime {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.unix, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { DateTime { unix: std.Json.from_json(bytes, mut at)? } }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { DateTime { unix: std.Json.from_json_at(bytes, mut at, depth)? } }
+    fn absent() -> Self fails { std.json.Bad } { fail json_missing("DateTime") }
+}
+
+/// A moment given as a date, as a delay from now, or as a Unix timestamp.
+@derive(Eq)
+pub enum DateTimeUnion { At(DateTime), In(std.time.Duration), Unix(i64) }
+
+impl std.Json for DateTimeUnion {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .At(d) => std.Json.to_json(d, mut out, mut at),
+            .Unix(n) => std.Json.to_json(n, mut out, mut at),
+            // `prepare` turns delays into timestamps; an unprepared one has no JSON form.
+            .In(_) => std.Json.to_json(std.json.Value.Null, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { .Unix(std.Json.from_json(bytes, mut at)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { .Unix(std.Json.from_json_at(bytes, mut at, depth)?) }
+    fn absent() -> Self fails { std.json.Bad } { fail json_missing("DateTimeUnion") }
+}
+
+pub fn DateTimeUnion.prepare(move x: DateTimeUnion, mut p: Prepare) -> DateTimeUnion {
+    match move x {
+        .In(d) => .Unix(round_div(p.now_ns + d.ns, 1_000_000_000)),
+        .At(d) => .At(d),
+        .Unix(n) => .Unix(n),
+    }
+}
+
+/// A chat given by its numeric id or by `@username`.
+@derive(Eq, Hash, Show)
+pub enum ChatIdUnion { Id(i64), Username(str) }
+
+impl std.Json for ChatIdUnion {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Id(n) => std.Json.to_json(n, mut out, mut at),
+            .Username(s) => std.Json.to_json(s, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        if json_head(bytes, at) == '"' { .Username(std.Json.from_json_at(bytes, mut at, depth)?) }
+        else { .Id(std.Json.from_json_at(bytes, mut at, depth)?) }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail json_missing("ChatIdUnion") }
+}
+
+/// Everything `prepare` needs to turn a request into what goes over the wire.
+pub struct Prepare {
+    pub defaults: aiogram.client.DefaultBotProperties,
+    /// Wall clock in nanoseconds since the Unix epoch.
+    pub now_ns: i64 = 0,
+    /// Files found while walking the request, under their `attach://` names.
+    pub files: Vec<Attachment> = [],
+}
+
+pub struct Attachment { pub name: str, pub file: InputFile }
+
+priv fn round_div(n: i64, d: i64) -> i64 { if n >= 0 { (n + d / 2) / d } else { (n - d / 2) / d } }
+
+// JSON helpers used by the generated unions.
+
+/// First byte of the value at `at`, past whitespace; `0` at the end of input.
+pub fn json_head(bytes: [u8], at: u64) -> u8 {
+    let i = at
+    while i < bytes.len() && bytes[i] <= ' ' { i += 1 }
+    if i < bytes.len() { bytes[i] } else { 0 }
+}
+pub fn json_is_bool(bytes: [u8], at: u64) -> bool { json_head(bytes, at) is 't' | 'f' }
+
+pub fn json_missing(expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .None, expected: expected.clone(), found: .Missing }
+}
+pub fn json_bad_tag(at: u64, key: str, expected: str) -> std.json.Bad {
+    std.json.Bad { at, field: .Some(key.clone()), expected: expected.clone(), found: .Str }
+}
+/// The string discriminator `key` of the object at `at`.
+pub fn json_tag(bytes: [u8], at: u64, key: str) -> str fails { std.json.Bad } {
+    match std.json.Cursor.new(bytes[at..]).opt_str(key)? {
+        .Some(tag) => tag,
+        .None => fail json_bad_tag(at, key, "a discriminator"),
+    }
+}
+pub fn json_int_field(bytes: [u8], at: u64, key: str) -> Option<i64> {
+    std.json.Cursor.new(bytes[at..]).opt_i64(key) ?? .None
+}
+
+/// The keys of one JSON object, to pick a union member that has no discriminator: the member
+/// whose required fields are all present and that recognises the most keys wins, the first one
+/// on a tie. This is how pydantic's "smart" union mode chooses.
+pub struct JsonProbe { priv tag: Option<str>, priv keys: Vec<str> }
+
+pub fn JsonProbe.read(bytes: [u8], at: u64, tag_key: str) -> JsonProbe fails { std.json.Bad } {
+    let c = std.json.Cursor.new(bytes[at..])
+    let tag: Option<str> = c.opt_str(tag_key) ?? .None
+    let keys: Vec<str> = []
+    while c.next_field()? is .Some(f) { keys.push(std.text.from_utf8_lossy(f.key_raw)) }
+    JsonProbe { tag: move tag, keys: move keys }
+}
+
+priv fn has(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+pub fn JsonProbe.offer(p: JsonProbe, index: u64, literal: str, required: [str], known: [str], mut best: u64, mut pick: u64) {
+    if literal.len() > 0 && p.tag is .Some(t) && t != literal { return }
+    for r in required { if !p.keys.contains(r) { return } }
+    let score: u64 = 1
+    for k in p.keys { if has(known, k) { score += 1 } }
+    if score > best {
+        best = score
+        pick = index
+    }
+}

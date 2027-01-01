@@ -1,0 +1,66 @@
+/// Bot API servers: the production one, the test one, or a local one.
+namespace aiogram.client
+
+/// Maps file paths between a local Bot API server and this machine.
+@derive(Eq)
+pub enum FilesPathWrapper {
+    /// The same path on both sides (`BareFilesPathWrapper`).
+    Bare,
+    /// A mounted directory: `server_path` there is `local_path` here (`SimpleFilesPathWrapper`).
+    Simple { server_path: str, local_path: str },
+}
+
+/// `path` lies outside the directory the wrapper maps.
+@derive(Eq, Show)
+pub struct NotRelative { pub path: str, pub base: str }
+
+priv fn rebase(from: str, to: str, path: str) -> str fails { NotRelative } {
+    let root = trim_slashes(from)
+    if path == root { return to.clone() }
+    if !path.starts_with("$root/") { fail NotRelative { path: path.clone(), base: from.clone() } }
+    std.path.join(to, path[root.len() + 1..path.len()].clone())
+}
+priv fn trim_slashes(s: str) -> str {
+    let n = s.len()
+    while n > 1 && s.byte(n - 1) == '/' { n -= 1 }
+    s[0..n].clone()
+}
+pub fn FilesPathWrapper.to_local(w: FilesPathWrapper, path: str) -> str fails { NotRelative } {
+    match w { .Bare => path.clone(), .Simple { server_path, local_path } => rebase(server_path, local_path, path)? }
+}
+pub fn FilesPathWrapper.to_server(w: FilesPathWrapper, path: str) -> str fails { NotRelative } {
+    match w { .Bare => path.clone(), .Simple { server_path, local_path } => rebase(local_path, server_path, path)? }
+}
+
+/// URL patterns of one Bot API server, with `{token}`, `{method}` and `{path}` placeholders.
+@derive(Eq)
+pub struct TelegramAPIServer {
+    pub base: str,
+    pub file: str,
+    /// The server runs in [local mode](https://core.telegram.org/bots/api#using-a-local-bot-api-server).
+    pub is_local: bool = false,
+    pub wrap_local_file: FilesPathWrapper = .Bare,
+}
+
+pub fn TelegramAPIServer.production() -> TelegramAPIServer {
+    TelegramAPIServer { base: "https://api.telegram.org/bot{token}/{method}", file: "https://api.telegram.org/file/bot{token}/{path}" }
+}
+pub fn TelegramAPIServer.test_environment() -> TelegramAPIServer {
+    TelegramAPIServer { base: "https://api.telegram.org/bot{token}/test/{method}", file: "https://api.telegram.org/file/bot{token}/test/{path}" }
+}
+/// URL patterns below `base`, such as `http://localhost:8081`.
+pub fn TelegramAPIServer.from_base(base: str, is_local: bool = false, move wrap_local_file: FilesPathWrapper = .Bare) -> TelegramAPIServer {
+    let root = if base.ends_with("/") { trim_slashes(base) } else { base.clone() }
+    TelegramAPIServer {
+        base: "$root/bot{token}/{method}",
+        file: "$root/file/bot{token}/{path}",
+        is_local,
+        wrap_local_file: move wrap_local_file,
+    }
+}
+pub fn TelegramAPIServer.api_url(s: TelegramAPIServer, token: str, method: str) -> str {
+    s.base.replace("{token}", token).replace("{method}", method)
+}
+pub fn TelegramAPIServer.file_url(s: TelegramAPIServer, token: str, path: str) -> str {
+    s.file.replace("{token}", token).replace("{path}", path)
+}

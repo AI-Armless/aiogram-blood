@@ -1,0 +1,45 @@
+namespace aiogram.client
+
+/// Bot-wide defaults for request parameters declared as [[aiogram.types.Def]].
+@derive(Eq)
+pub struct DefaultBotProperties {
+    /// Default parse mode for messages.
+    pub parse_mode: Option<str> = .None,
+    /// Sends the message silently. Users will receive a notification with no sound.
+    pub disable_notification: Option<bool> = .None,
+    /// Protects content from copying.
+    pub protect_content: Option<bool> = .None,
+    /// Allows to send messages without reply.
+    pub allow_sending_without_reply: Option<bool> = .None,
+    /// Link preview settings.
+    pub link_preview: Option<aiogram.types.Ref<aiogram.types.LinkPreviewOptions>> = .None,
+    /// Disables link preview.
+    pub link_preview_is_disabled: Option<bool> = .None,
+    /// Prefer small media in link preview.
+    pub link_preview_prefer_small_media: Option<bool> = .None,
+    /// Prefer large media in link preview.
+    pub link_preview_prefer_large_media: Option<bool> = .None,
+    /// Show link preview above text.
+    pub link_preview_show_above_text: Option<bool> = .None,
+    /// Show caption above media.
+    pub show_caption_above_media: Option<bool> = .None,
+}
+
+/// Python's `__post_init__`: builds `link_preview` from the separate link preview flags, unless it
+/// is given. [[aiogram.Bot.new]] calls it.
+pub fn DefaultBotProperties.completed(move d: DefaultBotProperties) -> DefaultBotProperties {
+    let any = d.link_preview_is_disabled == .Some(true) || d.link_preview_prefer_small_media == .Some(true)
+        || d.link_preview_prefer_large_media == .Some(true) || d.link_preview_show_above_text == .Some(true)
+    if any && d.link_preview is .None {
+        d.link_preview = .Some(aiogram.types.Ref.new(aiogram.types.LinkPreviewOptions {
+            is_disabled: preview_flag(d.link_preview_is_disabled),
+            prefer_small_media: preview_flag(d.link_preview_prefer_small_media),
+            prefer_large_media: preview_flag(d.link_preview_prefer_large_media),
+            show_above_text: preview_flag(d.link_preview_show_above_text),
+        }))
+    }
+    move d
+}
+priv fn preview_flag(v: Option<bool>) -> aiogram.types.Def<bool> {
+    match v { .Some(b) => .Value(b), .None => .None }
+}

@@ -1,0 +1,9 @@
+namespace aiogram.methods
+
+/// A Bot API request. Every generated method struct implements it.
+pub trait TelegramMethod {
+    /// Name of the method on the server, such as `sendMessage`.
+    fn api_method(x: Self) -> str;
+    /// Resolves defaults and collects files; called once, right before the request is encoded.
+    fn prepared(move x: Self, mut p: aiogram.types.Prepare) -> Self;
+}

@@ -1,0 +1,85 @@
+/// Everything that can go wrong while talking to Telegram.
+namespace aiogram
+
+/// What a Bot API request can fail with.
+pub enum Error {
+    /// Telegram refused the request, or it never got there (`TelegramAPIError` and subclasses).
+    Api(ApiError),
+    /// The answer couldn't be read (`ClientDecodeError`).
+    Decode { message: str, original: str, data: str },
+    /// The bot token is malformed (`TokenValidationError`).
+    Token { message: str },
+    /// A file to upload couldn't be read.
+    File { path: str, message: str },
+    /// The object lacks what the call needs, such as a `message.chat` (Python's `assert`).
+    Misuse { message: str },
+}
+
+/// The subclass of `TelegramAPIError` that Python would raise.
+@derive(Eq, Show)
+pub enum ApiErrorKind {
+    Other,
+    Network,
+    RetryAfter { retry_after: i64 },
+    MigrateToChat { migrate_to_chat_id: i64 },
+    BadRequest,
+    NotFound,
+    Conflict,
+    Unauthorized,
+    Forbidden,
+    Server,
+    Restarting,
+    EntityTooLarge,
+}
+
+pub struct ApiError {
+    pub kind: ApiErrorKind,
+    /// The Bot API method, such as `sendMessage`.
+    pub method: str,
+    pub message: str,
+}
+
+/// Python class name of the error.
+pub fn ApiErrorKind.class_name(k: ApiErrorKind) -> str {
+    match k {
+        .Other => "TelegramAPIError",
+        .Network => "TelegramNetworkError",
+        .RetryAfter { .. } => "TelegramRetryAfter",
+        .MigrateToChat { .. } => "TelegramMigrateToChat",
+        .BadRequest => "TelegramBadRequest",
+        .NotFound => "TelegramNotFound",
+        .Conflict => "TelegramConflictError",
+        .Unauthorized => "TelegramUnauthorizedError",
+        .Forbidden => "TelegramForbiddenError",
+        .Server => "TelegramServerError",
+        .Restarting => "RestartingTelegram",
+        .EntityTooLarge => "TelegramEntityTooLarge",
+    }
+}
+priv fn ApiErrorKind.url(k: ApiErrorKind) -> Option<str> {
+    match k {
+        .RetryAfter { .. } => .Some("https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this"),
+        .MigrateToChat { .. } => .Some("https://core.telegram.org/bots/api#responseparameters"),
+        .EntityTooLarge => .Some("https://core.telegram.org/bots/api#sending-files"),
+        _ => .None,
+    }
+}
+
+/// The text Python's `str(error)` gives.
+pub fn ApiError.to_text(e: ApiError) -> str {
+    let label = if e.kind is .Network | .EntityTooLarge { "HTTP Client says" } else { "Telegram server says" }
+    match e.kind.url() {
+        .Some(url) => "$label - ${e.message}\n(background on this error at: $url)",
+        .None => "$label - ${e.message}",
+    }
+}
+pub fn Error.to_text(e: Error) -> str {
+    match e {
+        .Api(a) => a.to_text(),
+        .Decode { message, original, data } => "$message\nCaused from error: $original\nContent: $data",
+        .Token { message } => message.clone(),
+        .File { path, message } => "$path: $message",
+        .Misuse { message } => message.clone(),
+    }
+}
+impl std.Show for Error { fn show(x: Self, mut s: str) { s.push(x.to_text()) } }

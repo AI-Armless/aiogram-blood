@@ -1,0 +1,32 @@
+namespace diffhost
+
+@derive(std.Json)
+pub struct Job { pub op: str, pub name: str = "", pub text: str = "" }
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, aiogram.Error } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    let defaults = aiogram.client.DefaultBotProperties {
+        parse_mode: .Some("HTML"), protect_content: .Some(true), link_preview_prefer_small_media: .Some(true),
+        link_preview_show_above_text: .Some(true),
+    }
+    let bot = aiogram.Bot.new("42:TEST", aiogram.BotOptions { default: move defaults })?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        if line.is_empty() { continue }
+        let answer = try {
+            let job = std.json.decode<Job>(line)?
+            match job.op {
+                "type" => round_trip(job.name, job.text)?,
+                "method" => form(bot, job.name, job.text)?,
+                _ => "unknown op",
+            }
+        } catch {
+            std.json.Bad { at, field, expected, found } => "!bad at $at ${field ?? ""}: expected $expected, found $found",
+            aiogram.Error.Decode { message, original, .. } => "!error $message: $original",
+            _ => "!error",
+        }
+        out.push_str(answer)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out)?
+}

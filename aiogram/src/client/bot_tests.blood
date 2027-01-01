@@ -1,0 +1,42 @@
+namespace aiogram.client.bot_tests
+
+/// Answers every request with a fixed body and shows what was sent on stderr.
+layer Session.Canned(status: u16, body: str): aiogram.client.Session {
+    fn send(_bot: aiogram.Bot, request: aiogram.client.Request, _timeout: std.time.Duration) -> aiogram.client.RawResponse {
+        last_request(request)
+        aiogram.client.RawResponse { status, body: body.clone() }
+    }
+    fn stream(_url: str, _headers: [(str, str)], _timeout: std.time.Duration, _chunk_size: u64, _on_chunk: ([u8]) -> bool) {}
+}
+priv fn last_request(_r: aiogram.client.Request) {}
+
+priv const OK_MESSAGE: str = r#"{"ok":true,"result":{"message_id":7,"date":1700000000,"chat":{"id":42,"type":"private","first_name":"A"},"from":{"id":5,"is_bot":false,"first_name":"B"},"text":"hi","unknown_field":[1,2]}}"#
+
+test "send_message decodes the sent message" {
+    provide { std.sys.Clock.Fixed, Session.Canned(200, OK_MESSAGE) } {
+        let bot = aiogram.Bot.new("42:TEST")?
+        let m = bot.send_message(chat_id: .Some(.Id(42)), text: "hi")?
+        assert m.message_id == 7 && m.chat.id == 42
+        assert m.from_user is .Some(u) && aiogram.types.Ref.view(u).first_name == "B"
+        assert m.date.unix == 1700000000
+    }
+}
+
+test "defaults are resolved and empty fields dropped" {
+    provide { std.sys.Clock.Fixed } {
+        let options = aiogram.BotOptions { default: aiogram.client.DefaultBotProperties { parse_mode: .Some("HTML"), link_preview_is_disabled: .Some(true) } }
+        let bot = aiogram.Bot.new("42:TEST", move options)?
+        let r = bot.build_request(aiogram.methods.SendMessage { chat_id: .Some(.Username("@c")), text: "x" })?
+        let shown = [ "${f.0}=${aiogram.client.form_value(f.1)}" for f in r.fields ]
+        assert std.text.join(shown, "|") == r#"chat_id=@c|text=x|parse_mode=HTML|link_preview_options={"is_disabled":true}"#
+    }
+}
+
+test "api errors keep their Python class and text" {
+    provide { std.sys.Clock.Fixed, Session.Canned(429, r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 3","parameters":{"retry_after":3}}"#) } {
+        let bot = aiogram.Bot.new("42:TEST")?
+        let r = try bot.send_message(chat_id: .Some(.Id(1)), text: "hi")
+        assert r is .Err(.Api(e)) && e.kind == .RetryAfter { retry_after: 3 }
+        assert r is .Err(.Api(e)) && e.message == "Flood control exceeded on method 'SendMessage' in chat 1. Retry in 3 seconds.\nOriginal description: Too Many Requests: retry after 3"
+    }
+}

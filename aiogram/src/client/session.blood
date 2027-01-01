@@ -1,0 +1,45 @@
+/// The transport below [[aiogram.Bot]].
+///
+/// Python's `BaseSession` is the [[Session]] service: a program provides [[Session.Http]], a test
+/// provides its own layer. Python's request middlewares are wrapping layers
+/// (`layer Session.Mine: Session needs { Session } { .. }`) listed after the base one:
+/// `provide { Session.Http, Session.Logging }`.
+namespace aiogram.client
+
+/// One prepared request: defaults are resolved and files are referenced as `attach://name`.
+pub struct Request {
+    /// Bot API method, such as `sendMessage`.
+    pub method: str,
+    /// Fields in declaration order, without the empty ones.
+    pub fields: Vec<(str, std.json.Value)> = [],
+    pub files: Vec<aiogram.types.Attachment> = [],
+}
+
+/// The field as it is sent in a form: text as it is, anything else as JSON.
+pub fn form_value(v: std.json.Value) -> str {
+    match v { .Str(s) => s.clone(), _ => std.json.encode(v) }
+}
+pub fn Request.field(r: Request, name: str) -> Option<view std.json.Value> {
+    for i in 0..r.fields.len() { if r.fields[i].0 == name { return .Some(r.fields[i].1) } }
+    .None
+}
+
+pub struct RawResponse { pub status: u16, pub body: str }
+
+/// `Response[T]` of the Bot API.
+@derive(std.Json)
+pub struct Response<T> {
+    pub ok: bool,
+    pub result: Option<T> = .None,
+    pub description: Option<str> = .None,
+    pub error_code: Option<i64> = .None,
+    pub parameters: Option<aiogram.types.Ref<aiogram.types.ResponseParameters>> = .None,
+}
+
+pub shareable service Session {
+    /// Sends `request` and returns the raw answer. Fails with `.Api` of kind `.Network` when
+    /// there is none.
+    fn send(bot: aiogram.Bot, request: Request, timeout: std.time.Duration) -> RawResponse fails { aiogram.Error }
+    /// Downloads `url` in chunks of at most `chunk_size` bytes until `on_chunk` returns `false`.
+    fn stream(url: str, headers: [(str, str)], timeout: std.time.Duration, chunk_size: u64, on_chunk: ([u8]) -> bool) fails { aiogram.Error }
+}

@@ -1,0 +1,84 @@
+namespace aiogram
+
+/// Seconds a request may take unless a call says otherwise.
+pub const DEFAULT_TIMEOUT: i64 = 60
+
+/// A bot account: its token, server and defaults. It holds no connections; requests go through
+/// the provided [[aiogram.client.Session]].
+pub struct Bot {
+    priv token: str,
+    priv id: i64,
+    pub default: client.DefaultBotProperties,
+    pub server: client.TelegramAPIServer,
+    /// Session-wide request timeout.
+    pub timeout: std.time.Duration,
+    priv me: Option<types.Ref<types.BotFullInfo>> = .None,
+}
+
+pub struct BotOptions {
+    pub default: client.DefaultBotProperties = client.DefaultBotProperties {},
+    pub server: client.TelegramAPIServer = client.TelegramAPIServer.production(),
+    pub timeout: std.time.Duration = std.time.seconds(DEFAULT_TIMEOUT),
+}
+
+/// Fails with `.Token` when `token` is malformed.
+pub fn Bot.new(token: str, move options: BotOptions = BotOptions {}) -> Bot fails { Error } {
+    let id = utils.token.extract_bot_id(token)?
+    let BotOptions { default, server, timeout } = move options
+    Bot { token: token.clone(), id, default: client.DefaultBotProperties.completed(move default), server: move server, timeout }
+}
+pub fn Bot.token(b: Bot) -> view str from { b } { b.token }
+/// The bot's user id, read from the token.
+pub fn Bot.id(b: Bot) -> i64 { b.id }
+
+/// Sends any request and decodes the answer as `R`. The generated `Bot.send_message` and the
+/// others call it; use it directly for a method of your own.
+pub fn Bot.call<M: methods.TelegramMethod + std.Json, R: std.Json>(
+    bot: Bot,
+    move method: M,
+    request_timeout: Option<std.time.Duration> = .None,
+) -> R needs { client.Session, std.sys.Clock } fails { Error } {
+    let request = Bot.build_request<M>(bot, move method)?
+    let raw = client.Session.send(bot, request, request_timeout ?? bot.timeout)?
+    client.check_response<R>(request, raw)?
+}
+
+/// Resolves defaults and files, then encodes the request.
+pub fn Bot.build_request<M: methods.TelegramMethod + std.Json>(bot: Bot, move method: M) -> client.Request needs { std.sys.Clock } fails { Error } {
+    let name = methods.TelegramMethod.api_method<M>(method)
+    let p = types.Prepare { defaults: bot.default.clone(), now_ns: std.time.wall_ns() }
+    let ready = methods.TelegramMethod.prepared<M>(move method, mut p)
+    let text = std.json.encode(ready)
+    let value = std.json.Value.parse(text) catch { e => fail .Decode { message: "Failed to encode object", original: "$e", data: move text } }
+    client.Request { method: move name, fields: client.request_fields(move value), files: move p.files }
+}
+
+/// Cached alias for `getMe`; the cache is filled by [[Bot.connected]].
+pub fn Bot.me(bot: Bot) -> types.BotFullInfo needs { client.Session, std.sys.Clock } fails { Error } {
+    match bot.me {
+        .Some(me) => types.Ref.view(me).to_owned(),
+        .None => bot.get_me(methods.GetMe {})?,
+    }
+}
+/// Asks `getMe` once and remembers the answer, so that [[Bot.me]] and [[Bot.usernames]] stop
+/// making requests.
+pub fn Bot.connected(move bot: Bot) -> Bot needs { client.Session, std.sys.Clock } fails { Error } {
+    if bot.me is .None { bot.me = .Some(types.Ref.new(bot.get_me(methods.GetMe {})?)) }
+    move bot
+}
+/// The bot with a known `getMe` answer.
+pub fn Bot.with_me(move bot: Bot, move me: types.BotFullInfo) -> Bot {
+    bot.me = .Some(types.Ref.new(move me))
+    move bot
+}
+/// Usernames of the bot, the main one first, without duplicates (compared ignoring case).
+pub fn Bot.usernames(bot: Bot) -> Vec<str> needs { client.Session, std.sys.Clock } fails { Error } {
+    let me = bot.me()?
+    let seen: Set<str> = []
+    let out: Vec<str> = []
+    if me.username is .Some(u) && u.len() > 0 && seen.insert(std.text.ascii_lower_str(u)) { out.push(u.clone()) }
+    if me.active_usernames is .Some(all) {
+        for u in all { if u.len() > 0 && seen.insert(std.text.ascii_lower_str(u)) { out.push(u.clone()) } }
+    }
+    move out
+}

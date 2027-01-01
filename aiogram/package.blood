@@ -1,0 +1,6 @@
+/// aiogram for Blood: a port of the Python framework aiogram 3.34.0 (Telegram Bot API 10.5).
+Package {
+    name: "aiogram"
+    version: "3.34.0"
+    src: "src"
+}
