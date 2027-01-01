@@ -29,8 +29,8 @@ pub fn safe_check_webapp_init_data_from_signature(bot_id: i64, init_data: str, p
     aiogram.utils.web_app.parse_webapp_init_data(init_data)?
 }
 
-/// `base64.urlsafe_b64decode` after padding: characters outside the alphabet are skipped, and
-/// nothing is read after the padding.
+/// `base64.urlsafe_b64decode` after padding, as Python 3.13.18 does it: characters outside the
+/// alphabet are skipped, and padding counts only at the end.
 priv fn lenient_base64url(text: str) -> Vec<u8> fails { aiogram.Error } {
     for i in 0..text.len() { if text.byte(i) >= 128 { fail .Misuse { message: "string argument should contain only ASCII characters" } } }
     let out: Vec<u8> = []
@@ -41,10 +41,7 @@ priv fn lenient_base64url(text: str) -> Vec<u8> fails { aiogram.Error } {
     for i in 0..text.len() + padding {
         let c: u8 = if i < text.len() { text.byte(i) } else { '=' }
         if c == '=' {
-            if group >= 2 {
-                pads += 1
-                if group + pads >= 4 { return move out }
-            }
+            pads += 1
             continue
         }
         let six: u8 = if c >= 'A' && c <= 'Z' { c - 'A' } else if c >= 'a' && c <= 'z' { c - 'a' + 26 } else if c >= '0' && c <= '9' { c - '0' + 52 }
@@ -54,7 +51,7 @@ priv fn lenient_base64url(text: str) -> Vec<u8> fails { aiogram.Error } {
         if group > 0 { out.push((held >> (6 - 2 * group.to_u32())).to_u8()) }
         group = (group + 1) % 4
     }
-    if group == 0 { return move out }
+    if group == 0 || (group > 1 && group + pads >= 4) { return move out }
     if group == 1 {
         fail .Misuse { message: "Invalid base64-encoded string: number of data characters (${out.len() / 3 * 4 + 1}) cannot be 1 more than a multiple of 4" }
     }

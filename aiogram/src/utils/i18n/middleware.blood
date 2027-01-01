@@ -25,12 +25,12 @@ priv fn describe(i: I18n, mut ctx: aiogram.Context, locale: str, key: str) {
 /// Handles the update in `locale`, or in the default locale when it is empty. A middleware of your
 /// own finds the locale and calls this: it is `I18nMiddleware.__call__` without `get_locale`.
 pub fn I18n.run(i: I18n, locale: str, mut ctx: aiogram.Context, next: (mut aiogram.Context) -> aiogram.Outcome, keys: Keys = Keys {}, name: str = "I18nMiddleware") -> aiogram.Outcome {
-    let before = ctx.data.get_cloned(CONTEXT_LOCALE)
+    let before = ctx.get<str>(CONTEXT_LOCALE)
     describe(i, mut ctx, if locale.is_empty() { i.default_locale } else { locale }, keys.i18n_key)
     if keys.middleware_key.len() > 0 { ctx.put(keys.middleware_key, name) }
     let result = next(mut ctx)
     let _ = ctx.data.shift_remove(CONTEXT_LOCALE)
-    if before is .Some(old) { ctx.data.insert(CONTEXT_LOCALE, old.to_owned()) }
+    if before is .Some(old) { ctx.put(CONTEXT_LOCALE, old) }
     move result
 }
 

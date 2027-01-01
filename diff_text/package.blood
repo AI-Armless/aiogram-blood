@@ -1,0 +1,8 @@
+/// Runs the text utilities on inputs from tools/diff_text.py, one JSON document per line.
+Package {
+    name: "diff_text"
+    version: "0.1.0"
+    src: "src"
+    entry: "diff_text.main"
+    deps: [Dep { name: "aiogram" }, Dep { name: "crypto", source: .Blood }]
+}
