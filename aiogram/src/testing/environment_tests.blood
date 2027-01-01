@@ -142,3 +142,14 @@ test "a declared chat hint for a user with no private chat" {
     // `env.user(alice)` would open it; the bot can't.
     assert refusal(mut e, text_to(alice))?.contains("add_private_chat") && e.world.chats.is_empty()
 }
+
+test "an empty text and a missing one are told apart" {
+    let s = stage()?
+    let photo = send_photo(mut s.e, s.alice, .Some("old"))?
+    let none: Option<str> = .None
+    s.e.overrides.declare(on<aiogram.methods.CopyMessage>().field("caption", "")?.raises(.BadRequest, .Some("empty")))
+    s.e.overrides.declare(on<aiogram.methods.CopyMessage>().field("caption", none)?.raises(.BadRequest, .Some("missing")))
+    let copy = copying(s.alice, s.bob, photo)
+    assert refusal(mut s.e, aiogram.methods.CopyMessage { caption: .Some(""), ..copy.clone() })? == "undeclared: empty" && refusal(mut s.e, copy.clone())? == "undeclared: missing"
+    assert refusal(mut s.e, aiogram.methods.CopyMessage { caption: .Some("new"), ..move copy })? == ""
+}
