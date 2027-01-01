@@ -1,0 +1,319 @@
+/// What the bot may do in a chat, and how Telegram refuses the rest.
+namespace aiogram.testing
+
+/// One chat with Alice as a member, whose private chat with the bot is there too.
+priv struct Standing {
+    kind: str = "supergroup",
+    status: Option<str> = .None,
+    rights: Option<aiogram.types.ChatAdministratorRights> = .None,
+    permissions: Option<aiogram.types.ChatPermissions> = .None,
+    chat_permissions: Option<aiogram.types.ChatPermissions> = .None,
+    enforce: bool = true,
+}
+priv struct Place { e: Environment, chat: i64, alice: i64 }
+priv fn place(s: Standing = Standing {}) -> Place fails { DeclarationError, WorldLookupError, ApiRejection } {
+    let b = Blueprint.new()
+    let alice = b.add_user("Alice")?
+    let members: Vec<(i64, str)> = [(alice, "member")]
+    let chat = match s.kind {
+        "group" => b.add_group("Chat", members: move members, bot_status: s.status.clone(), permissions: s.chat_permissions.clone())?,
+        "channel" => b.add_channel("Chat", members: move members, bot_status: s.status.clone())?,
+        _ => b.add_supergroup("Chat", members: move members, bot_status: s.status.clone(), permissions: s.chat_permissions.clone())?,
+    }
+    if s.rights is .Some(_) { b.set_member(chat, b.bot.id, rights: s.rights.clone())? }
+    if s.permissions is .Some(_) { b.set_member(chat, b.bot.id, permissions: s.permissions.clone())? }
+    b.add_private_chat(alice)?
+    Place { e: environment(mut b, enforce_bot_rights: s.enforce)?, chat, alice }
+}
+/// An ordinary administrator's rights without one of them.
+priv fn without(change: (mut aiogram.types.ChatAdministratorRights) -> ()) -> Option<aiogram.types.ChatAdministratorRights> {
+    let rights = administrator_rights()
+    change(mut rights)
+    .Some(move rights)
+}
+priv fn no_text() -> Option<aiogram.types.ChatPermissions> { .Some(aiogram.types.ChatPermissions { can_send_messages: .Some(false), can_send_photos: .Some(true) }) }
+priv fn no_photos() -> Option<aiogram.types.ChatPermissions> { .Some(aiogram.types.ChatPermissions { can_send_messages: .Some(true), can_send_photos: .Some(false) }) }
+priv fn text_to(chat: i64) -> aiogram.methods.SendMessage { aiogram.methods.SendMessage { chat_id: id(chat), text: "x" } }
+
+test "pinning takes the right to pin" {
+    for kind in ["group", "supergroup"] {
+        let p = place(kind: kind.clone())?
+        let sent = say(mut p.e, p.chat, "x")?
+        assert refusal(mut p.e, pin(p.chat, sent))? == "NO_RIGHTS_TO_PIN" && refusal(mut p.e, aiogram.methods.UnpinChatMessage { chat_id: .Id(p.chat), message_id: .Some(sent) })? == "NO_RIGHTS_TO_PIN"
+        assert refusal(mut p.e, aiogram.methods.UnpinAllChatMessages { chat_id: .Id(p.chat) })? == "NO_RIGHTS_TO_PIN"
+    }
+    for status in ["administrator", "creator"] {
+        let p = place(status: .Some(status.clone()))?
+        let sent = say(mut p.e, p.chat, "x")?
+        assert refusal(mut p.e, pin(p.chat, sent))? == "" && refusal(mut p.e, aiogram.methods.UnpinChatMessage { chat_id: .Id(p.chat), message_id: .Some(sent) })? == ""
+        assert refusal(mut p.e, aiogram.methods.UnpinAllChatMessages { chat_id: .Id(p.chat) })? == ""
+    }
+    let lacking = place(rights: without { r => r.can_pin_messages = .Some(false) })?
+    assert refusal(mut lacking.e, pin(lacking.chat, say(mut lacking.e, lacking.chat, "x")?))? == "NO_RIGHTS_TO_PIN"
+    // A channel takes the right to edit messages, and a private chat none.
+    let channel = place(kind: "channel", rights: without { r => r.can_edit_messages = .Some(false) })?
+    assert refusal(mut channel.e, pin(channel.chat, say(mut channel.e, channel.chat, "x")?))? == "NO_RIGHTS_TO_PIN"
+    let editor = place(kind: "channel", rights: without { r => r.can_pin_messages = .Some(false) })?
+    assert refusal(mut editor.e, pin(editor.chat, say(mut editor.e, editor.chat, "x")?))? == ""
+    assert refusal(mut lacking.e, pin(lacking.alice, say(mut lacking.e, lacking.alice, "x")?))? == ""
+}
+
+test "moderation takes the right to restrict" {
+    let silence = aiogram.types.ChatPermissions { can_send_messages: .Some(false) }
+    let p = place()?
+    assert refusal(mut p.e, aiogram.methods.RestrictChatMember { chat_id: .Id(p.chat), user_id: p.alice, permissions: move silence })? == "NO_RIGHTS_TO_RESTRICT" && membership(p.e, p.chat, p.alice)?.status == "member"
+    for kind in ["supergroup", "channel"] {
+        let q = place(kind: kind.clone())?
+        assert refusal(mut q.e, aiogram.methods.BanChatMember { chat_id: .Id(q.chat), user_id: q.alice })? == "NO_RIGHTS_TO_RESTRICT" && refusal(mut q.e, aiogram.methods.UnbanChatMember { chat_id: .Id(q.chat), user_id: q.alice })? == "NO_RIGHTS_TO_RESTRICT"
+    }
+    // In a basic group the server answers, and it takes neither unbanning nor promoting at all.
+    let group = place(kind: "group")?
+    assert refusal(mut group.e, aiogram.methods.BanChatMember { chat_id: .Id(group.chat), user_id: group.alice })? == "CHAT_ADMIN_REQUIRED"
+    for enforce in [true, false] {
+        let q = place(kind: "group", status: .Some("administrator"), enforce: enforce)?
+        assert refusal(mut q.e, aiogram.methods.UnbanChatMember { chat_id: .Id(q.chat), user_id: q.alice })? == "SUPERGROUP_OR_CHANNEL_ONLY" && refusal(mut q.e, aiogram.methods.PromoteChatMember { chat_id: .Id(q.chat), user_id: q.alice })? == "SUPERGROUP_OR_CHANNEL_ONLY"
+    }
+    let lacking = place(rights: without { r => r.can_restrict_members = false })?
+    assert refusal(mut lacking.e, aiogram.methods.BanChatMember { chat_id: .Id(lacking.chat), user_id: lacking.alice })? == "NO_RIGHTS_TO_RESTRICT"
+    let admin = place(status: .Some("administrator"))?
+    assert refusal(mut admin.e, aiogram.methods.PromoteChatMember { chat_id: .Id(admin.chat), user_id: admin.alice, can_pin_messages: .Some(true) })? == "NO_RIGHTS_TO_PROMOTE"
+    assert refusal(mut admin.e, aiogram.methods.BanChatMember { chat_id: .Id(admin.chat), user_id: admin.alice })? == "" && membership(admin.e, admin.chat, admin.alice)?.status == "kicked"
+    let promoter = place(rights: .Some(moderator_rights()))?
+    assert refusal(mut promoter.e, aiogram.methods.PromoteChatMember { chat_id: .Id(promoter.chat), user_id: promoter.alice, can_pin_messages: .Some(true) })? == "" && membership(promoter.e, promoter.chat, promoter.alice)?.status == "administrator"
+}
+
+test "the owner is refused before the rights are read" {
+    let b = Blueprint.new()
+    let owner = b.add_user("Owner")?
+    let chat = b.add_supergroup("Chat", members: [(owner, "creator")])?
+    let group = b.add_group("G", members: [(owner, "creator")], bot_status: .Some("administrator"))?
+    let e = environment(mut b)?
+    assert refusal(mut e, aiogram.methods.BanChatMember { chat_id: .Id(chat), user_id: owner })? == "OWNER_PROTECTED"
+    // In a basic group that is the server's to answer.
+    assert refusal(mut e, aiogram.methods.BanChatMember { chat_id: .Id(group), user_id: owner })? == "CHAT_ADMIN_REQUIRED"
+}
+
+test "whose message the bot may delete" {
+    for kind in ["group", "supergroup"] {
+        let p = place(kind: kind.clone())?
+        let own = say(mut p.e, p.chat, "mine")?
+        let theirs = writes(mut p.e, p.chat, p.alice, "hers")?
+        assert refusal(mut p.e, aiogram.methods.DeleteMessage { chat_id: .Id(p.chat), message_id: theirs })? == "MESSAGE_CANT_BE_DELETED"
+        // Deleting many skips what the bot may not delete.
+        run(mut p.e, aiogram.methods.DeleteMessages { chat_id: .Id(p.chat), message_ids: [own, theirs] })?
+        assert p.e.world.chat(p.chat)?.message_at(own) is .None && p.e.world.chat(p.chat)?.message_at(theirs) is .Some(_)
+    }
+    // Any administrator deletes in a basic group, and one with the right in a supergroup.
+    for case in [("group", false, ""), ("supergroup", false, "MESSAGE_CANT_BE_DELETED"), ("supergroup", true, ""), ("channel", false, "MESSAGE_CANT_BE_DELETED"), ("channel", true, "")] {
+        let p = place(kind: case.0.clone(), rights: without { r => r.can_delete_messages = case.1 })?
+        let theirs = writes(mut p.e, p.chat, p.alice, "hers")?
+        assert refusal(mut p.e, aiogram.methods.DeleteMessage { chat_id: .Id(p.chat), message_id: theirs })? == case.2
+        // A channel's poster deletes its own posts.
+        assert refusal(mut p.e, aiogram.methods.DeleteMessage { chat_id: .Id(p.chat), message_id: say(mut p.e, p.chat, "mine")? })? == ""
+    }
+}
+
+test "the chat's permissions bind a member bot" {
+    let p = place(chat_permissions: no_text())?
+    let before = p.e.world.chat(p.chat)?.last_message_id
+    assert refusal(mut p.e, text_to(p.chat))? == "NO_RIGHTS_TO_SEND(text messages)" && p.e.world.chat(p.chat)?.last_message_id == before
+    // A live location has a refusal of its own.
+    let here = aiogram.methods.SendLocation { chat_id: id(p.chat), latitude: 1.0, longitude: 2.0 }
+    assert refusal(mut p.e, aiogram.methods.SendLocation { live_period: .Some(60), ..here.clone() })? == "NO_RIGHTS_TO_SEND(live locations)" && refusal(mut p.e, move here)? == "NO_RIGHTS_TO_SEND(locations)"
+    assert refusal(mut p.e, aiogram.methods.SendRichMessage { chat_id: id(p.chat), rich_message: aiogram.types.InputRichMessage { html: .Some("x") } })? == "NO_RIGHTS_TO_SEND(the rich message)"
+
+    let q = place(chat_permissions: no_photos())?
+    say(mut q.e, q.chat, "text is fine")?
+    assert refusal(mut q.e, aiogram.methods.SendPhoto { chat_id: id(q.chat), photo: .Str("file") })? == "NO_RIGHTS_TO_SEND(photos)"
+    assert refusal(mut q.e, album(q.chat, [.Photo(photo_media("a")), .Photo(photo_media("b"))]))? == "NO_RIGHTS_TO_SEND(photos)"
+    assert refusal(mut q.e, aiogram.methods.SendPoll { chat_id: .Id(q.chat), question: "?", options: [.Text("a"), .Text("b")] })? == "NO_RIGHTS_TO_SEND(polls)"
+    // A move takes the permission of what it carries, and a refused batch stores nothing.
+    let photo = send_photo(mut q.e, q.alice)?
+    let text = say(mut q.e, q.alice, "fine")?
+    assert refusal(mut q.e, copying(q.alice, q.chat, photo))? == "NO_RIGHTS_TO_SEND(photos)" && refusal(mut q.e, forwarding(q.alice, q.chat, photo))? == "NO_RIGHTS_TO_SEND(photos)"
+    assert refusal(mut q.e, aiogram.methods.CopyMessages { chat_id: .Id(q.chat), from_chat_id: .Id(q.alice), message_ids: [text, photo] })? == "NO_RIGHTS_TO_SEND(photos)"
+    assert refusal(mut q.e, aiogram.methods.ForwardMessages { chat_id: .Id(q.chat), from_chat_id: .Id(q.alice), message_ids: [text, photo] })? == "NO_RIGHTS_TO_SEND(photos)"
+    assert count(q.e, q.chat)? == 1
+
+    let documents = place(chat_permissions: .Some(aiogram.types.ChatPermissions { can_send_documents: .Some(true) }))?
+    let sheets: Vec<aiogram.types.MediaUnion> = [.Document(aiogram.types.InputMediaDocument { media: .Str(name.clone()) }) for name in ["a", "b"]]
+    assert refusal(mut documents.e, album(documents.chat, move sheets))? == ""
+    // An administrator ignores them.
+    let admin = place(status: .Some("administrator"), chat_permissions: no_text())?
+    assert refusal(mut admin.e, text_to(admin.chat))? == ""
+}
+
+test "the bot's own restriction narrows the chat" {
+    let p = place(permissions: no_text())?
+    assert refusal(mut p.e, text_to(p.chat))? == "NO_RIGHTS_TO_SEND(text messages)"
+    // One with no permissions denies all.
+    let bare = place()?
+    let c = bare.e.world.chat_at(bare.chat)?
+    let m = bare.e.world.member_at(c, bare.e.world.bot_user.id)
+    bare.e.world.chats[c].members[m].set_status("restricted")
+    assert refusal(mut bare.e, text_to(bare.chat))? == "NO_RIGHTS_TO_SEND(text messages)"
+}
+
+test "the default permissions are what is enforced" {
+    let p = place()?
+    say(mut p.e, p.chat, "x")?
+    let poll = aiogram.methods.SendPoll { chat_id: .Id(p.chat), question: "q", options: [.Text("a"), .Text("b")] }
+    assert refusal(mut p.e, poll.clone())? == "" && refusal(mut p.e, aiogram.methods.SendDice { chat_id: .Id(p.chat) })? == ""
+    let c = p.e.world.chat_at(p.chat)?
+    p.e.world.chats[c].permissions = .Some(aiogram.types.ChatPermissions { can_send_polls: .Some(false), ..default_chat_permissions() })
+    assert refusal(mut p.e, move poll)? == "NO_RIGHTS_TO_SEND(polls)"
+    // They bound a restricted bot too, whatever its restriction grants.
+    let q = place(chat_permissions: .Some(aiogram.types.ChatPermissions { can_send_polls: .Some(false), ..default_chat_permissions() }), permissions: .Some(aiogram.types.ChatPermissions { can_send_messages: .Some(true), can_send_polls: .Some(true) }))?
+    say(mut q.e, q.chat, "x")?
+    assert refusal(mut q.e, aiogram.methods.SendPoll { chat_id: .Id(q.chat), question: "q", options: [.Text("a"), .Text("b")] })? == "NO_RIGHTS_TO_SEND(polls)"
+}
+
+test "only an administrator who may post posts in a channel" {
+    let member = place(kind: "channel")?
+    assert refusal(mut member.e, text_to(member.chat))? == "NO_RIGHTS_TO_POST_IN_CHANNEL"
+    let lacking = place(kind: "channel", rights: without { r => r.can_post_messages = .Some(false) })?
+    assert refusal(mut lacking.e, text_to(lacking.chat))? == "NO_RIGHTS_TO_POST_IN_CHANNEL"
+    assert refusal(mut lacking.e, aiogram.methods.ApproveSuggestedPost { chat_id: lacking.chat, message_id: 1 })? == "SUGGESTED_POST_UNUSABLE" && refusal(mut lacking.e, aiogram.methods.DeclineSuggestedPost { chat_id: lacking.chat, message_id: 1 })? == "SUGGESTED_POST_UNUSABLE"
+    let admin = place(kind: "channel", status: .Some("administrator"))?
+    assert refusal(mut admin.e, text_to(admin.chat))? == ""
+}
+
+test "paid media is checked only when it is moved" {
+    let paid = aiogram.methods.SendPaidMedia { chat_id: .Id(0), star_count: 1, media: [.Photo(aiogram.types.InputPaidMediaPhoto { media: .Str("a") })] }
+    let p = place(chat_permissions: .Some(aiogram.types.ChatPermissions { can_send_messages: .Some(true), can_send_photos: .Some(true) }))?
+    assert refusal(mut p.e, aiogram.methods.SendPaidMedia { chat_id: .Id(p.chat), ..paid.clone() })? == ""
+    let sent: aiogram.types.Message = ask(mut p.e, aiogram.methods.SendPaidMedia { chat_id: .Id(p.alice), ..move paid })?
+    assert refusal(mut p.e, forwarding(p.alice, p.chat, sent.message_id))? == "NO_RIGHTS_TO_SEND(paid media)"
+}
+
+test "every call of the table is refused for lack of the right" {
+    for kind in ["group", "supergroup"] {
+        let p = place(kind: kind.clone())?
+        let chat = aiogram.types.ChatIdUnion.Id(p.chat)
+        assert refusal(mut p.e, aiogram.methods.SetChatTitle { chat_id: chat.clone(), title: "T" })? == "NO_RIGHTS_TO_CHANGE_TITLE" && refusal(mut p.e, aiogram.methods.SetChatDescription { chat_id: chat.clone(), description: .Some("D") })? == "NO_RIGHTS_TO_CHANGE_DESCRIPTION"
+        assert refusal(mut p.e, aiogram.methods.DeleteChatPhoto { chat_id: chat.clone() })? == "NO_RIGHTS_TO_CHANGE_PHOTO" && refusal(mut p.e, aiogram.methods.SetChatPhoto { chat_id: chat.clone(), photo: upload_of("x") })? == "NO_RIGHTS_TO_CHANGE_PHOTO"
+        assert refusal(mut p.e, aiogram.methods.CreateChatInviteLink { chat_id: chat.clone() })? == "NO_RIGHTS_TO_MANAGE_INVITE_LINKS" && refusal(mut p.e, aiogram.methods.ExportChatInviteLink { chat_id: chat.clone() })? == "NO_RIGHTS_TO_MANAGE_INVITE_LINKS"
+        assert refusal(mut p.e, aiogram.methods.ApproveChatJoinRequest { chat_id: chat.clone(), user_id: p.alice })? == "NO_RIGHTS_TO_MANAGE_JOIN_REQUESTS" && refusal(mut p.e, aiogram.methods.DeclineChatJoinRequest { chat_id: chat.clone(), user_id: p.alice })? == "NO_RIGHTS_TO_MANAGE_JOIN_REQUESTS"
+        assert refusal(mut p.e, aiogram.methods.SetChatPermissions { chat_id: chat.clone(), permissions: default_chat_permissions() })? == "NO_RIGHTS_TO_CHANGE_PERMISSIONS" && refusal(mut p.e, aiogram.methods.SetChatMemberTag { chat_id: chat.clone(), user_id: p.alice, tag: .Some("t") })? == "CHAT_ADMIN_REQUIRED"
+        assert refusal(mut p.e, aiogram.methods.SetChatStickerSet { chat_id: chat.clone(), sticker_set_name: "p" })? == "NO_RIGHTS_TO_CHANGE_STICKER_SET" && refusal(mut p.e, aiogram.methods.DeleteChatStickerSet { chat_id: chat.clone() })? == "NO_RIGHTS_TO_CHANGE_STICKER_SET"
+    }
+    for kind in ["supergroup", "channel"] {
+        let p = place(kind: kind.clone())?
+        assert refusal(mut p.e, aiogram.methods.BanChatSenderChat { chat_id: .Id(p.chat), sender_chat_id: -5 })? == "NO_RIGHTS_TO_RESTRICT" && refusal(mut p.e, aiogram.methods.UnbanChatSenderChat { chat_id: .Id(p.chat), sender_chat_id: -5 })? == "NO_RIGHTS_TO_RESTRICT"
+    }
+    // The right lets the call through, and a call that is only recorded isn't checked in a chat
+    // nobody declared.
+    let lacking = place(rights: without { r => r.can_invite_users = false })?
+    assert refusal(mut lacking.e, aiogram.methods.SetChatTitle { chat_id: .Id(lacking.chat), title: "T" })? == "" && refusal(mut lacking.e, aiogram.methods.CreateChatInviteLink { chat_id: .Id(lacking.chat) })? == "NO_RIGHTS_TO_MANAGE_INVITE_LINKS"
+    assert refusal(mut lacking.e, aiogram.methods.SetChatPhoto { chat_id: .Id(-1), photo: upload_of("x") })? == ""
+}
+
+test "every rule names a method and a right the Bot API knows" {
+    let rights = match type_named("ChatAdministratorRights") { .Some(t) => t.names(), .None => [] }
+    let rules: u64 = 0
+    for t in SCHEMA_TYPES {
+        if t.kind != .Method { continue }
+        if right_rule(api_name(t.name)) is .Some(rule) {
+            rules += 1
+            assert rights.contains(rule.right) && rights.contains(rule.in_channel ?? rule.right) && t.field("chat_id") is .Some(_)
+        }
+    }
+    assert rules == 39
+}
+
+test "a method is modeled, recorded on purpose, or not yet modeled" {
+    for name in MODELED_METHODS { assert !named_in(RECORD_ONLY, name) && (match type_named(class_name(name)) { .Some(t) => t.kind == .Method, .None => false }) }
+    for name in RECORD_ONLY { assert !is_modeled(name) && (match type_named(class_name(name)) { .Some(t) => t.kind == .Method, .None => false }) }
+    for name in RATE_LIMITED_METHODS { assert is_modeled(name) }
+}
+
+test "without enforcement the bot holds every right" {
+    let p = place(chat_permissions: no_text(), enforce: false)?
+    let theirs = writes(mut p.e, p.chat, p.alice, "hers")?
+    let sent = say(mut p.e, p.chat, "x")?
+    assert refusal(mut p.e, pin(p.chat, sent))? == "" && refusal(mut p.e, aiogram.methods.DeleteMessage { chat_id: .Id(p.chat), message_id: theirs })? == ""
+    assert refusal(mut p.e, aiogram.methods.PromoteChatMember { chat_id: .Id(p.chat), user_id: p.alice, can_pin_messages: .Some(true) })? == ""
+    assert refusal(mut p.e, aiogram.methods.BanChatMember { chat_id: .Id(p.chat), user_id: p.alice })? == "" && membership(p.e, p.chat, p.alice)?.status == "kicked"
+    // Nor does it matter that it was kicked.
+    let gone = place(status: .Some("kicked"), enforce: false)?
+    assert refusal(mut gone.e, text_to(gone.chat))? == ""
+}
+
+test "a bot that isn't in the chat gets a 403 before anything else" {
+    for case in [("group", "kicked", "BOT_KICKED(group)"), ("group", "left", "BOT_NOT_A_MEMBER(group)"), ("supergroup", "kicked", "BOT_KICKED(supergroup)"), ("supergroup", "left", "BOT_NOT_A_MEMBER(supergroup)"), ("channel", "kicked", "BOT_KICKED(channel)"), ("channel", "left", "BOT_NOT_A_MEMBER(channel)")] {
+        let p = place(kind: case.0.clone(), status: .Some(case.1.clone()))?
+        assert refusal(mut p.e, text_to(p.chat))? == case.2 && count(p.e, p.chat)? == 0
+        assert refusal(mut p.e, aiogram.methods.SetChatTitle { chat_id: .Id(p.chat), title: "T" })? == case.2
+        let sent = say(mut p.e, p.alice, "x")?
+        assert refusal(mut p.e, forwarding(p.alice, p.chat, sent))? == case.2 && refusal(mut p.e, aiogram.methods.CopyMessage { reply_parameters: replying(999), ..copying(p.alice, p.chat, sent) })? == case.2
+        assert refusal(mut p.e, aiogram.methods.CopyMessages { chat_id: .Id(p.chat), from_chat_id: .Id(p.alice), message_ids: [sent] })? == case.2
+        assert refusal(mut p.e, aiogram.methods.ForwardMessages { chat_id: .Id(p.chat), from_chat_id: .Id(p.alice), message_ids: [sent] })? == case.2
+        assert refusal(mut p.e, album(p.chat, [.Photo(photo_media("a")), .Photo(photo_media("b"))]))? == case.2
+    }
+    let p = place()?
+    run(mut p.e, aiogram.methods.LeaveChat { chat_id: .Id(p.chat) })?
+    assert refusal(mut p.e, text_to(p.chat))? == "BOT_NOT_A_MEMBER(supergroup)" && membership(p.e, p.chat, p.e.world.bot_user.id)?.status == "left"
+}
+
+// -- forums
+
+/// A forum with a topic of nobody's and one the bot opened.
+priv struct Forum { e: Environment, chat: i64, declared: i64, own: i64 }
+priv fn forum_of(rights: Option<aiogram.types.ChatAdministratorRights> = .None) -> Forum fails { DeclarationError, WorldLookupError, ApiRejection } {
+    let b = Blueprint.new()
+    let chat = b.add_supergroup("Forum", is_forum: true)?
+    b.add_topic(chat, "Declared")
+    b.add_topic(chat, "Own", creator: .Some(b.bot.id))
+    if rights is .Some(_) { b.set_member(chat, b.bot.id, rights: rights.clone())? }
+    let e = environment(mut b)?
+    Forum { e: move e, chat, declared: b.topics[0].message_thread_id ?? 0, own: b.topics[1].message_thread_id ?? 0 }
+}
+/// How editing, closing, reopening and deleting a topic are refused.
+priv fn topic_refusals(mut e: Environment, chat: i64, thread: i64) -> str fails { std.json.Bad } {
+    std.text.join([
+        refusal(mut e, aiogram.methods.EditForumTopic { chat_id: .Id(chat), message_thread_id: thread, name: .Some("N") })?, refusal(mut e, aiogram.methods.CloseForumTopic { chat_id: .Id(chat), message_thread_id: thread })?,
+        refusal(mut e, aiogram.methods.ReopenForumTopic { chat_id: .Id(chat), message_thread_id: thread })?, refusal(mut e, aiogram.methods.DeleteForumTopic { chat_id: .Id(chat), message_thread_id: thread })?,
+    ], " ")
+}
+
+test "a topic takes the right to manage topics, unless the bot opened it" {
+    let f = forum_of()?
+    assert refusal(mut f.e, aiogram.methods.CreateForumTopic { chat_id: .Id(f.chat), name: "New" })? == "NO_RIGHTS_TO_CREATE_TOPIC"
+    assert topic_refusals(mut f.e, f.chat, f.declared)? == "NO_RIGHTS_TO_EDIT_TOPIC NO_RIGHTS_TO_TOGGLE_TOPIC NO_RIGHTS_TO_TOGGLE_TOPIC NO_RIGHTS_TO_DELETE_TOPIC"
+    // A topic TDLib doesn't hold goes on to the server, whatever the rights.
+    assert topic_refusals(mut f.e, f.chat, 999)? == "MESSAGE_THREAD_NOT_FOUND MESSAGE_THREAD_NOT_FOUND MESSAGE_THREAD_NOT_FOUND MESSAGE_THREAD_NOT_FOUND"
+    assert topic_refusals(mut f.e, f.chat, f.own)? == "   "
+    // So does one the bot deleted: its exemption went with the topic.
+    assert topic_refusals(mut f.e, f.chat, f.own)? == "TOPIC_DELETED TOPIC_DELETED TOPIC_DELETED TOPIC_DELETED"
+    // Unpinning is refused for the rights first.
+    for thread in [f.declared, 999] { assert refusal(mut f.e, aiogram.methods.UnpinAllForumTopicMessages { chat_id: .Id(f.chat), message_thread_id: thread })? == "NO_RIGHTS_TO_PIN" }
+
+    let deleter = forum_of(without { r => r.can_delete_messages = false })?
+    assert refusal(mut deleter.e, aiogram.methods.CloseForumTopic { chat_id: .Id(deleter.chat), message_thread_id: deleter.declared })? == ""
+    assert refusal(mut deleter.e, aiogram.methods.DeleteForumTopic { chat_id: .Id(deleter.chat), message_thread_id: deleter.declared })? == "NO_RIGHTS_TO_DELETE_TOPIC"
+}
+
+test "the General topic always takes the right" {
+    let f = forum_of()?
+    assert refusal(mut f.e, aiogram.methods.EditGeneralForumTopic { chat_id: .Id(f.chat), name: "N" })? == "NO_RIGHTS_TO_EDIT_TOPIC" && refusal(mut f.e, aiogram.methods.CloseGeneralForumTopic { chat_id: .Id(f.chat) })? == "NO_RIGHTS_TO_TOGGLE_TOPIC"
+    assert refusal(mut f.e, aiogram.methods.ReopenGeneralForumTopic { chat_id: .Id(f.chat) })? == "NO_RIGHTS_TO_TOGGLE_TOPIC" && refusal(mut f.e, aiogram.methods.HideGeneralForumTopic { chat_id: .Id(f.chat) })? == "NO_RIGHTS_TO_TOGGLE_TOPIC"
+    assert refusal(mut f.e, aiogram.methods.UnhideGeneralForumTopic { chat_id: .Id(f.chat) })? == "NO_RIGHTS_TO_TOGGLE_TOPIC" && refusal(mut f.e, aiogram.methods.UnpinAllGeneralForumTopicMessages { chat_id: .Id(f.chat) })? == "NO_RIGHTS_TO_PIN"
+    // A chat that is no forum is refused first, and a move into an unknown thread names the thread.
+    let p = place()?
+    assert refusal(mut p.e, aiogram.methods.CreateForumTopic { chat_id: .Id(p.chat), name: "New" })? == "NOT_A_FORUM"
+    assert refusal(mut f.e, aiogram.methods.ForwardMessage { message_thread_id: .Some(99), ..forwarding(f.chat, f.chat, 999) })? == "MESSAGE_THREAD_NOT_FOUND"
+}
+
+test "a closed topic takes messages from its creator and from who may manage topics" {
+    let f = forum_of()?
+    let c = f.e.world.chat_at(f.chat)?
+    for t in mut f.e.world.chats[c].topics { t.is_closed = true }
+    let into = aiogram.methods.SendMessage { message_thread_id: .Some(f.declared), ..text_to(f.chat) }
+    assert refusal(mut f.e, into.clone())? == "TOPIC_CLOSED" && refusal(mut f.e, text_to(f.chat))? == "TOPIC_CLOSED"
+    assert refusal(mut f.e, aiogram.methods.SendMessage { message_thread_id: .Some(f.own), ..text_to(f.chat) })? == ""
+    f.e.enforce_bot_rights = false
+    assert refusal(mut f.e, move into)? == ""
+    let manager = forum_of(.Some(administrator_rights()))?
+    run(mut manager.e, aiogram.methods.CloseForumTopic { chat_id: .Id(manager.chat), message_thread_id: manager.declared })?
+    assert refusal(mut manager.e, aiogram.methods.SendMessage { message_thread_id: .Some(manager.declared), ..text_to(manager.chat) })? == ""
+}

@@ -130,10 +130,10 @@ priv fn membership(e: Environment, chat: i64, user: i64) -> MemberState fails { 
     let c = e.world.chat(chat)?
     c.members.get(c.find_member(user).get()?)?
 }
-/// Moves the clock, and gives the updates that causes.
-priv fn pass(mut e: Environment, seconds: i64) -> Vec<aiogram.types.Update> fails { WorldLookupError, ApiRejection } {
+/// Moves the clock, and gives the updates that causes, as their JSON.
+priv fn pass(mut e: Environment, seconds: i64) -> Vec<std.json.Value> fails { WorldLookupError, ApiRejection } {
     let target = std.time.Timestamp { ns: e.world.now.ns + seconds * 1_000_000_000 }
-    let updates: Vec<aiogram.types.Update> = []
-    while e.advance_to(target)? is .Some(update) { updates.push(update.clone()) }
+    let updates: Vec<std.json.Value> = []
+    while e.advance_to(target)? is .Some(update) { updates.push(to_value(update)) }
     move updates
 }
