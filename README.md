@@ -213,10 +213,10 @@ It is one synthetic test. Measure your own bot before you draw conclusions.
 
 **What was checked.** The same random inputs go through Python aiogram and through the port, and the answers are compared: decoding, requests,
 filters, routing, states and the testing toolkit. The last full run found no differences. All 15 examples make the same requests as their
-originals, 739 tests pass, and the storages were tried on real Redis and MongoDB 8 servers. With a real token the echo bot connects to Telegram and
-polls it, and a few calls got the expected answers and errors.
+originals, 739 tests pass, and the storages were tried on real Redis and MongoDB 8 servers. With a real token the echo bot
+handled the messages of a person, and a few calls got the expected answers and errors.
 
-**What was not.** Conversations with real people, and production traffic.
+**What was not.** Long runs on the real Telegram, and production traffic.
 
 **What to know before you rely on it:**
 
