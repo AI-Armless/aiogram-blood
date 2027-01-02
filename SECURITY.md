@@ -14,7 +14,7 @@ This is an experimental personal project, so there is no promised response time.
 
 ## Supported versions
 
-There are no releases yet. Fixes go to the `main` branch only.
+Fixes go to the `main` branch and into the next tag. Older tags don't get them.
 
 ## What counts
 
