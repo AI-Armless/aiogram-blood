@@ -76,7 +76,7 @@ Package {
     deps: [
         Dep {
             name: "aiogram"
-            source: .Git { url: "https://github.com/AI-Armless/aiogram-blood", branch: "main", path: "aiogram" }
+            source: .Git { url: "https://github.com/AI-Armless/aiogram-blood", tag: "v3.34.0-alpha.1", path: "aiogram" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
         }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -213,9 +213,10 @@ It is one synthetic test. Measure your own bot before you draw conclusions.
 
 **What was checked.** The same random inputs go through Python aiogram and through the port, and the answers are compared: decoding, requests,
 filters, routing, states and the testing toolkit. The last full run found no differences. All 15 examples make the same requests as their
-originals, 739 tests pass, and the storages were tried on real Redis and MongoDB 8 servers.
+originals, 739 tests pass, and the storages were tried on real Redis and MongoDB 8 servers. With a real token the echo bot connects to Telegram and
+polls it, and a few calls got the expected answers and errors.
 
-**What was not.** No bot with a real token and no production traffic yet.
+**What was not.** Conversations with real people, and production traffic.
 
 **What to know before you rely on it:**
 
